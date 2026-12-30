@@ -801,8 +801,18 @@ static size_t cleartable(lua_State* L, GCObject* l)
     return work;
 }
 
+// Rove env logger (rust-runtime-sys vm_envlog.cpp): an object whose address
+// Rust uses as a per-run identity is going; the address can be reused.
+extern "C" void rove_envlog_freeobj(global_State* g, GCObject* o);
+
 static void freeobj(lua_State* L, GCObject* o, lua_Page* page)
 {
+    if (LUAU_UNLIKELY(L->global->rovepins != NULL))
+    {
+        uint8_t tt = o->gch.tt;
+        if (tt == LUA_TFUNCTION || tt == LUA_TTABLE || tt == LUA_TUSERDATA)
+            rove_envlog_freeobj(L->global, o);
+    }
     switch (o->gch.tt)
     {
     case LUA_TPROTO:

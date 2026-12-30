@@ -55,6 +55,14 @@ pub struct Analysis {
     /// A value first seen as an element of a call's result table
     /// (getconnections(...)[i]): vid -> (table vid, 1-based index).
     pub elem_of: HashMap<Vid, (Vid, usize)>,
+    /// A function first seen as a named field of a call's result table
+    /// (getrawmetatable(game).__namecall): vid -> (table vid, field).
+    pub field_of: HashMap<Vid, (Vid, String)>,
+    /// Instance path keys (`instance::prefix_hashes`) that two or more
+    /// distinct instances had (two unnamed BindableEvents, a clone next to
+    /// its original, three TextButtons in one ScreenGui): such a path names
+    /// no single object, so it is never used as an identity key.
+    pub ambiguous_paths: HashSet<u128>,
 }
 
 pub fn callee_name(c: &Callee) -> Option<&str> {
@@ -202,10 +210,17 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
     for (i, e) in events.iter().enumerate() {
         a.thread_events.entry(e.tid).or_default().push(i);
         if let EventKind::Call { ret: Some(r), .. } = &e.kind {
-            if let Some(Value::Table { vid: tv, array, .. }) = r.first() {
+            if let Some(Value::Table { vid: tv, array, hash, .. }) = r.first() {
                 for (k, el) in array.iter().enumerate().take(64) {
                     if let Value::Conn { vid } | Value::Userdata { vid, .. } | Value::Table { vid, .. } = el {
                         a.elem_of.entry(*vid).or_insert((*tv, k + 1));
+                    }
+                }
+                for (k, el) in hash.iter().take(64) {
+                    if let (Value::Str { s, cut: false, bin: false, taint: None, .. }, Value::Func { vid, .. }) = (k, el) {
+                        if super::literal::is_ident(s) {
+                            a.field_of.entry(*vid).or_insert((*tv, s.clone()));
+                        }
                     }
                 }
             }
@@ -486,6 +501,33 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
         }
     }
     a.func_multi = seen.into_iter().filter(|(_, n)| *n >= 2).map(|(v, _)| v).collect();
+
+    // Paths shared by distinct instances (the iref is the identity; a path
+    // only stands for an instance when no other one had it).
+    let mut path_iref: HashMap<u128, &str> = HashMap::new();
+    for e in events.iter().chain(log.flagged_after_cut.iter()) {
+        vals.clear();
+        event_values(&e.kind, &mut vals);
+        for v in &vals {
+            walk_value(v, &mut |x| {
+                if let Value::Instance { iref, path, .. } = x {
+                    if path.is_empty() {
+                        return;
+                    }
+                    let h = super::instance::path_hash(path);
+                    match path_iref.get(&h) {
+                        Some(r) if *r != iref.as_str() => {
+                            a.ambiguous_paths.insert(h);
+                        }
+                        Some(_) => {}
+                        None => {
+                            path_iref.insert(h, iref.as_str());
+                        }
+                    }
+                }
+            });
+        }
+    }
 
     // Reserved names: every global and executor name the script touched.
     let mut reserved: HashSet<String, super::blocks::FxBuild> = executor_names.iter().cloned().collect();

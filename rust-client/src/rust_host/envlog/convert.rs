@@ -28,16 +28,8 @@ impl<'a> Conv<'a> {
         self.seen.clear();
     }
 
-    fn vid(run: &mut Run, ptr: usize) -> model::Vid {
-        if let Some(v) = run.vids.get(&ptr) {
-            return *v;
-        }
-        let v = run.next_vid;
-        run.next_vid += 1;
-        if run.vids.len() < 1_000_000 {
-            run.vids.insert(ptr, v);
-        }
-        v
+    fn vid(&self, run: &mut Run, ptr: usize) -> model::Vid {
+        super::flush::vid_of(self.lua, run, ptr)
     }
 
     /// A redacted string value: the first `value_max` bytes.
@@ -107,7 +99,7 @@ impl<'a> Conv<'a> {
             Value::Thread(t) => {
                 let ptr = t.to_pointer() as usize;
                 let tid = unsafe { raw::rove_envlog_tid(t.to_pointer() as *mut mlua::ffi::lua_State) };
-                model::Value::Thread { tid: (tid != 0).then_some(tid), vid: Self::vid(run, ptr) }
+                model::Value::Thread { tid: (tid != 0).then_some(tid), vid: self.vid(run, ptr) }
             }
             Value::UserData(ud) => self.userdata(run, v, ud),
             Value::LightUserData(_) => model::Value::Userdata { vid: 0, ty: "lightuserdata".into() },
@@ -140,7 +132,7 @@ impl<'a> Conv<'a> {
 
     fn table(&mut self, run: &mut Run, t: &mlua::Table, depth: usize) -> model::Value {
         let ptr = t.to_pointer() as usize;
-        let vid = Self::vid(run, ptr);
+        let vid = self.vid(run, ptr);
         if !self.seen.insert(ptr) {
             return model::Value::Ref { vid };
         }
@@ -215,7 +207,7 @@ impl<'a> Conv<'a> {
 
     pub fn function(&mut self, run: &mut Run, f: &mlua::Function) -> model::Value {
         let ptr = f.to_pointer() as usize;
-        let vid = Self::vid(run, ptr);
+        let vid = self.vid(run, ptr);
         let info = f.info();
         let line = info.line_defined.map_or(-1, |l| l as i32);
         let mut marked = false;
@@ -243,7 +235,11 @@ impl<'a> Conv<'a> {
         } else {
             FuncKind::Game { script: info.source.clone().filter(|s| !s.starts_with("=rove")) }
         };
-        let name = named.map(|n| n.name).or_else(|| run.flush.method_names.get(&ptr).cloned()).or(info.name.clone());
+        // A method read off an object (`signal.Connect`) is a C function:
+        // a script function is never named after one, even at an address
+        // a freed method value once had.
+        let method = if is_c { run.flush.method_names.get(&ptr).cloned() } else { None };
+        let name = named.map(|n| n.name).or(method).or(info.name.clone());
         let (mut params, mut vararg) = (Vec::new(), false);
         if !is_c {
             let mut names = [std::ptr::null::<std::ffi::c_char>(); 16];
@@ -298,15 +294,7 @@ impl<'a> Conv<'a> {
                     return model::Value::Enum { path };
                 }
                 if ty == "TweenInfo" {
-                    // §4.3: time repeat reverses delay, text = Style.Direction.
-                    let num = |k: &str| payload.get(k).and_then(|v| v.as_f64().or_else(|| v.get("$enum").and_then(|e| e.get("value")).and_then(|x| x.as_f64())));
-                    let enum_name = |k: &str, et: &str| -> String {
-                        let v = num(k).unwrap_or(0.0) as i64;
-                        super::super::enums::catalog_name(et, v).map(|n| n.to_string()).unwrap_or_else(|| v.to_string())
-                    };
-                    let reverses = payload.get("reverses").and_then(|v| v.as_bool()).map_or(0.0, |b| b as u8 as f64);
-                    let nums = vec![num("time").unwrap_or(1.0), num("repeat_count").unwrap_or(0.0), reverses, num("delay_time").unwrap_or(0.0)];
-                    let text = format!("{}.{}", enum_name("easing_style", "EasingStyle"), enum_name("easing_direction", "EasingDirection"));
+                    let (nums, text) = tween_info(payload);
                     return model::Value::Dt { ty, nums, text: Some(text), parts: vec![] };
                 }
                 let mut nums = Vec::new();
@@ -330,8 +318,8 @@ impl<'a> Conv<'a> {
             .or_else(|| ud.type_name().ok().map(|s| s.to_string_lossy().to_string()))
             .unwrap_or_else(|| "userdata".into());
         match ty.as_str() {
-            "RBXScriptConnection" => model::Value::Conn { vid: Self::vid(run, ptr) },
-            _ => model::Value::Userdata { vid: Self::vid(run, ptr), ty },
+            "RBXScriptConnection" => model::Value::Conn { vid: self.vid(run, ptr) },
+            _ => model::Value::Userdata { vid: self.vid(run, ptr), ty },
         }
     }
 
@@ -383,6 +371,41 @@ impl<'a> Conv<'a> {
     }
 }
 
+/// A TweenInfo's values (§4.3): nums = time, repeat count, reverses (0/1),
+/// delay; text = `Style.Direction`. The host writes TweenInfo as the
+/// 6-tuple `[time, style, direction, repeats, reverses, delay]` (sequences.rs);
+/// the named wire object is read too.
+pub(crate) fn tween_info(payload: &serde_json::Value) -> (Vec<f64>, String) {
+    fn number(v: Option<&serde_json::Value>) -> Option<f64> {
+        let v = v?;
+        v.as_f64()
+            .or_else(|| v.get("$enum").and_then(|e| e.get("value")).and_then(|x| x.as_f64()))
+            .or_else(|| match v.as_str().or_else(|| v.as_object().and_then(|o| o.values().next()).and_then(|x| x.as_str())) {
+                Some("inf") => Some(f64::INFINITY),
+                Some("-inf") => Some(f64::NEG_INFINITY),
+                Some("nan") => Some(f64::NAN),
+                _ => None,
+            })
+    }
+    let (time, style, direction, repeats, reverses, delay) = match payload.as_array() {
+        Some(a) => (number(a.first()), number(a.get(1)), number(a.get(2)), number(a.get(3)), a.get(4).and_then(|v| v.as_bool()), number(a.get(5))),
+        None => (
+            number(payload.get("time")),
+            number(payload.get("easing_style")),
+            number(payload.get("easing_direction")),
+            number(payload.get("repeat_count")),
+            payload.get("reverses").and_then(|v| v.as_bool()),
+            number(payload.get("delay_time")),
+        ),
+    };
+    let enum_name = |v: Option<f64>, et: &str| -> String {
+        let v = v.unwrap_or(0.0) as i64;
+        super::super::enums::catalog_name(et, v).map(|n| n.to_string()).unwrap_or_else(|| v.to_string())
+    };
+    let nums = vec![time.unwrap_or(1.0), repeats.unwrap_or(0.0), reverses.map_or(0.0, |b| b as u8 as f64), delay.unwrap_or(0.0)];
+    (nums, format!("{}.{}", enum_name(style, "EasingStyle"), enum_name(direction, "EasingDirection")))
+}
+
 fn datatype_name(tag: &str) -> String {
     let lower = tag.trim_start_matches('$').replace('_', "").to_ascii_lowercase();
     let t = lower.as_str();
@@ -430,3 +453,23 @@ pub(crate) fn code(bytes: &[u8], origin: CodeOrigin) -> model::Value {
 }
 
 pub(crate) fn _taint_unused(_: Taint) {}
+
+#[cfg(test)]
+mod tween_info_tests {
+    use super::tween_info;
+    use serde_json::json;
+
+    #[test]
+    fn reads_the_host_tuple_and_the_wire_object() {
+        // The host's 6-tuple (sequences.rs): time, style, direction, repeats, reverses, delay.
+        let (nums, text) = tween_info(&json!([2.5, 3, 1, 3, true, 0.25]));
+        assert_eq!(nums, vec![2.5, 3.0, 1.0, 0.25]);
+        assert_eq!(text, "Quad.Out");
+        let (nums, text) = tween_info(&json!([0.75, 6, 2, -1, false, 0]));
+        assert_eq!(nums, vec![0.75, -1.0, 0.0, 0.0]);
+        assert_eq!(text, "Bounce.InOut");
+        let (nums, text) = tween_info(&json!({"time": 1.5, "easing_style": 2, "easing_direction": 0, "repeat_count": 2, "reverses": true, "delay_time": 0.5}));
+        assert_eq!(nums, vec![1.5, 2.0, 1.0, 0.5]);
+        assert_eq!(text, "Back.In");
+    }
+}

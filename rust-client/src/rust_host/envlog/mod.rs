@@ -17,6 +17,8 @@ pub(crate) mod flush;
 pub(crate) mod raw;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod identity_tests;
 
 use crate::envlog::{builder::EnvLogBuilder, model::*, redact::SecretMatcher};
 use mlua::{Function, Lua, Table, Thread, Value};
@@ -727,6 +729,11 @@ fn collect_names(lua: &Lua, env: &Table, run: &mut Run) -> mlua::Result<()> {
     }
     for f in quiet {
         unsafe { lua.exec_raw::<()>((f,), |state| raw::rove_envlog_quiet_fn(state, -1))? };
+    }
+    // A named function that is freed (a script overwrote the only global
+    // holding it) must not name what is made at its address next.
+    for p in run.names.keys() {
+        flush::track(lua, *p);
     }
     let mut exec_names: Vec<String> = run.names.values().filter(|n| n.executor && !n.name.contains('.')).map(|n| n.name.clone()).collect();
     exec_names.sort();

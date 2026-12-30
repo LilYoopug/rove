@@ -1111,5 +1111,7 @@ fn a_script_global_named_r_does_not_clash() {
     let out = render_ok(&b.log);
     assert!(out.text.contains("getfenv()[\"R\"] = 5"), "{}", out.text);
     assert!(out.text.contains("getgenv()[\"R.go\"]()"), "{}", out.text);
-    assert!(out.text.contains("local R = {}") && out.text.contains("R.Notify()"));
+    // A game function the log has no value for: a stub defined where it is
+    // first called, never an R field nothing sets.
+    assert!(out.text.contains("local Notify = function(...) --[[ game function Notify ]] end") && out.text.contains("\nNotify()"), "{}", out.text);
 }

@@ -58,6 +58,15 @@ struct RepeatAgg {
     of: Option<EventKind>,
     tid: u32,
     caller: Caller,
+    /// When its first event came (`FlushState::agg_order`): open
+    /// aggregates land in the order they started.
+    started: u64,
+    t_us: u64,
+    /// `of` is a light event (no values).
+    light: bool,
+    /// The aggregate's only event, whole (converted): a "Repeat" of one
+    /// lands as that event.
+    single: Option<Event>,
 }
 
 #[derive(Default)]
@@ -67,7 +76,18 @@ pub(crate) struct FlushState {
     alive: HashSet<u32>,
     closure_chunk: HashMap<usize, u32>,
     site_counts: HashMap<Site, u64>,
+    /// Over-budget events folded since the last kept event, per site. They
+    /// land as `Repeat` events in place: before the next kept event (or at
+    /// the end of the run), never all at the bottom.
     repeats: HashMap<Site, RepeatAgg>,
+    agg_order: u64,
+    /// The last converted sample of each site's landed Repeat: a new
+    /// aggregate whose events are all light (not converted) shows it.
+    samples: HashMap<Site, EventKind>,
+    /// The seq of the last event pushed.
+    last_seq: u64,
+    /// How often each site's kept events landed the open aggregates.
+    land_triggers: HashMap<Site, u32>,
     /// A __namecall hook was installed by the script.
     pub namecall_hooked: bool,
     /// The last `_G` read: (tid, table pointer).
@@ -166,6 +186,48 @@ pub(super) fn world_ref(lua: &Lua) -> Option<std::rc::Rc<std::cell::RefCell<crat
     lua.app_data_ref::<std::rc::Weak<std::cell::RefCell<crate::rust_host::world::World>>>()?.upgrade()
 }
 
+/// The per-run identity of the object at `ptr`. A vid is never handed out
+/// twice: the VM says when a tracked object is freed (`forget_freed`), and
+/// an object later made at the same address gets a new one.
+pub(crate) fn vid_of(lua: &Lua, run: &mut Run, ptr: usize) -> Vid {
+    if let Some(v) = run.vids.get(&ptr) {
+        return *v;
+    }
+    let v = run.next_vid;
+    run.next_vid += 1;
+    if run.vids.len() < 1_000_000 {
+        run.vids.insert(ptr, v);
+        track(lua, ptr);
+    }
+    v
+}
+
+/// Ask the VM to report when the object at `ptr` is freed.
+pub(crate) fn track(lua: &Lua, ptr: usize) {
+    if ptr != 0 {
+        unsafe { raw::rove_envlog_track(lua.current_state_ptr(), ptr as *const std::ffi::c_void) };
+    }
+}
+
+/// Forget everything kept by the address of an object the GC freed: its
+/// vid, the method or global name it was read as, its chunk. The address
+/// may now hold a different function, table or thread.
+pub(crate) fn forget_freed(lua: &Lua, run: &mut Run) {
+    let mut freed: Vec<usize> = Vec::new();
+    unsafe extern "C" fn take(p: *const std::ffi::c_void, user: *mut std::ffi::c_void) {
+        let out = unsafe { &mut *(user as *mut Vec<usize>) };
+        out.push(p as usize);
+    }
+    unsafe { raw::rove_envlog_take_freed(lua.current_state_ptr(), take, &mut freed as *mut _ as *mut std::ffi::c_void) };
+    for p in freed {
+        run.vids.remove(&p);
+        run.names.remove(&p);
+        run.flush.method_names.remove(&p);
+        run.flush.read_names.remove(&p);
+        run.flush.closure_chunk.remove(&p);
+    }
+}
+
 pub(crate) fn flush(lua: &Lua, run: &mut Run) {
     let mut drain = raw::Drain { recs: std::ptr::null(), nrecs: 0, vals: std::ptr::null(), nvals: 0, reads_dropped: 0, overflow: 0, unpinned: 0 };
     unsafe {
@@ -175,6 +237,9 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
     if drain.nrecs == 0 && annotations.is_empty() {
         return;
     }
+    // Before any address of this flush is looked up: what was freed since
+    // the last one is no longer what its address holds.
+    forget_freed(lua, run);
     let recs: Vec<Rec> = if drain.nrecs == 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(drain.recs, drain.nrecs) }.to_vec() };
     let raws: Vec<RawVal> = if drain.nvals == 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(drain.vals, drain.nvals) }.to_vec() };
     // Proto facts while every proto is still pinned (through its closure).
@@ -193,6 +258,12 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
             let name = (!name.is_null()).then(|| String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(name as *const u8, len) }).into_owned());
             protos.insert(r.proto as usize, (chunk, line, name));
             run.flush.closure_chunk.insert(r.closure as usize, chunk);
+        }
+    }
+    // Caller identities while every caller closure is still pinned.
+    for r in &recs {
+        if !r.closure.is_null() {
+            vid_of(lua, run, r.closure as usize);
         }
     }
     // The values, as mlua values (refs keep them alive past the pins).
@@ -266,11 +337,7 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
             line: r.line,
             func,
             linedefined,
-            closure: (!r.closure.is_null()).then(|| *run.vids.entry(r.closure as usize).or_insert_with(|| {
-                let v = run.next_vid;
-                run.next_vid += 1;
-                v
-            })),
+            closure: (!r.closure.is_null()).then(|| vid_of(lua, run, r.closure as usize)),
         };
         let site = Site { chunk, line: r.line, pc: r.pc };
         let v0 = r.val0 as usize;
@@ -474,6 +541,12 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
             }
             raw::REC_RESULT => {
                 let Some(mut p) = run.flush.pending.remove(&r.token) else { continue };
+                if r.aux == raw::RES_DROP {
+                    // The VM took the fallback of a fast call after a yield:
+                    // the fallback's own CALL is the event.
+                    by_token.remove(&r.token);
+                    continue;
+                }
                 if let Some(list) = by_token.remove(&r.token) {
                     for a in list {
                         apply_annotation(run, &mut p, a);
@@ -861,7 +934,9 @@ fn finish_pending(conv: &mut Conv, run: &mut Run, p: PendingEv, status: u32, res
                 return;
             }
             if let LValue::Function(_) | LValue::Table(_) = results.first().unwrap_or(&LValue::Nil) {
-                run.flush.read_names.insert(results.first().map(ptr_of).unwrap_or(0), name.clone());
+                let ptr = results.first().map(ptr_of).unwrap_or(0);
+                run.flush.read_names.insert(ptr, name.clone());
+                track(conv.lua, ptr);
             }
             if name == "_G" {
                 if let Some(t @ LValue::Table(_)) = results.first() {
@@ -876,6 +951,7 @@ fn finish_pending(conv: &mut Conv, run: &mut Run, p: PendingEv, status: u32, res
             }
             if let Some(v) = results.first().filter(|v| matches!(v, LValue::Function(_))) {
                 run.flush.read_names.insert(ptr_of(v), path.join("."));
+                track(conv.lua, ptr_of(v));
             }
             if path.len() == 1 && path[0] == "_G" {
                 if let Some(t @ LValue::Table(_)) = results.first() {
@@ -893,6 +969,7 @@ fn finish_pending(conv: &mut Conv, run: &mut Run, p: PendingEv, status: u32, res
             if let (Value::Instance { .. }, Value::Str { s: method, .. }, Some(f @ LValue::Function(_))) = (&target, &key, results.first()) {
                 if run.flush.method_names.len() < 10_000 {
                     run.flush.method_names.insert(ptr_of(f), method.clone());
+                    track(conv.lua, ptr_of(f));
                 }
             }
             let kind = match env {
@@ -1144,15 +1221,45 @@ fn submit_inner(run: &mut Run, ev: Event, light: bool) {
         if is_remote_call(&ev.kind) && run.flagged.insert(Flag::RemoteSpam) {
             super::push(json!({"type":"flag","run":run.opts.run,"flag":Flag::RemoteSpam,"seq":0,"label":classify::flag_label(Flag::RemoteSpam)}));
         }
+        let (last_seq, order) = (run.flush.last_seq, run.flush.agg_order);
         let agg = run.flush.repeats.entry(site_key).or_default();
+        if agg.n == 0 {
+            agg.started = order;
+            agg.first_seq = last_seq;
+        }
         agg.n += 1;
-        // One converted sample stands for the repeat (a light one has no values).
-        if agg.of.is_none() || !light {
+        agg.single = (agg.n == 1 && !light).then(|| ev.clone());
+        // One converted sample stands for the repeat (a light one has no
+        // values: the site's earlier sample does, if it has one).
+        if !light {
             agg.of = Some(ev.kind);
+            agg.light = false;
+        } else if agg.of.is_none() {
+            match run.flush.samples.get(&site_key) {
+                Some(k) => agg.of = Some(k.clone()),
+                None => {
+                    agg.of = Some(ev.kind);
+                    agg.light = true;
+                }
+            }
         }
         agg.tid = ev.tid;
         agg.caller = ev.caller;
+        agg.t_us = ev.t_us;
+        run.flush.agg_order += 1;
         return;
+    }
+    // What was folded before this event happened before it: it lands here.
+    // A site that keeps landing them (the one kept call of a hot loop, a
+    // callback thread's end every frame) stops doing so after a few times,
+    // so a steady loop does not turn into a Repeat per iteration: its
+    // aggregates land at the next other event, or at the end.
+    if !run.flush.repeats.is_empty() {
+        let t = run.flush.land_triggers.entry(site_key).or_default();
+        if *t < LAND_TRIGGERS {
+            *t += 1;
+            land_repeats(run);
+        }
     }
     if !run.flush.lingering {
         run.flush.lingering = match &ev.kind {
@@ -1173,18 +1280,53 @@ fn submit_inner(run: &mut Run, ev: Event, light: bool) {
     run.last_event = Instant::now();
     let flags = ev.flags.clone();
     let seq = run.builder.push(ev);
-    if let Some(agg) = run.flush.repeats.get_mut(&site_key) {
-        if agg.first_seq == 0 {
-            agg.first_seq = seq;
-        }
-        agg.last_seq = seq;
-    }
+    run.flush.last_seq = seq;
     let log = run.builder.snapshot();
     let all_flags: Vec<Flag> = log.events.last().map(|e| e.flags.clone()).unwrap_or(flags);
     for flag in all_flags {
         if run.flagged.insert(flag) {
             super::push(json!({"type":"flag","run":log.run,"flag":flag,"seq":seq,"label":classify::flag_label(flag)}));
         }
+    }
+}
+
+/// How many times one site's kept events may land the open aggregates.
+const LAND_TRIGGERS: u32 = 16;
+
+/// The open aggregates become `Repeat` events at this point of the log, in
+/// the order their first events came. `first_seq..last_seq` are the events
+/// around them: they happened after `first_seq` and before `last_seq + 1`.
+fn land_repeats(run: &mut Run) {
+    let budget = run.builder.caps().site_budget as u64;
+    let mut repeats: Vec<(Site, RepeatAgg)> = run.flush.repeats.drain().filter(|(_, a)| a.n > 0 && a.of.is_some()).collect();
+    repeats.sort_by_key(|(s, a)| (a.started, *s));
+    for (site, agg) in repeats {
+        let Some(of) = agg.of else { continue };
+        if !agg.light && run.flush.samples.len() < 10_000 {
+            run.flush.samples.insert(site, of.clone());
+        }
+        if let (1, Some(ev)) = (agg.n, agg.single) {
+            // One event past the budget (a property written once more per
+            // frame): it is shown as itself, with its own values.
+            run.flush.events += 1;
+            let seq = run.builder.push(ev);
+            run.flush.last_seq = seq;
+            let log = run.builder.snapshot();
+            let flags: Vec<Flag> = log.events.last().filter(|e| e.seq == seq).map(|e| e.flags.clone()).unwrap_or_default();
+            for flag in flags {
+                if run.flagged.insert(flag) {
+                    super::push(json!({"type":"flag","run":log.run,"flag":flag,"seq":seq,"label":classify::flag_label(flag)}));
+                }
+            }
+            continue;
+        }
+        // A remote fired past its site budget is spam by definition (§7.5:
+        // more than 50 identical calls or 20 a second).
+        let flags = if is_remote_call(&of) && agg.n + budget > 50 { vec![Flag::RemoteSpam] } else { vec![] };
+        let kind = EventKind::Repeat { site, of: Box::new(of), n: agg.n, first_seq: agg.first_seq, last_seq: run.flush.last_seq };
+        run.flush.events += 1;
+        let seq = run.builder.push(Event { seq: 0, t_us: agg.t_us, tid: agg.tid, cat: Category::Other, caller: agg.caller, kind, flags, note: None, waited_us: None, errored: None });
+        run.flush.last_seq = seq;
     }
 }
 
@@ -1216,7 +1358,6 @@ fn is_remote_call(kind: &EventKind) -> bool {
 
 /// Run end: what is still pending closes `never returned`, repeats land.
 pub(crate) fn finish(run: &mut Run) {
-    let budget = run.builder.caps().site_budget as u64;
     let pending: Vec<(u32, PendingEv)> = run.flush.pending.drain().collect();
     let mut events: Vec<(u64, Event)> = Vec::new();
     for (_, p) in pending {
@@ -1229,20 +1370,7 @@ pub(crate) fn finish(run: &mut Run) {
     for (_, e) in events {
         submit(run, e);
     }
-    let mut repeats: Vec<(Site, RepeatAgg)> = run.flush.repeats.drain().collect();
-    repeats.sort_by_key(|(s, _)| *s);
-    for (site, agg) in repeats {
-        if agg.n == 0 {
-            continue;
-        }
-        let Some(of) = agg.of else { continue };
-        // A remote fired past its site budget is spam by definition (§7.5:
-        // more than 50 identical calls or 20 a second).
-        let flags = if is_remote_call(&of) && agg.n + budget > 50 { vec![Flag::RemoteSpam] } else { vec![] };
-        let kind = EventKind::Repeat { site, of: Box::new(of), n: agg.n, first_seq: agg.first_seq, last_seq: agg.last_seq };
-        run.flush.events += 1;
-        run.builder.push(Event { seq: 0, t_us: 0, tid: agg.tid, cat: Category::Other, caller: agg.caller, kind, flags, note: None, waited_us: None, errored: None });
-    }
+    land_repeats(run);
     for tid in run.flush.alive.drain().collect::<Vec<_>>() {
         run.builder.thread_end(tid, ThreadResult::StillRunning);
     }

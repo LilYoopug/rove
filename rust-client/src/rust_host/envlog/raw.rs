@@ -20,6 +20,8 @@ pub const RES_OK: u32 = 0;
 pub const RES_ERRORED: u32 = 1;
 pub const RES_LOST: u32 = 2;
 pub const RES_NEVER: u32 = 3;
+/// The record never happened (a fast call's fallback ran instead): drop it.
+pub const RES_DROP: u32 = 4;
 
 pub const F_NAMECALL: u8 = 1;
 pub const F_THROUGH_HOOK: u8 = 2;
@@ -114,6 +116,8 @@ unsafe extern "C-unwind" {
         namelen: *mut usize,
     ) -> c_int;
     pub fn rove_envlog_clear(state: *mut lua_State);
+    pub fn rove_envlog_track(state: *mut lua_State, p: *const c_void);
+    pub fn rove_envlog_take_freed(state: *mut lua_State, f: unsafe extern "C" fn(*const c_void, *mut c_void), user: *mut c_void);
     pub fn rove_envlog_totalbytes(state: *mut lua_State) -> usize;
 }
 

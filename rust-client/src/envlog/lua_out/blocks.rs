@@ -109,6 +109,14 @@ pub struct Plan {
     pub block_parent: Vec<Option<u32>>,
     pub fn_params: Vec<u32>,
     pub leftover: Vec<usize>,
+    /// Bindings used inside the bodies of the statement that makes them
+    /// (`conn = sig:Connect(function() conn:Disconnect() end)`): printed as
+    /// `local conn; conn = …`, since a `local` is not in scope in its own
+    /// initialiser.
+    pub self_ref: HashSet<u32>,
+    /// Per `fn_callee` call: the plan found the function's table bound (it
+    /// is then written `t.field`, with no stub).
+    pub field_hits: Vec<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -298,6 +306,11 @@ pub struct Renderer<'a> {
     reads_seen: HashSet<String>,
     flat: bool,
     pub fallback_bad: HashSet<u64>,
+    /// The candidate the last `def_or_ref` made (both passes).
+    last_def: Option<u32>,
+    /// Candidates of the statement being built that its bodies may use.
+    stmt_defs: Vec<u32>,
+    field_ix: usize,
 }
 
 impl<'a> Renderer<'a> {
@@ -328,6 +341,9 @@ impl<'a> Renderer<'a> {
             reads_seen: HashSet::new(),
             flat: false,
             fallback_bad: HashSet::new(),
+            last_def: None,
+            stmt_defs: Vec::new(),
+            field_ix: 0,
         };
         if mode == Mode::Plan {
             r.plan.fn_parent.clear();
@@ -423,6 +439,8 @@ impl<'a> Renderer<'a> {
                 self.plan.defs.push(DefRec { fn_id: self.cur_fn(), block: self.cur_block(), derivable, always, hint: hint.to_string() });
                 self.plan.refs.push(Vec::new());
                 self.plan.def_calls.push(Some(id));
+                self.last_def = Some(id);
+                self.stmt_defs.push(id);
                 self.make_visible(keys, id);
                 if !derivable {
                     for k in keys {
@@ -435,6 +453,7 @@ impl<'a> Renderer<'a> {
                 let ix = self.call_ix;
                 self.call_ix += 1;
                 let Some(Some(id)) = self.plan.def_calls.get(ix).copied() else { return None };
+                self.last_def = Some(id);
                 let dec = self.dec.map(|d| d.dec[id as usize].clone()).unwrap_or(Decision::None);
                 match &dec {
                     Decision::Local(_) => self.make_visible(keys, id),
@@ -448,6 +467,15 @@ impl<'a> Renderer<'a> {
                 }
                 Some(dec)
             }
+        }
+    }
+
+    /// `local n = code`, or `local n; n = code` when the statement's own
+    /// bodies use `n` (the plan pass notes which: see `Plan::self_ref`).
+    fn local_def(&mut self, n: &str, code: &str) -> String {
+        match self.last_def {
+            Some(id) if self.mode == Mode::Print && self.plan.self_ref.contains(&id) => format!("local {n}; {n} = {code}"),
+            _ => format!("local {n} = {code}"),
         }
     }
 
@@ -515,14 +543,24 @@ impl<'a> Renderer<'a> {
 
     // ---------------------------------------------------------------- values
 
-    fn keys_of(v: &Value) -> (Vec<VKey>, bool) {
+    /// A path that names exactly one instance of the log (see
+    /// `Analysis::ambiguous_paths`).
+    fn unique_path(&self, h: u128) -> bool {
+        !self.an.ambiguous_paths.contains(&h)
+    }
+
+    fn keys_of(&self, v: &Value) -> (Vec<VKey>, bool) {
         match v {
             Value::Instance { iref, path, class, .. } => {
                 let mut k = vec![VKey::Iref(instance::hash_str(b'r', iref))];
-                if !path.is_empty() {
+                // The iref is the identity. The path is a second key only
+                // when no other instance had it: two unnamed BindableEvents
+                // or a clone next to its original are different objects.
+                let unique = !path.is_empty() && self.unique_path(instance::path_hash(path));
+                if unique {
                     k.push(VKey::Path(instance::path_hash(path)));
                 }
-                (k, !path.is_empty() || class == "DataModel")
+                (k, unique || class == "DataModel")
             }
             // An executor or builtin function is written by its global name,
             // never bound to a local.
@@ -579,6 +617,10 @@ impl<'a> Renderer<'a> {
         let n = path.len();
         let mut start = None;
         for k in (1..=n).rev() {
+            // A prefix two instances share stands for neither.
+            if !self.unique_path(hs[k - 1]) {
+                continue;
+            }
             let key = VKey::Path(hs[k - 1]);
             if let Some(nm) = self.lookup(std::slice::from_ref(&key)) {
                 start = Some((nm, k));
@@ -713,7 +755,11 @@ impl<'a> Renderer<'a> {
                 }
                 let hint = Self::value_hint(v).unwrap_or_else(|| "inst".into());
                 let hs = instance::prefix_hashes(path);
-                let keys = [VKey::Iref(instance::hash_str(b'r', iref)), VKey::Path(hs[hs.len() - 1])];
+                let unique = self.unique_path(hs[hs.len() - 1]);
+                let mut keys = vec![VKey::Iref(instance::hash_str(b'r', iref))];
+                if unique {
+                    keys.push(VKey::Path(hs[hs.len() - 1]));
+                }
                 // The chain first: it must not see this value's own new binding.
                 let (mut e, bound_prefix) = self.instance_path_from(path, &hs, class, name);
                 // A service used under two or more paths gets its own local
@@ -732,7 +778,9 @@ impl<'a> Renderer<'a> {
                         }
                     }
                 }
-                let d = self.def_or_ref(&keys, true, &hint, false);
+                // An instance its path does not single out keeps its own
+                // binding everywhere (an R field out of scope), never the path.
+                let d = self.def_or_ref(&keys, unique, &hint, false);
                 let found = if d.is_none() { self.lookup(&keys) } else { None };
                 if let (Mode::Print, Some(n)) = (self.mode, found) {
                     return Expr::p(n);
@@ -752,7 +800,7 @@ impl<'a> Renderer<'a> {
                 Expr::p(format!("(nil {})", long_comment(&format!("C function {n}"))))
             }
             Value::Func { vid, kind, name, line, params, vararg } => {
-                let (keys, _) = Self::keys_of(v);
+                let (keys, _) = self.keys_of(v);
                 let multi = self.an.func_multi.contains(vid);
                 let group = self.an.func_group.get(vid).copied().filter(|g| !self.rendered_groups.contains(g));
                 if multi {
@@ -1131,23 +1179,68 @@ impl<'a> Renderer<'a> {
                     (format!("{}[{}]\u{3}{}", s.as_prefix(), lua_string(method), s.s), true)
                 }
             }
-            Callee::GameFunc { name, .. } => {
-                self.r_used |= self.mode == Mode::Print;
-                let n = name.as_deref().map(sanitize).filter(|s| !s.is_empty()).unwrap_or_else(|| "gameFunction".into());
-                (format!("R.{n}"), false)
+            Callee::GameFunc { name, script, line } => {
+                // No value to bind it from: a stub, defined where it is
+                // first called, stands for it (never an unset name).
+                let key = VKey::Hash(instance::hash_str(b'g', &format!("{name:?}\u{0}{script:?}\u{0}{line}")));
+                let hint = name.as_deref().map(sanitize).filter(|s| !s.is_empty()).unwrap_or_else(|| "gameFunction".into());
+                let what = format!("game function {}{}", name.as_deref().unwrap_or("?"), script.as_deref().map(|s| format!(" from {s}:{line}")).unwrap_or_default());
+                (self.stub_callee(key, &hint, &what, seq), false)
             }
-            Callee::ScriptFunc { vid, name, .. } => (self.fn_callee(*vid, name.as_deref()), false),
-            Callee::Unknown { vid } => (self.fn_callee(*vid, None), false),
+            Callee::ScriptFunc { vid, name, line } => (self.fn_callee(*vid, name.as_deref(), *line, seq), false),
+            Callee::Unknown { vid } => (self.fn_callee(*vid, None, -1, seq), false),
         }
     }
 
-    fn fn_callee(&mut self, vid: Vid, name: Option<&str>) -> String {
-        match self.lookup(&[VKey::Vid(vid)]) {
-            Some(n) if self.mode == Mode::Print => n,
-            _ => {
-                self.r_used |= self.mode == Mode::Print;
-                let n = name.map(sanitize).filter(|s| !s.is_empty()).unwrap_or_else(|| format!("fn{vid}"));
-                format!("R.{n}")
+    fn fn_callee(&mut self, vid: Vid, name: Option<&str>, line: i32, seq: u64) -> String {
+        // A field of a table the script got (mt.__namecall), when that table
+        // is bound and the function is not: the plan decides, the print follows.
+        if let Some((tv, field)) = self.an.field_of.get(&vid).cloned() {
+            let hit = match self.mode {
+                Mode::Plan => {
+                    let hit = self.lookup(&[VKey::Vid(vid)]).is_none() && self.lookup(&[VKey::Vid(tv)]).is_some();
+                    self.plan.field_hits.push(hit);
+                    hit
+                }
+                Mode::Print => {
+                    let ix = self.field_ix;
+                    self.field_ix += 1;
+                    self.plan.field_hits.get(ix).copied().unwrap_or(false)
+                }
+            };
+            if hit {
+                return match (self.mode, self.lookup(&[VKey::Vid(tv)])) {
+                    (Mode::Print, Some(n)) => format!("{n}{}", member(&field)),
+                    _ => format!("(nil {})", long_comment(&format!("field {field} of table #{tv}"))),
+                };
+            }
+        }
+        let hint = name.map(sanitize).filter(|s| !s.is_empty()).unwrap_or_else(|| "fn".into());
+        let what = match (name, line > 0) {
+            (Some(n), true) => format!("function {n}, line {line}: not logged where it was made"),
+            (Some(n), false) => format!("function {n}: not logged where it was made"),
+            (None, true) => format!("function at line {line}: not logged where it was made"),
+            (None, false) => "a function the log did not see being made".to_string(),
+        };
+        self.stub_callee(VKey::Vid(vid), &hint, &what, seq)
+    }
+
+    /// The name of a called value: its binding if one is in scope, else a
+    /// stub `local fn = function(...) end` bound right before this
+    /// statement (the same calls in both passes: `def_or_ref` decides).
+    fn stub_callee(&mut self, key: VKey, hint: &str, what: &str, seq: u64) -> String {
+        let keys = [key];
+        match self.def_or_ref(&keys, false, hint, true) {
+            None => match self.lookup(&keys) {
+                Some(n) if self.mode == Mode::Print => n,
+                _ => format!("(nil {})", long_comment(what)),
+            },
+            Some(dec) => {
+                let stub = format!("function(...) {} end", long_comment(what));
+                match self.prebind(&dec, stub.clone(), seq, String::new()) {
+                    Some(n) => n,
+                    None => format!("({stub})"),
+                }
             }
         }
     }
@@ -1200,6 +1293,20 @@ impl<'a> Renderer<'a> {
             EventKind::EnvRead { table, key, value } => {
                 let t = self.env_table(table, seq);
                 let k = self.key_access(key, seq);
+                // A value a later statement uses (`mt.__namecall`, called
+                // right after) is bound here, where it was read.
+                let (keys, derivable) = self.keys_of(value);
+                if allow_def && !keys.is_empty() && matches!(value, Value::Func { .. } | Value::Table { .. } | Value::Userdata { .. }) {
+                    let hint = match key {
+                        Value::Str { s, .. } if !sanitize(s.trim_start_matches('_')).is_empty() => sanitize(s.trim_start_matches('_')),
+                        _ => Self::value_hint(value).unwrap_or_else(|| "value".into()),
+                    };
+                    match self.def_or_ref(&keys, derivable, &hint, false) {
+                        Some(Decision::Local(n)) => return Some(mk(format!("local {n} = {}{}", t.as_prefix(), k), self.finish_comment(e, vec![]), false)),
+                        Some(Decision::R(n)) => return Some(mk(format!("R.{n} = {}{}", t.as_prefix(), k), self.finish_comment(e, vec![]), false)),
+                        _ => {}
+                    }
+                }
                 if !self.read_once(format!("e:{}{}", t.s, k)) {
                     return None;
                 }
@@ -1218,7 +1325,7 @@ impl<'a> Renderer<'a> {
             EventKind::Index { target, key, value } => {
                 let t = self.val(target, seq);
                 let access = format!("{}{}", t.as_prefix(), member(key));
-                let (keys, derivable) = Self::keys_of(value);
+                let (keys, derivable) = self.keys_of(value);
                 let bind = allow_def && !keys.is_empty() && !matches!(value, Value::Ref { .. });
                 let d = if bind {
                     // Named after what was read: `Players.LocalPlayer` is
@@ -1312,11 +1419,12 @@ impl<'a> Renderer<'a> {
                 }
                 // Bind the results a later statement uses.
                 let mut binds: Vec<Option<Decision>> = Vec::new();
+                let mut bind_ids: Vec<u32> = Vec::new();
                 let mut was_ref = false;
                 if let (true, Some(r)) = (allow_def, ret) {
                     let base = callee_name(callee).unwrap_or("");
                     for (pos, rv) in r.iter().enumerate().take(8) {
-                        let (keys, derivable) = Self::keys_of(rv);
+                        let (keys, derivable) = self.keys_of(rv);
                         if keys.is_empty() || matches!(rv, Value::Ref { .. }) {
                             binds.push(None);
                             continue;
@@ -1328,7 +1436,15 @@ impl<'a> Renderer<'a> {
                                 _ => "inst".into(),
                             },
                             (Value::Instance { .. }, "GetService") => Self::value_hint(rv).unwrap_or_default(),
-                            (Value::Instance { .. }, _) => Self::value_hint(rv).unwrap_or_default(),
+                            // TweenService:Create makes a Tween (a host userdata here).
+                            (Value::Instance { .. } | Value::Userdata { .. }, "Create")
+                                if matches!(callee, Callee::Method { class, .. } if class == "TweenService") =>
+                            {
+                                "tween".into()
+                            }
+                            (Value::Instance { class, .. }, "Create") => lower_first(class),
+                            // Named for the call that made it (a clone is not its original).
+                            (Value::Instance { .. }, _) => call_hint(base).map(str::to_string).or_else(|| Self::value_hint(rv)).unwrap_or_default(),
                             (_, "Drawing.new") => match args.first() {
                                 Some(Value::Str { s, .. }) => format!("{}Drawing", lower_first(s)),
                                 _ => "drawing".into(),
@@ -1343,6 +1459,8 @@ impl<'a> Renderer<'a> {
                         let d = self.def_or_ref(&keys, derivable, &hint, false);
                         if d.is_none() {
                             was_ref = true;
+                        } else if let Some(id) = self.last_def {
+                            bind_ids.push(id);
                         }
                         binds.push(d);
                     }
@@ -1403,9 +1521,16 @@ impl<'a> Renderer<'a> {
                     }
                     Some(last) => {
                         let slots = &names[..=last];
+                        // `local old; old = hookfunction(f, function(...) return old(...) end)`:
+                        // the bodies use the names, so they are declared first.
+                        let self_ref = self.mode == Mode::Print && bind_ids.iter().any(|id| self.plan.self_ref.contains(id));
                         if slots.iter().all(|n| matches!(n, Some((true, _)))) {
                             let l: Vec<&str> = slots.iter().map(|n| n.as_ref().unwrap().1.as_str()).collect();
-                            format!("local {} = {call}", l.join(", "))
+                            if self_ref {
+                                format!("local {0}; {0} = {call}", l.join(", "))
+                            } else {
+                                format!("local {} = {call}", l.join(", "))
+                            }
                         } else {
                             let locals: Vec<&str> = slots.iter().filter_map(|n| n.as_ref().filter(|x| x.0).map(|x| x.1.as_str())).collect();
                             let targets: Vec<String> = slots
@@ -1493,7 +1618,7 @@ impl<'a> Renderer<'a> {
                 let mut keys = vec![VKey::Tid(*child)];
                 if let Some(EventKind::Call { ret: Some(r), .. }) = partner.map(|p| &p.kind) {
                     if let Some(rv) = r.first() {
-                        for k in Self::keys_of(rv).0 {
+                        for k in self.keys_of(rv).0 {
                             if !keys.contains(&k) {
                                 keys.push(k);
                             }
@@ -1507,7 +1632,7 @@ impl<'a> Renderer<'a> {
                 };
                 let dd = if allow_def && !block_like && !deep { self.def_or_ref(&keys, false, hint, false) } else { None };
                 match dd {
-                    Some(Decision::Local(n)) => code = format!("local {n} = {code}"),
+                    Some(Decision::Local(n)) => code = self.local_def(&n, &code),
                     Some(Decision::R(n)) => code = format!("R.{n} = {code}"),
                     _ => {}
                 }
@@ -1532,10 +1657,10 @@ impl<'a> Renderer<'a> {
                     ConnectHow::Callback { member: m } => format!("{}{} = {}", target.as_prefix(), member(m), f.s),
                 };
                 if !matches!(how, ConnectHow::Callback { .. }) && allow_def {
-                    let mut keys = Self::keys_of(conn).0;
+                    let mut keys = self.keys_of(conn).0;
                     if let Some(EventKind::Call { ret: Some(r), .. }) = partner.map(|p| &p.kind) {
                         if let Some(rv) = r.first() {
-                            for k in Self::keys_of(rv).0 {
+                            for k in self.keys_of(rv).0 {
                                 if !keys.contains(&k) {
                                     keys.push(k);
                                 }
@@ -1545,7 +1670,7 @@ impl<'a> Renderer<'a> {
                     if !keys.is_empty() {
                         let hint = if event_name.is_empty() { "conn".to_string() } else { format!("{}Conn", lower_first(&event_name)) };
                         match self.def_or_ref(&keys, false, &hint, false) {
-                            Some(Decision::Local(n)) => code = format!("local {n} = {code}"),
+                            Some(Decision::Local(n)) => code = self.local_def(&n, &code),
                             Some(Decision::R(n)) => code = format!("R.{n} = {code}"),
                             _ => {}
                         }
@@ -1665,6 +1790,7 @@ impl<'a> Renderer<'a> {
             self.owned = gs.clone();
         }
         self.bodies.clear();
+        self.stmt_defs.clear();
         let mut st = self.stmt_for(e, idx, &e.kind, true);
         self.owned = saved_owned;
         if !self.bodies.is_empty() {
@@ -1680,8 +1806,20 @@ impl<'a> Renderer<'a> {
         for p in pre {
             self.emit(p);
         }
+        let defs = std::mem::take(&mut self.stmt_defs);
         if let Some(st) = st {
+            // A use recorded while this statement's bodies are written is a
+            // use inside them.
+            let before: Vec<(u32, usize)> = match self.mode {
+                Mode::Plan if !st.bodies.is_empty() => defs.iter().map(|&id| (id, self.plan.refs[id as usize].len())).collect(),
+                _ => Vec::new(),
+            };
             self.emit(st);
+            for (id, n) in before {
+                if self.plan.refs[id as usize].len() > n {
+                    self.plan.self_ref.insert(id);
+                }
+            }
         }
     }
 

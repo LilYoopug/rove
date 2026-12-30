@@ -18,6 +18,8 @@ mod literal;
 mod names;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod identity_tests;
 
 use std::collections::HashSet;
 
