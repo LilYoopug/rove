@@ -77,6 +77,11 @@ int rbx_export_keying_material(void *conn, uint8_t *out, size_t out_len,
                                const char *label, size_t label_len,
                                const uint8_t *context, size_t context_len);
 
+/* The ff00 capability mask this client offers (LE u64 in the extension) in
+ * *offered; the server's echo of it in *peer. Returns 1 once the echo arrived
+ * (EncryptedExtensions), 0 before or if the server sent none. */
+int rbx_capabilities(void *conn, uint64_t *offered, uint64_t *peer);
+
 /* Pending TLS alert code (0 if none). */
 int rbx_alert(void *conn);
 

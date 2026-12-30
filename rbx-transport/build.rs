@@ -63,6 +63,20 @@ fn main() {
         );
     }
 
+    // ---- the LZ4 block codec for compressed connection messages (bit 22) ----
+    // Always compiled from source: it is the public reference LZ4 (vendor/lz4,
+    // v1.10.0), wrapped so none of its symbols leave this archive.
+    let lz4_dir = manifest.join("..").join("vendor").join("lz4");
+    cc::Build::new()
+        .file(manifest.join("csrc").join("rbx_lz4.c"))
+        .include(&lz4_dir)
+        .opt_level(3)
+        .warnings(false)
+        .compile("rbx_lz4");
+    println!("cargo:rerun-if-changed=csrc/rbx_lz4.c");
+    println!("cargo:rerun-if-changed={}", lz4_dir.join("lz4.c").display());
+    println!("cargo:rerun-if-changed={}", lz4_dir.join("lz4.h").display());
+
     // ---- OpenSSL 3.5+ static libs (the shim links against them) ----
     let ossl = openssl_dir();
     for sub in ["lib", "lib64"] {

@@ -48,6 +48,9 @@ pub enum TransportError {
     Routing(ChannelError),
     /// The account's proxy could not open a UDP relay for this connection.
     ProxyRelay,
+    /// A compressed (0xA9, capability bit 22) message did not decompress; the
+    /// real client disconnects on this too.
+    Decompression,
 }
 
 impl std::fmt::Display for TransportError {
@@ -92,6 +95,7 @@ impl std::fmt::Display for TransportError {
             Self::ProxyRelay => {
                 f.write_str("the account's proxy could not relay the game connection (UDP)")
             }
+            Self::Decompression => f.write_str("a compressed connection message did not decompress"),
         }
     }
 }
