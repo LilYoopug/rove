@@ -325,6 +325,20 @@ fn start_checked(lua: &Lua, function: &Function, env: &Table, source: &str, opts
     result
 }
 
+/// The live client's place id and the first 8 characters of its server's
+/// JobId, read from the DataModel (None in a world without them).
+fn client_place(lua: &Lua) -> (Option<i64>, Option<String>) {
+    let Some(world) = flush::world_ref(lua) else { return (None, None) };
+    let game = world.borrow().nodes.class_ids_unordered(&["DataModel"]).into_iter().next();
+    let Some(game) = game else { return (None, None) };
+    let get = |key: &str| crate::rust_host::world::get_property(&world, &game, key).ok();
+    let place_id = get("PlaceId").and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64))).filter(|p| *p > 0);
+    let job_prefix = get("JobId")
+        .and_then(|v| v.as_str().map(|s| s.chars().take(8).collect::<String>()))
+        .filter(|s| !s.is_empty());
+    (place_id, job_prefix)
+}
+
 fn start_inner(lua: &Lua, function: &Function, env: &Table, source: &str, opts: Options) -> Result<(), String> {
     let e = |e: mlua::Error| e.to_string();
     // The prelude's keys (Execute's prelude, instances.rs), set as it does:
@@ -344,7 +358,9 @@ fn start_inner(lua: &Lua, function: &Function, env: &Table, source: &str, opts: 
     let mode = if sandbox {
         ModeInfo::Sandbox { allow_network: opts.allow_network, fake_status: opts.fake_http.status }
     } else {
-        ModeInfo::Client { place_id: None, place_name: None, job_prefix: None, account_display: None }
+        // The place and server this client is in (the .lua header names them).
+        let (place_id, job_prefix) = client_place(lua);
+        ModeInfo::Client { place_id, place_name: None, job_prefix, account_display: None }
     };
     let script = ScriptInfo {
         name: sanitize_name(&opts.script_name),

@@ -162,7 +162,7 @@ pub(crate) fn http_detail(
     }
 }
 
-fn world_ref(lua: &Lua) -> Option<std::rc::Rc<std::cell::RefCell<crate::rust_host::world::World>>> {
+pub(super) fn world_ref(lua: &Lua) -> Option<std::rc::Rc<std::cell::RefCell<crate::rust_host::world::World>>> {
     lua.app_data_ref::<std::rc::Weak<std::cell::RefCell<crate::rust_host::world::World>>>()?.upgrade()
 }
 
