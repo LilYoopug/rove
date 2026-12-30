@@ -16,6 +16,58 @@ use tungstenite::{stream::MaybeTlsStream, Message, WebSocket};
 
 type Socket = WebSocket<MaybeTlsStream<DeadlineStream>>;
 
+/// Env log (env.rove.wtf): a sandbox whose requests really go out reaches public addresses only,
+/// so a script can't reach the runner's own services or its private network (loopback, private,
+/// link-local, CGNAT, multicast; names are checked after the lookup, redirects included). Set
+/// once for the process (a sandbox client is its own worker) and only on direct connections: a
+/// proxy looks names up itself. Off everywhere else.
+static PUBLIC_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn set_public_only() {
+    if cfg!(test) || crate::egress::active() || std::env::var_os("ROVE_CLIENT_HTTP_PROXY_FILE").is_some() {
+        return;
+    }
+    PUBLIC_ONLY.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether `ip` is a public address (the env-log sandbox's guard).
+pub(crate) fn is_public(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !(v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast()
+                || o[0] == 0
+                || (o[0] == 100 && (o[1] & 0xc0) == 64)
+                || (o[0] == 198 && (o[1] & 0xfe) == 18)
+                || o[0] >= 240)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public(IpAddr::V4(v4));
+            }
+            let first = v6.segments()[0];
+            !(v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80)
+        }
+    }
+}
+
+/// `addresses` with the non-public ones taken out when `public_only`; an error when none is left.
+fn keep_public(addresses: Vec<std::net::SocketAddr>, public_only: bool) -> io::Result<Vec<std::net::SocketAddr>> {
+    if !public_only {
+        return Ok(addresses);
+    }
+    let kept: Vec<_> = addresses.into_iter().filter(|a| is_public(a.ip())).collect();
+    if kept.is_empty() {
+        return Err(io::Error::new(ErrorKind::PermissionDenied, "env log sandbox: local and private addresses can't be reached"));
+    }
+    Ok(kept)
+}
+
+fn public_only() -> bool {
+    PUBLIC_ONLY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Adds an absolute deadline to each blocking socket operation. The deadline
 /// is shared by TCP/TLS/WebSocket redirect attempts. DNS resolution itself
 /// uses the platform's blocking resolver and cannot be interrupted here.
@@ -505,6 +557,7 @@ fn connect_socket_with_timeout(raw: &str, deadline_budget: Duration) -> Result<S
                     .map_err(|e| e.to_string())?
                     .collect::<Vec<_>>(),
             };
+            let addresses = keep_public(addresses, public_only()).map_err(|e| e.to_string())?;
             let mut connected = None;
             let mut last_connect_error = None;
             for address in addresses {
@@ -670,7 +723,8 @@ fn http_request(v: &Value) -> Result<Value, HttpFailure> {
         .get_or_init(|| {
             let builder = crate::egress::agent_builder()
                 .timeout(HTTP_REQUEST_TIMEOUT)
-                .redirects(3);
+                .redirects(3)
+                .resolver(|netloc: &str| keep_public(netloc.to_socket_addrs()?.collect(), public_only()));
             // The account's proxy (egress) already carries every request;
             // ROVE_CLIENT_HTTP_PROXY_FILE is for sessions without one.
             let client_proxy = if crate::egress::active() { None } else { client_http_proxy()? };
@@ -2173,6 +2227,21 @@ mod tests {
         let body = agent.get("http://example.invalid/ip").call().unwrap().into_string().unwrap();
         assert_eq!(body, "proxied");
         assert!(server.join().unwrap().starts_with("GET http://example.invalid/ip HTTP/1.1"));
+    }
+
+    #[test]
+    fn env_log_sandbox_reaches_public_addresses_only() {
+        use std::net::{IpAddr, SocketAddr};
+        for private in ["127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "::1", "fd00::1", "fe80::1", "::ffff:127.0.0.1", "224.0.0.1"] {
+            assert!(!is_public(private.parse::<IpAddr>().unwrap()), "{private}");
+        }
+        for public in ["93.184.215.14", "1.1.1.1", "2606:4700::1111", "149.28.67.232"] {
+            assert!(is_public(public.parse::<IpAddr>().unwrap()), "{public}");
+        }
+        let mixed: Vec<SocketAddr> = vec!["127.0.0.1:80".parse().unwrap(), "1.1.1.1:80".parse().unwrap()];
+        assert_eq!(keep_public(mixed.clone(), true).unwrap(), vec!["1.1.1.1:80".parse::<SocketAddr>().unwrap()]);
+        assert_eq!(keep_public(mixed, false).unwrap().len(), 2);
+        assert!(keep_public(vec!["10.0.0.1:443".parse().unwrap()], true).is_err());
     }
 
     fn trace_test_path() -> PathBuf {

@@ -485,6 +485,10 @@ fn start_inner(lua: &Lua, function: &Function, env: &Table, source: &str, opts: 
             let mut n = n.borrow_mut();
             *n = NetUse { caps: allow.then(|| run.opts.net.clone()), ..NetUse::default() };
         });
+        if allow {
+            // Real requests from a sandbox reach public addresses only (network.rs).
+            crate::network::set_public_only();
+        }
     }
     SANDBOX.with(|s| s.set(sandbox));
     ALLOW_NETWORK.with(|s| s.set(run.opts.allow_network));
