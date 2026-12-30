@@ -1241,6 +1241,25 @@ impl Simulation {
                 Err(reason) => {
                     if reason != "awaiting_physical_step" {
                         self.skip(reason);
+                        if self.granted.contains(&id) && self.grant_samples.len() < 8
+                            && !self.grant_samples.iter().any(|s| s["id"] == json!(id) && s["failed"] == json!(reason))
+                        {
+                            // What the received record held when a part given
+                            // in motion could not be stepped.
+                            let node = view.read_only_node(&id);
+                            let keys: Vec<String> = node.as_ref().and_then(|n| match n.properties() {
+                                rove_client_core::world::ReadOnlyField::Value(map) => Some(map.keys().take(96).cloned().collect()),
+                                _ => None,
+                            }).unwrap_or_default();
+                            let pick = |key: &str| view.get_property(&id, key);
+                            self.grant_samples.push(json!({"id":id,"failed":reason,"class":view.class_name(&id),
+                                "creation_complete":node.as_ref().and_then(|n| n.record_field("received_creation_complete")),
+                                "Material":pick("Material"),"MaterialVariant":pick("MaterialVariant"),
+                                "MaterialVariantSerialized":pick("MaterialVariantSerialized"),
+                                "CustomPhysicalProperties":pick("CustomPhysicalProperties"),
+                                "CurrentPhysicalProperties":pick("CurrentPhysicalProperties"),"Mass":pick("Mass"),
+                                "properties":keys}));
+                        }
                     }
                     // A handed-over part that cannot be stepped is sent
                     // where it is (and sleeps), as before it was simulated.
