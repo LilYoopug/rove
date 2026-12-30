@@ -1367,3 +1367,24 @@ fn a_c_method_read_off_an_instance_is_written_as_its_member() {
     assert!(t.contains("hookfunction(LocalPlayer.Kick, ") || t.contains("hookfunction(game:GetService(\"Players\").LocalPlayer.Kick, "), "{t}");
     assert!(!t.contains("C function Kick ]])"), "{t}");
 }
+
+/// Item 10 (merge review): a function pcall'd three times is three runs of
+/// it, never one body with its three errors in a row (the second and third
+/// would be dead code after the first error when the log is replayed).
+#[test]
+fn a_function_pcalled_three_times_is_three_runs() {
+    let mut b = B::new("pcall3.lua");
+    let mid = func(20, Some("mid"), 2, &[]);
+    for k in 0..3u32 {
+        b.ev(1, 3 + k as i32, call(builtin("pcall"), None, vec![mid.clone()], Some(vec![Value::Bool { v: false }, s("LocalScript:1: deep")])));
+        let e = b.ev(1, 1, call(builtin("error"), None, vec![s("deep")], None));
+        e.caller.closure = Some(20);
+        e.caller.within = Some(20);
+        e.errored = Some("error".into());
+        b.ev(1, 3 + k as i32, call(builtin("print"), None, vec![n(k as f64)], None));
+    }
+    let out = render_ok(&b.log);
+    let t = &out.text;
+    assert_eq!(t.matches("error(\"deep\")").count(), 1, "{t}");
+    assert!(t.contains("(ran 2 more times with the same calls)"), "{t}");
+}

@@ -405,7 +405,11 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
     for tid in &tids {
         let list = a.thread_events[tid].clone();
         let mut offered: HashSet<Vid> = HashSet::new();
-        let mut moved: HashMap<Vid, Vec<usize>> = HashMap::new();
+        // Runs of functions a call ran on this thread (pcall(mid)): one per
+        // stretch, so three pcall(mid) are three runs of mid, not one body
+        // with three errors in a row.
+        let mut moved: Vec<(Vid, Vec<usize>)> = Vec::new();
+        let mut open_moved: HashMap<Vid, usize> = HashMap::new();
         // Hook runs: (vid, events), one entry per contiguous stretch.
         let mut hook_runs: Vec<(Vid, Vec<usize>)> = Vec::new();
         let mut open_run: Option<usize> = None;
@@ -425,8 +429,16 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
             open_run = None;
             let home = e.caller.closure.filter(|c| offered.contains(c)).or_else(|| e.caller.within.filter(|c| offered.contains(c)));
             if let Some(c) = home {
-                moved.entry(c).or_default().push(i);
+                match open_moved.get(&c) {
+                    Some(&r) => moved[r].1.push(i),
+                    None => {
+                        open_moved.insert(c, moved.len());
+                        moved.push((c, vec![i]));
+                    }
+                }
             } else {
+                // Back on the thread's own code: the runs so far are over.
+                open_moved.clear();
                 keep.push(i);
             }
             if let EventKind::Call { args, .. } = &e.kind {
@@ -442,7 +454,7 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
             continue;
         }
         a.thread_events.insert(*tid, keep);
-        let mut by_vid: Vec<(Vid, Vec<usize>)> = moved.into_iter().collect();
+        let mut by_vid: Vec<(Vid, Vec<usize>)> = moved;
         by_vid.extend(hook_runs);
         by_vid.sort_by_key(|(_, l)| l[0]);
         for (vid, l) in by_vid {
