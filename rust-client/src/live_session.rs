@@ -4711,6 +4711,22 @@ fn worker(
                     (None, Some(b)) => Some(b),
                     (None, None) => None,
                 };
+                // A real client reads the newest server step as it arrives. This
+                // loop can reach a message seconds after the network thread got it
+                // (a busy world), and the newest step it has handled is then that
+                // much older than the server: the estimator's offset stamped every
+                // owned-part record that far in the past (Fisch at Moosewood, world
+                // 12-16 s behind: a second account saw the bobber's first two
+                // flight records and never its landing; with this, it sees every
+                // record within ~0.1 s of the send and the server reacts to the
+                // landing). The server step clock counts from each report's
+                // arrival, so its estimate for now is the step a client that
+                // keeps up would have just read.
+                let projected = world.input_clock.snapshot().map(|clock| clock.estimate(Instant::now()));
+                let remote_step = match (remote_step, projected) {
+                    (Some(seen), Some(now)) => Some(if (now.wrapping_sub(seen) as i32) > 0 { now } else { seen }),
+                    (seen, now) => seen.or(now),
+                };
                 // While the send loop lags, this tick's poses and contacts
                 // wait in the world for the next tick (never a session end).
                 if let Err(error) = emit_owned_parts(&mut world, &outgoing, &reply_budget, remote_step) {
