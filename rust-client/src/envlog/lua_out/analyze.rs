@@ -58,6 +58,10 @@ pub struct Analysis {
     /// A function first seen as a named field of a call's result table
     /// (getrawmetatable(game).__namecall): vid -> (table vid, field).
     pub field_of: HashMap<Vid, (Vid, String)>,
+    /// A C function first read off an instance (`lp.Kick`, `game.GetService`):
+    /// vid -> (seq of the read, the instance, the member). Handed on as a
+    /// value (hookfunction(lp.Kick, ...)) it is written as that member.
+    pub c_member_of: HashMap<Vid, (u64, Value, String)>,
     /// Instance path keys (`instance::prefix_hashes`) that two or more
     /// distinct instances had (two unnamed BindableEvents, a clone next to
     /// its original, three TextButtons in one ScreenGui): such a path names
@@ -225,6 +229,11 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
     hook_runs_seen(log, &mut a.hook_ran);
     for (i, e) in events.iter().enumerate() {
         a.thread_events.entry(e.tid).or_default().push(i);
+        if let EventKind::Index { target: t @ Value::Instance { .. }, key, value: Value::Func { vid, kind: crate::envlog::model::FuncKind::C, .. } } = &e.kind {
+            if super::literal::is_ident(key) {
+                a.c_member_of.entry(*vid).or_insert((e.seq, t.clone(), key.clone()));
+            }
+        }
         if let EventKind::Call { ret: Some(r), .. } = &e.kind {
             if let Some(Value::Table { vid: tv, array, hash, .. }) = r.first() {
                 for (k, el) in array.iter().enumerate().take(64) {

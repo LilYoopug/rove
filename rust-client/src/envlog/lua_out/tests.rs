@@ -1351,3 +1351,19 @@ fn an_imported_signal_that_is_connected_is_bound_where_read() {
     assert!(t.contains("childAdded:Connect(function(c)"), "{t}");
     assert!(!t.contains("RBXScriptSignal userdata"), "{t}");
 }
+
+/// Item 8/11 (merge review): a C function read off an instance and handed
+/// on (hookfunction(lp.Kick, ...)) is written as that member, never
+/// `(nil --[[ C function Kick ]])`.
+#[test]
+fn a_c_method_read_off_an_instance_is_written_as_its_member() {
+    let mut b = B::new("kick.lua");
+    let lp = inst("iref:lp", "Player", vec![seg("Players", SegVia::Service, "Players"), seg("LocalPlayer", SegVia::Index, "Player")]);
+    let kick = Value::Func { vid: 70, kind: FuncKind::C, name: Some("Kick".into()), line: -1, params: vec![], vararg: false };
+    b.ev(1, 2, EventKind::Index { target: lp.clone(), key: "Kick".into(), value: kick.clone() });
+    b.ev(1, 2, call(exec("hookfunction"), None, vec![kick, func(71, None, 2, &[])], None));
+    let out = render_ok(&b.log);
+    let t = &out.text;
+    assert!(t.contains("hookfunction(LocalPlayer.Kick, ") || t.contains("hookfunction(game:GetService(\"Players\").LocalPlayer.Kick, "), "{t}");
+    assert!(!t.contains("C function Kick ]])"), "{t}");
+}

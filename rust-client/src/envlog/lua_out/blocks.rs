@@ -796,7 +796,13 @@ impl<'a> Renderer<'a> {
             Value::Func { kind: FuncKind::Executor | FuncKind::Builtin, name: Some(n), .. } if self.known_global(n) => Expr::p(n.clone()),
             // A C function the script got from an object (game.GetService):
             // no bare name for it.
-            Value::Func { kind: FuncKind::Executor | FuncKind::Builtin | FuncKind::C, name: Some(n), .. } if global_path(n) => {
+            Value::Func { vid, kind: FuncKind::Executor | FuncKind::Builtin | FuncKind::C, name: Some(n), .. } if global_path(n) => {
+                // Read off an instance before this: written as that member
+                // (`LocalPlayer.Kick`), so the log replays.
+                if let Some((_, target, key)) = self.an.c_member_of.get(vid).filter(|(at, _, _)| *at < seq).cloned() {
+                    let t = self.val(&target, seq);
+                    return Expr::p(format!("{}{}", t.as_prefix(), member(&key)));
+                }
                 Expr::p(format!("(nil {})", long_comment(&format!("C function {n}"))))
             }
             Value::Func { vid, kind, name, line, params, vararg } => {
