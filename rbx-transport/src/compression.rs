@@ -67,6 +67,12 @@ pub const NEVER_COMPRESSED: [u8; 9] = [0x8a, 0x8d, 0x90, 0x95, 0x97, 0x9c, 0xa8,
 pub const UNCOMPRESSED_SIZE_LIMIT: usize = 10_000;
 /// The client's absolute bound on a stated length (0x7E000000, LZ4's max input).
 const LZ4_MAX_INPUT: usize = 0x7E00_0000;
+/// The most a received compressed message may state, whatever the caller
+/// passes: the buffer is allocated before LZ4 runs, so a 6-byte message must
+/// not be able to ask for megabytes. The real client refuses anything above
+/// 9999 (live flag 10000), and the server's send rule never produces more;
+/// 64 KiB leaves room for Roblox raising that flag without ending sessions.
+pub const RECEIVE_LIMIT: usize = 64 * 1024;
 
 /// Whether a negotiated mask (offer AND server mask) switches compression on.
 /// A mask that also carries bit 25 or 35 asks for framing Rove does not
@@ -136,20 +142,24 @@ fn read_leb128(data: &[u8]) -> Option<(u32, usize)> {
 }
 
 /// Decompress one received `A9` message into the original message (id byte
-/// first). `max_len` bounds the stated length; pass at least
-/// [`UNCOMPRESSED_SIZE_LIMIT`] - 1 (what the real client accepts). Rove's
-/// callers pass their own frame limit, so a server that raises the limit does
-/// not end the session.
+/// first). The stated length is bounded by `max_len` and never above
+/// [`RECEIVE_LIMIT`]; pass at least [`UNCOMPRESSED_SIZE_LIMIT`] - 1 (what the
+/// real client accepts). A block can expand at most 255:1, so a length the
+/// block cannot reach is refused before anything is allocated.
 pub fn decompress_message(message: &[u8], max_len: usize) -> Result<Vec<u8>, CompressionError> {
     if !is_compressed(message) {
         return Err(CompressionError::BadHeader);
     }
     let (stated, width) = read_leb128(&message[1..]).ok_or(CompressionError::BadHeader)?;
     let stated = stated as usize;
-    if stated == 0 || stated > LZ4_MAX_INPUT || stated > max_len {
+    let block = &message[1 + width..];
+    if stated == 0
+        || stated > LZ4_MAX_INPUT
+        || stated > max_len.min(RECEIVE_LIMIT)
+        || stated > block.len().saturating_mul(255)
+    {
         return Err(CompressionError::BadSize);
     }
-    let block = &message[1 + width..];
     let block_len = c_int::try_from(block.len()).map_err(|_| CompressionError::BadSize)?;
     let mut out = vec![0u8; stated];
     // SAFETY: `block` and `out` are valid for the lengths passed;
@@ -346,8 +356,63 @@ mod tests {
         };
         nested.truncate(start + n as usize);
         assert_eq!(decompress_message(&nested, 9999), Err(CompressionError::Nested));
+        // A tiny message stating a huge length is refused before any
+        // allocation, whatever limit the caller passes.
+        let mut huge = vec![0xA9];
+        write_leb128(&mut huge, 0x7E00_0000);
+        huge.extend_from_slice(&[0x1f, 0xd0]);
+        assert_eq!(decompress_message(&huge, usize::MAX), Err(CompressionError::BadSize));
+        let mut over = vec![0xA9];
+        write_leb128(&mut over, (RECEIVE_LIMIT + 1) as u32);
+        over.extend(std::iter::repeat_n(0xffu8, 1024));
+        assert_eq!(decompress_message(&over, usize::MAX), Err(CompressionError::BadSize));
+        // More than the block could ever expand to (255:1).
+        let mut ratio = vec![0xA9];
+        write_leb128(&mut ratio, 256);
+        ratio.push(0x00);
+        assert_eq!(decompress_message(&ratio, 9999), Err(CompressionError::BadSize));
         // Off: an A9 passes through untouched (the real client treats it as unknown).
         assert_eq!(incoming(good.clone(), false, 9999).unwrap(), good);
+    }
+
+    #[test]
+    fn random_and_mutated_input_never_crashes_or_overruns() {
+        // xorshift: deterministic garbage, truncations and bit flips of a good
+        // message. Every result is either an error or exactly the stated length.
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut plain = vec![0xd0];
+        plain.extend((0..1500u32).map(|i| (i % 37) as u8));
+        let good = compress_message(&plain).unwrap();
+        for round in 0..20_000 {
+            let mut message = if round % 2 == 0 {
+                let len = (next() % 600) as usize;
+                let mut m: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+                m.insert(0, 0xA9);
+                m
+            } else {
+                let mut m = good.clone();
+                for _ in 0..1 + next() % 4 {
+                    let at = (next() as usize) % m.len();
+                    m[at] ^= 1 << (next() % 8);
+                }
+                m.truncate(1 + (next() as usize) % m.len());
+                m
+            };
+            if round % 7 == 0 {
+                message[0] = 0xA9;
+            }
+            if let Ok(out) = decompress_message(&message, usize::MAX) {
+                let (stated, _) = read_leb128(&message[1..]).unwrap();
+                assert_eq!(out.len(), stated as usize);
+                assert!(out.len() <= RECEIVE_LIMIT);
+            }
+        }
     }
 
     /// Captured from a real Mac 0.751.0.7511587 session (30 Dec 2026, owner's
