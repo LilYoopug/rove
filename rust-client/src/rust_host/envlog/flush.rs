@@ -831,7 +831,7 @@ fn finish_pending(conv: &mut Conv, run: &mut Run, p: PendingEv, status: u32, res
         }
     }
     let mut flags = p.flags.clone();
-    if p.redacted || conv.redacted == Some(Redaction::Cookie) {
+    if (p.redacted || conv.redacted == Some(Redaction::Cookie)) && !flags.contains(&Flag::Cookie) {
         flags.push(Flag::Cookie);
     }
     if conv.redacted == Some(Redaction::Secret) && !flags.contains(&Flag::Secret) {

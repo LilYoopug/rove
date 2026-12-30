@@ -129,7 +129,15 @@ pub fn render(log: &EnvLog) -> String {
         RunStateKind::Ended { reason } => format!("ended: {reason}"),
         other => format!("{other:?}").to_lowercase(),
     };
-    let _ = writeln!(out, "{} events, {} threads, {:.1} s, {state}", log.cut.as_ref().map_or(log.events.len() as u64, |c| c.total), log.threads.len(), log.duration_us as f64 / 1e6);
+    let total = log.cut.as_ref().map_or(log.events.len() as u64, |c| c.total);
+    let threads = log.threads.len();
+    let _ = writeln!(
+        out,
+        "{total} event{}, {threads} thread{}, {:.1} s, {state}",
+        if total == 1 { "" } else { "s" },
+        if threads == 1 { "" } else { "s" },
+        log.duration_us as f64 / 1e6
+    );
     if !log.flags.is_empty() {
         let f: Vec<String> = log.flags.iter().map(|f| format!("{} x{}", f.label, f.n)).collect();
         let _ = writeln!(out, "Flags: {}", f.join(", "));
