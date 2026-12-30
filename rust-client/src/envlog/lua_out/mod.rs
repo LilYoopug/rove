@@ -72,7 +72,30 @@ pub struct LuaOutput {
 
 pub const GUARD_LINE: &str = "do return end -- Rove: this file is a log; delete this line to run it";
 
+/// Stack for the renderer's thread: nesting (spawn in a callback in a
+/// hook ...) recurses up to `MAX_DEPTH` levels, several frames each.
+const RENDER_STACK: usize = 64 << 20;
+
 pub fn render(log: &EnvLog, opts: &LuaOptions) -> LuaOutput {
+    // On its own thread with a known stack: the caller's (a worker thread,
+    // a 2 MiB test thread) is not enough for a log nested 100 deep.
+    #[cfg(test)]
+    let inject = tests::INJECT_BAD.with(|c| c.get());
+    std::thread::scope(|sc| {
+        let h = std::thread::Builder::new().name("envlog-render".into()).stack_size(RENDER_STACK).spawn_scoped(sc, || {
+            #[cfg(test)]
+            tests::INJECT_BAD.with(|c| c.set(inject));
+            render_here(log, opts)
+        });
+        match h {
+            Ok(h) => h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
+            // No thread to be had: render on this one.
+            Err(_) => render_here(log, opts),
+        }
+    })
+}
+
+fn render_here(log: &EnvLog, opts: &LuaOptions) -> LuaOutput {
     let an = analyze::analyze(log, &opts.executor_names);
     let mut bad: HashSet<u64> = HashSet::new();
     let mut fallback = false;
