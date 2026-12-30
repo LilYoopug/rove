@@ -146,6 +146,13 @@ struct Lifecycle {
     builtin_sources: HashMap<String, Arc<Json>>,
     modules: HashMap<String, ModuleEntry>,
     scripts: HashMap<String, ScriptEntry>,
+    /// Scripts that ran to the end and were then taken out of the game with
+    /// their own Parent nil (a server removal), whose entry
+    /// `drop_gone_scripts` let go of so the removed instance can be freed.
+    /// While the instance lives they still count as started (with the Actor
+    /// they started under): put back by a script that held it, it does not
+    /// run again, as when its entry was kept.
+    finished_detached: HashMap<String, Option<String>>,
     self_destroyed: HashSet<String>,
     compiled_script_closures: HashMap<String, CompiledScriptClosure>,
     /// Each compiled script's chunk name (its full name when it was
@@ -2600,10 +2607,17 @@ fn refresh_running_script_statuses(state: &mut Lifecycle) {
 /// keeps running), and a completed script that a client script only took out
 /// of the DataModel (`Parent = nil`): its entry is what keeps it from running
 /// again if it is put back.
+/// A completed script the server released with its own Parent nil (so it
+/// still counts as started) leaves only its id in `finished_detached`, which
+/// keeps it from running again the same way while the instance lives.
 fn drop_gone_scripts(lua: &Lua, ctx: &WorldRef, state: &Rc<RefCell<Lifecycle>>) -> Result<()> {
     let dropped: Vec<ScriptEntry> = {
         let world = ctx.borrow();
         let mut guard = state.borrow_mut();
+        if !guard.finished_detached.is_empty() {
+            // Freed (or destroyed) since: nothing can put it back.
+            guard.finished_detached.retain(|id, _| world.nodes.is_live(id));
+        }
         if guard.scripts.is_empty() {
             return Ok(());
         }
@@ -2635,6 +2649,12 @@ fn drop_gone_scripts(lua: &Lua, ctx: &WorldRef, state: &Rc<RefCell<Lifecycle>>) 
         let mut dropped = Vec::with_capacity(gone.len());
         for id in &gone {
             if let Some(entry) = guard.scripts.remove(id) {
+                // Released by the server while it was still the started
+                // script (its own Parent nil keeps it started): it must not
+                // start again if a script that held it puts it back.
+                if entry.active && world.nodes.is_live(id) {
+                    guard.finished_detached.insert(id.clone(), entry.start_actor.clone());
+                }
                 dropped.push(entry);
             }
             guard.self_destroyed.remove(id);
@@ -2813,15 +2833,18 @@ fn reconcile_scripts(lua: &Lua, ctx: &WorldRef) -> Result<Rc<RefCell<Lifecycle>>
                 // (Parent = nil), destroys the Actor and then reports on a
                 // remote every second; on a real client it never reports,
                 // while scripts that only set their Parent to nil keep running.
-                let actor_gone = state
-                    .borrow()
-                    .scripts
-                    .get(&id)
-                    .filter(|entry| entry.active)
-                    .and_then(|entry| entry.start_actor.as_deref())
-                    .is_some_and(|actor_id| {
-                        world.nodes.with_node(actor_id, |node| node.destroyed).unwrap_or(true)
-                    });
+                let actor_gone = {
+                    let guard = state.borrow();
+                    guard
+                        .scripts
+                        .get(&id)
+                        .filter(|entry| entry.active)
+                        .and_then(|entry| entry.start_actor.as_deref())
+                        .or_else(|| guard.finished_detached.get(&id).and_then(|actor| actor.as_deref()))
+                        .is_some_and(|actor_id| {
+                            world.nodes.with_node(actor_id, |node| node.destroyed).unwrap_or(true)
+                        })
+                };
                 // A real client starts client scripts once the game has loaded,
                 // except those in ReplicatedFirst: they start as soon as
                 // ReplicatedFirst has finished replicating (the client's script
@@ -2872,7 +2895,8 @@ fn reconcile_scripts(lua: &Lua, ctx: &WorldRef) -> Result<Rc<RefCell<Lifecycle>>
             let (active, self_destroy_continuation) = {
                 let guard = state.borrow();
                 (
-                    guard.scripts.get(&id).is_some_and(|e| e.active),
+                    guard.scripts.get(&id).is_some_and(|e| e.active)
+                        || guard.finished_detached.contains_key(&id),
                     guard.self_destroyed.contains(&id),
                 )
             };
@@ -2893,6 +2917,8 @@ fn reconcile_scripts(lua: &Lua, ctx: &WorldRef) -> Result<Rc<RefCell<Lifecycle>>
                 if actor_gone {
                     guard.self_destroyed.remove(&id);
                 }
+                // Stopped like a kept entry would be: it may start again.
+                guard.finished_detached.remove(&id);
                 if let Some(entry) = guard.scripts.get_mut(&id) {
                     entry.active = false;
                     entry.thread = None;
@@ -2907,7 +2933,10 @@ fn reconcile_scripts(lua: &Lua, ctx: &WorldRef) -> Result<Rc<RefCell<Lifecycle>>
                 }
                 guard.invalidate_status();
             }
-            let already_active = state.borrow().scripts.get(&id).is_some_and(|e| e.active);
+            let already_active = {
+                let guard = state.borrow();
+                guard.scripts.get(&id).is_some_and(|e| e.active) || guard.finished_detached.contains_key(&id)
+            };
             if should_run && !disabled && !already_active {
                 let instance = world::instance(lua, ctx, &id)?;
                 match compile_for_instance(lua, ctx, &id, instance, &state) {

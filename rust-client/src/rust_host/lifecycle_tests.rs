@@ -2159,3 +2159,55 @@ fn finished_scripts_the_server_removes_do_not_accumulate() {
     let loops: i64 = lua.load("return shared.loops").eval().unwrap();
     assert!(loops >= ROUNDS as i64, "the removed looping script kept running: {loops}");
 }
+
+/// A completed script the server removed (its own Parent nil) loses its
+/// entry so the instance can be freed, but while a script still holds it, it
+/// counts as started: put back in the game, it does not run a second time,
+/// exactly as when the entry was kept.
+#[test]
+fn a_finished_script_the_server_removed_does_not_run_again_when_put_back() {
+    let (lua, world) = session(&json!({
+        "local_player":"player","initial_replication_complete":true,
+        "services":{"Workspace":"ws","Players":"players"},
+        "nodes":[
+            {"id":"root","class_name":"DataModel","name":"game","server_owned":true},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"root","server_owned":true},
+            {"id":"players","class_name":"Players","name":"Players","parent":"root","server_owned":true},
+            {"id":"player","class_name":"Player","name":"Local","parent":"players","server_owned":true},
+            {"id":"hand","class_name":"Part","name":"RightHand","parent":"ws","server_owned":true},
+            {"id":"once","class_name":"Script","name":"once","parent":"hand","server_owned":true,
+                "properties":{"RunContext":{"$enum":{"type":"RunContext","name":"Client","value":2}}}}
+        ],
+        "script_sources":{
+            "once":{"source":"shared.runs = (shared.runs or 0) + 1; shared.kept = script"}
+        }
+    }));
+    let lifecycle = lua.app_data_ref::<Rc<RefCell<Lifecycle>>>().unwrap().clone();
+    reconcile(&lua, &world).unwrap();
+    assert!(run_scheduler(&lua).is_empty());
+    assert_eq!(lua.load("return shared.runs").eval::<i64>().unwrap(), 1);
+    let sequence = world.borrow().sequence + 1;
+    world::apply_delta_with_lua(&lua, &world, &json!({
+        "version":1,"delta":true,"sequence":sequence,
+        "actions":[{"kind":"remove","id":"once","sequence":sequence}],
+        "script_sources":{"$catalog_delta":true,"upsert":{},"remove":[]}
+    }), None).unwrap();
+    reconcile(&lua, &world).unwrap();
+    assert!(run_scheduler(&lua).is_empty());
+    {
+        let guard = lifecycle.borrow();
+        assert!(!guard.scripts.contains_key("once"), "the finished, released entry is let go of");
+        assert!(guard.finished_detached.contains_key("once"));
+    }
+    lua.load("shared.kept.Parent = workspace.RightHand").exec().unwrap();
+    reconcile(&lua, &world).unwrap();
+    assert!(run_scheduler(&lua).is_empty());
+    assert_eq!(lua.load("return shared.runs").eval::<i64>().unwrap(), 1, "put back, it does not run again");
+    // Disabled and enabled again, it runs, as a kept entry would.
+    lua.load("shared.kept.Enabled = false").exec().unwrap();
+    reconcile(&lua, &world).unwrap();
+    lua.load("shared.kept.Enabled = true").exec().unwrap();
+    reconcile(&lua, &world).unwrap();
+    assert!(run_scheduler(&lua).is_empty());
+    assert_eq!(lua.load("return shared.runs").eval::<i64>().unwrap(), 2);
+}

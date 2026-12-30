@@ -8487,11 +8487,15 @@ pub(crate) fn retire_unreachable_removals(lua: &Lua, ctx: &WorldRef) -> usize {
             }
             continue;
         };
-        let holds: Vec<&String> = tree.iter().filter(|id| held(id)).collect();
+        // A held root keeps the whole tree: no need to look at the rest (a
+        // removed character or map can be tens of thousands of instances,
+        // looked at again every sweep).
+        let root_held = held(&root);
+        let holds: Vec<&String> =
+            if root_held { vec![&tree[0]] } else { tree.iter().filter(|id| held(id)).collect() };
         if !holds.is_empty() {
             let (keep_whole, tops) = {
                 let world = ctx.borrow();
-                let root_held = holds.first().is_some_and(|id| **id == root);
                 let keep_whole = root_held
                     || tree.iter().any(|id| world.nodes.class_name(id) == Some("Humanoid"));
                 if keep_whole {
