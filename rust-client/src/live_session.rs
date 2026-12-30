@@ -1155,6 +1155,10 @@ struct ReceivedWorld {
     owned_parts_sleep: HashMap<u64, crate::send_sleep::SendSleep>,
     /// Parts a script wrote since the last send opportunity.
     owned_parts_written: std::collections::HashSet<u64>,
+    /// The own character's root while it goes out with a part this client
+    /// simulates inside the character (character_co_send).
+    owned_parts_co_sent: Option<u64>,
+    owned_parts_co_sends: u64,
     ready_physics_contacts: Vec<Vec<u8>>,
     /// Own-character contact packets, sent after the physics frame of their tick.
     ready_character_contacts: Vec<Vec<u8>>,
@@ -1311,6 +1315,8 @@ impl ReceivedWorld {
             owned_parts_send_rate: Default::default(),
             owned_parts_sleep: HashMap::new(),
             owned_parts_written: std::collections::HashSet::new(),
+            owned_parts_co_sent: None,
+            owned_parts_co_sends: 0,
             ready_physics_contacts: Vec::new(),
             ready_character_contacts: Vec::new(),
             character_contacts_dropped: 0,
@@ -2257,6 +2263,7 @@ impl ReceivedWorld {
         let mirrored = !simulated.granted.is_empty();
         let parts = if simulated.parts.is_empty() {
             self.owned_parts_sleep.clear();
+            self.owned_parts_co_sent = None;
             // Nothing is owned now: no pose waits to be sent.
             self.ready_owned_parts.clear();
             Vec::new()
@@ -2264,7 +2271,8 @@ impl ReceivedWorld {
             // A pose still waiting for the send loop goes only while its
             // part is owned (checked every tick, not only on send ticks).
             if !self.ready_owned_parts.is_empty() {
-                let present: std::collections::HashSet<u64> = simulated.parts.iter().map(|p| p.id).collect();
+                let present: std::collections::HashSet<u64> = simulated.parts.iter().map(|p| p.id)
+                    .chain(self.owned_parts_co_sent).collect();
                 self.ready_owned_parts.retain(|(id, _, _)| present.contains(id));
             }
             Vec::new()
@@ -2272,7 +2280,8 @@ impl ReceivedWorld {
             let written = std::mem::take(&mut self.owned_parts_written);
             let present: std::collections::HashSet<u64> = simulated.parts.iter().map(|p| p.id).collect();
             self.owned_parts_sleep.retain(|id, _| present.contains(id));
-            self.ready_owned_parts.retain(|(id, _, _)| present.contains(id));
+            let co_sent = self.owned_parts_co_sent;
+            self.ready_owned_parts.retain(|(id, _, _)| present.contains(id) || Some(*id) == co_sent);
             let sleep = &mut self.owned_parts_sleep;
             simulated.parts.into_iter().filter(|part| {
                 sleep.entry(part.id).or_default().due(crate::send_sleep::Pose {
@@ -2291,7 +2300,10 @@ impl ReceivedWorld {
             self.ready_owned_parts_format = pv_format;
         }
         let send_adaptive = pv_format == Some(rove_client_core::instance_state::PvSendFormat::Adaptive);
-        for part in parts {
+        let (co_sent, co_send) = Self::character_co_send(&self.prediction, &view, &player, local_owner, &simulated.granted, &parts);
+        self.owned_parts_co_sent = co_sent;
+        self.owned_parts_co_sends += u64::from(co_send.is_some());
+        for part in parts.into_iter().chain(co_send) {
             match crate::isr_sender::record(schema, &view, &part, send_adaptive) {
                 Ok(record) => {
                     if queue_owned_pose(&mut self.ready_owned_parts, (part.id, record, self.owned_part_clock.step)) {
@@ -2416,6 +2428,46 @@ impl ReceivedWorld {
             }
             Err(_) => self.local_world_change_failures += 1,
         }
+    }
+
+    /// The own character's root pose, to go out in the same owned-part packet
+    /// as a part this client simulates inside its character (a cast bobber in
+    /// the equipped rod). A real client sends them together for as long as
+    /// the part is awake, even with the character standing still (real 0.751,
+    /// Fisch 30 Dec 2026: the bobber and the root in every id-161 packet,
+    /// the rope keeping the character's mechanism awake); the server applies
+    /// a rope-coupled part's records with its mechanism, and without the root
+    /// Rove's bobber poses reached other players 15-80 s late, if at all.
+    /// Only while this client simulates the character (as for its contacts).
+    fn character_co_send(
+        prediction: &LocalPrediction,
+        view: &rove_client_core::world::WorldView,
+        player: &str,
+        local_owner: u64,
+        granted: &[crate::owned_part_poses::PartFrame],
+        due: &[crate::owned_part_poses::PartFrame],
+    ) -> (Option<u64>, Option<crate::owned_part_poses::PartFrame>) {
+        let guid = |id: u64| format!("{}:{}", id >> 32, id as u32);
+        let frame = (local_owner != u64::MAX && !prediction.server_authority())
+            .then(|| prediction.last_frame().copied())
+            .flatten();
+        let bound = frame.filter(|frame| {
+            locate_character(view, player).as_deref() == Some(guid(frame.binding.character_id).as_str())
+                && network_owner_id(view, &guid(frame.binding.root_part_id)) == Some(local_owner)
+        });
+        let Some(frame) = bound else {
+            return (None, None);
+        };
+        let character = guid(frame.binding.character_id);
+        let root = crate::owned_part_poses::PartFrame {
+            id: frame.binding.root_part_id,
+            position: frame.position,
+            rotation: frame.rotation,
+            linear: frame.velocity,
+            angular: [0.; 3],
+        };
+        let (coupled, record) = root_co_send(root, granted, due, |id| is_descendant_of_view(view, &guid(id), &character));
+        (coupled.then_some(frame.binding.root_part_id), record)
     }
 
     /// Touches between the own character's parts and anchored touch
@@ -3321,6 +3373,7 @@ impl ReceivedWorld {
         report["owned_part_physics"]["sends_deferred"] = json!(self.owned_physics_sends_deferred);
         report["owned_part_physics"]["poses_superseded"] = json!(self.owned_part_poses_superseded);
         report["owned_part_physics"]["vm_pose_mirrors"] = json!(self.owned_pose_mirrors);
+        report["owned_part_physics"]["character_co_sends"] = json!(self.owned_parts_co_sends);
         report["owned_part_physics"]["contacts_dropped"] = json!(self.physics_contacts_dropped);
         // The own root as received: which part, its owner and pose fields.
         if let (Ok(Some(player)), Some(view)) = (self.local_player(), self.core.world_view()) {
@@ -4103,6 +4156,52 @@ fn parse_instance_guid(id: &str) -> Result<(u32, u32), &'static str> {
 /// still waiting (a lagging send loop has not taken the last tick's) is
 /// replaced in place, as a Roblox client sends the pose its parts have when
 /// it sends; returns whether one was.
+/// Whether a simulated part inside the character couples the root to the
+/// owned-part stream, and the root's record when this tick's packet carries
+/// such a part (ReceivedWorld::character_co_send).
+fn root_co_send(
+    root: crate::owned_part_poses::PartFrame,
+    granted: &[crate::owned_part_poses::PartFrame],
+    due: &[crate::owned_part_poses::PartFrame],
+    inside_character: impl Fn(u64) -> bool,
+) -> (bool, Option<crate::owned_part_poses::PartFrame>) {
+    let coupled: Vec<u64> = granted.iter().map(|part| part.id).filter(|&id| id != root.id && inside_character(id)).collect();
+    let carried = due.iter().any(|part| coupled.contains(&part.id));
+    let already = due.iter().any(|part| part.id == root.id);
+    (!coupled.is_empty(), (carried && !already).then_some(root))
+}
+
+#[cfg(test)]
+mod root_co_send_tests {
+    use super::*;
+    use crate::owned_part_poses::PartFrame;
+    fn part(id: u64, y: f64) -> PartFrame {
+        PartFrame { id, position: [0., y, 0.], rotation: [1., 0., 0., 0., 1., 0., 0., 0., 1.], linear: [0.; 3], angular: [0.; 3] }
+    }
+    #[test]
+    fn the_root_goes_out_with_a_part_simulated_inside_the_character_and_only_then() {
+        let root = part(1 << 32 | 2, 130.);
+        let bobber = part(1 << 32 | 9, 126.5);
+        let brick = part(1 << 32 | 7, 3.);
+        let inside = |id: u64| id == bobber.id;
+        // A cast bobber in the equipped rod, sent this tick: the root goes with it.
+        let (coupled, record) = root_co_send(root.clone(), &[bobber.clone()], &[bobber.clone()], inside);
+        assert!(coupled);
+        assert_eq!(record.map(|r| (r.id, r.position)), Some((root.id, [0., 130., 0.])));
+        // Not due this tick (between sends): coupled, nothing extra to send.
+        let (coupled, record) = root_co_send(root.clone(), &[bobber.clone()], &[], inside);
+        assert!(coupled && record.is_none());
+        // A loose brick handed over elsewhere (Crossroads) never brings the root.
+        let (coupled, record) = root_co_send(root.clone(), &[brick.clone()], &[brick.clone()], inside);
+        assert!(!coupled && record.is_none());
+        // Nor does a part the client authors (not granted), nor a root already due.
+        let (_, record) = root_co_send(root.clone(), &[], &[bobber.clone()], inside);
+        assert!(record.is_none());
+        let (_, record) = root_co_send(root.clone(), &[bobber.clone()], &[bobber.clone(), root.clone()], inside);
+        assert!(record.is_none());
+    }
+}
+
 fn queue_owned_pose(ready: &mut Vec<(u64, Vec<u8>, u32)>, pose: (u64, Vec<u8>, u32)) -> bool {
     match ready.iter_mut().find(|(id, _, _)| *id == pose.0) {
         Some(older) => {
