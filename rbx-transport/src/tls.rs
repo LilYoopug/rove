@@ -110,6 +110,11 @@ fn build_rbx_transport_params(scid: &[u8], raw_rtcio: bool) -> Vec<u8> {
     if !raw_rtcio {
         write_tp_param(&mut tp, 0x08, &[0x44, 0x00]); // initial_max_streams_bidi = 1024 (WT only)
     }
+    // max_udp_payload_size = 1200. Real clients send it since
+    // DFFlagRbxTransportQuicLimitRecvUdpPayloadSize went on (between 6 and 27
+    // Dec; DFIntRbxTransportQuicMaxRecvUdpPayloadSize defaults to 1200), right
+    // after 0x09 (live 0.751.0.7511587 and 0.753.0.7530000 captures, 29 Dec).
+    write_tp_param(&mut tp, 0x03, &[0x44, 0xb0]);
     write_tp_param(&mut tp, 0x01, &[0x80, 0x00, 0x4e, 0x20]); // max_idle_timeout = 20000ms
     write_tp_param(&mut tp, 0x0e, &[0x08]); // active_connection_id_limit = 8
     write_tp_param(&mut tp, 0x20, &[0x80, 0x00, 0xff, 0xff]); // max_datagram_frame_size = 65535
@@ -627,8 +632,8 @@ impl crypto::ClientConfig for RbxClientConfig {
             return Err(ConnectError::EndpointStopping);
         }
         // quinn's TransportParameters::write emits a GREASE parameter plus
-        // several params (0x03 max_udp_payload, 0x08 max_streams_bidi) the real
-        // 0.751 client never sends, and Roblox's rbx-rtcio server rejects any
+        // params (0x08 max_streams_bidi, and 0x03 at quinn's own value rather
+        // than the real client's 1200) the real client never sends, and Roblox's rbx-rtcio server rejects any
         // transport parameters outside its exact expected set (silent drop).
         // Reproduce the real client's TP byte-for-byte: only our own SCID (0x0f)
         // is dynamic, so lift it out of quinn's output and rebuild a clean set.
@@ -746,11 +751,11 @@ mod tests {
     // still guards every other byte while documenting the one intentional delta.
     #[test]
     fn clienthello_matches_real_client() {
-        let sni = std::ffi::CString::new("128.116.63.33").unwrap();
+        let sni = std::ffi::CString::new("128.116.30.33").unwrap();
         let conn = unsafe { rbx_ssl_new_ex(sni.as_ptr(), 0) };
         assert!(!conn.is_null());
-        let tp = hex("0f1413f52fe4dd463b0d6d0fbb54e920656d5e5b5a8b\
-050481e84800060481e84800070481e8480004048d5a1f1009024400010480004e20\
+        let tp = hex("0f14ef109937b4f808ee8add0c20fb09527c8ed76950\
+050481e84800060481e84800070481e8480004048d5a1f1009024400030244b0010480004e20\
 0e010820048000ffff11080000000100000001");
         assert_eq!(unsafe { rbx_set_transport_params(conn, tp.as_ptr(), tp.len()) }, 0);
         assert!(unsafe { rbx_do_handshake(conn) } >= 0);
@@ -767,7 +772,10 @@ mod tests {
         }
         unsafe { rbx_ssl_free(conn) };
 
-        let real = hex("0100017303037938390e8e67d300793786a5bb39797144b7abb187b5deb0f8b8759a7edd014f0000041302130301000146ff0000089e18b350c7db2d10ff02003a9e18b350c7db2d10000000000000000001000100000000000000bff31800000000000000000000000000000000000000000000000000000000000039004b0f1413f52fe4dd463b0d6d0fbb54e920656d5e5b5a8b050481e84800060481e84800070481e8480004048d5a1f1009024400010480004e200e010820048000ffff1108000000010000000100000012001000000d3132382e3131362e36332e3333000b000403000102000a00040002001d002300000010000c000a097262782d727463696f0016000000170000001400020102000d002a002809050906090404030503060308070808081a081b081c0809080a080b080408050806040105010601002b0003020304002d00020101003300260024001d0020358a9f8b9c4d06101fbca2791506affaa24939e98829d7e26775e3157794b67e");
+        // Real Mac 0.751.0.7511587 ClientHello, decrypted from a live join on 29
+        // Dec (byte-identical to 0.753.0.7530000 outside per-connection fields):
+        // capability mask 0x102dd9c750f0188c in ff00/ff02, TP 0x03 = 1200.
+        let real = hex("010001770303853cc90802efeb723d347f21c93187bea9148c6eb91fb0219e9666b94c168d20000004130213030100014aff0000088c18f050c7d92d10ff02003a8c18f050c7d92d10000000000000000001000100000000000000b67b1800000000000000000000000000000000000000000000000000000000000039004f0f14ef109937b4f808ee8add0c20fb09527c8ed76950050481e84800060481e84800070481e8480004048d5a1f1009024400030244b0010480004e200e010820048000ffff1108000000010000000100000012001000000d3132382e3131362e33302e3333000b000403000102000a00040002001d002300000010000c000a097262782d727463696f0016000000170000001400020102000d002a002809050906090404030503060308070808081a081b081c0809080a080b080408050806040105010601002b0003020304002d00020101003300260024001d0020f681d56f9a6f2797c4ee335e5fe869f3055d5c49cfdcd09a5ae8ae15f3186f1f");
 
         // Splice the captured raw-variant ALPN ("rbx-rtcio") to our "h3" so the
         // byte-for-byte comparison tolerates exactly that one deliberate delta.
@@ -838,11 +846,11 @@ mod tests {
     // per-connection fields (TLS random, x25519 key_share, ff02 clock seed).
     #[test]
     fn clienthello_raw_variant_matches_real_client() {
-        let sni = std::ffi::CString::new("128.116.63.33").unwrap();
+        let sni = std::ffi::CString::new("128.116.30.33").unwrap();
         let conn = unsafe { rbx_ssl_new_ex(sni.as_ptr(), 1) };
         assert!(!conn.is_null());
-        let tp = hex("0f1413f52fe4dd463b0d6d0fbb54e920656d5e5b5a8b\
-050481e84800060481e84800070481e8480004048d5a1f1009024400010480004e20\
+        let tp = hex("0f14ef109937b4f808ee8add0c20fb09527c8ed76950\
+050481e84800060481e84800070481e8480004048d5a1f1009024400030244b0010480004e20\
 0e010820048000ffff11080000000100000001");
         assert_eq!(unsafe { rbx_set_transport_params(conn, tp.as_ptr(), tp.len()) }, 0);
         assert!(unsafe { rbx_do_handshake(conn) } >= 0);
@@ -861,7 +869,7 @@ mod tests {
 
         // Same captured genuine-0.751 raw-variant ClientHello as the h3 test,
         // used here WITHOUT the ALPN splice.
-        let real = hex("0100017303037938390e8e67d300793786a5bb39797144b7abb187b5deb0f8b8759a7edd014f0000041302130301000146ff0000089e18b350c7db2d10ff02003a9e18b350c7db2d10000000000000000001000100000000000000bff31800000000000000000000000000000000000000000000000000000000000039004b0f1413f52fe4dd463b0d6d0fbb54e920656d5e5b5a8b050481e84800060481e84800070481e8480004048d5a1f1009024400010480004e200e010820048000ffff1108000000010000000100000012001000000d3132382e3131362e36332e3333000b000403000102000a00040002001d002300000010000c000a097262782d727463696f0016000000170000001400020102000d002a002809050906090404030503060308070808081a081b081c0809080a080b080408050806040105010601002b0003020304002d00020101003300260024001d0020358a9f8b9c4d06101fbca2791506affaa24939e98829d7e26775e3157794b67e");
+        let real = hex("010001770303853cc90802efeb723d347f21c93187bea9148c6eb91fb0219e9666b94c168d20000004130213030100014aff0000088c18f050c7d92d10ff02003a8c18f050c7d92d10000000000000000001000100000000000000b67b1800000000000000000000000000000000000000000000000000000000000039004f0f14ef109937b4f808ee8add0c20fb09527c8ed76950050481e84800060481e84800070481e8480004048d5a1f1009024400030244b0010480004e200e010820048000ffff1108000000010000000100000012001000000d3132382e3131362e33302e3333000b000403000102000a00040002001d002300000010000c000a097262782d727463696f0016000000170000001400020102000d002a002809050906090404030503060308070808081a081b081c0809080a080b080408050806040105010601002b0003020304002d00020101003300260024001d0020f681d56f9a6f2797c4ee335e5fe869f3055d5c49cfdcd09a5ae8ae15f3186f1f");
 
         assert!(
             ch.windows(16)
@@ -902,10 +910,10 @@ mod tests {
     #[test]
     fn generated_transport_params_match_real_client() {
         // SCID from the captured raw-variant ClientHello's 0x0f param (20 bytes).
-        let scid = hex("13f52fe4dd463b0d6d0fbb54e920656d5e5b5a8b");
+        let scid = hex("ef109937b4f808ee8add0c20fb09527c8ed76950");
         // The full captured raw-variant TP (same vector the ClientHello tests inject).
-        let captured = hex("0f1413f52fe4dd463b0d6d0fbb54e920656d5e5b5a8b\
-050481e84800060481e84800070481e8480004048d5a1f1009024400010480004e20\
+        let captured = hex("0f14ef109937b4f808ee8add0c20fb09527c8ed76950\
+050481e84800060481e84800070481e8480004048d5a1f1009024400030244b0010480004e20\
 0e010820048000ffff11080000000100000001");
         let raw = build_rbx_transport_params(&scid, true);
         assert_eq!(
