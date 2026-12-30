@@ -1126,6 +1126,9 @@ struct ReceivedWorld {
     own_character_children: crate::character_children::CharacterChildren,
     /// The own character's touch parts between physics ticks (see `CharacterPartsCache`).
     character_parts_cache: crate::character_contacts::CharacterPartsCache,
+    /// This client's own replicated changes applied to the received world.
+    local_world_changes: u64,
+    local_world_change_failures: u64,
     touch_requests_rejected: u64,
     last_touch_request_rejection: Option<&'static str>,
     /// The server's session-local network id (Terrain's NetworkOwnerV3).
@@ -1290,6 +1293,8 @@ impl ReceivedWorld {
             prediction: LocalPrediction::default(),
             own_character_children: crate::character_children::CharacterChildren::default(),
             character_parts_cache: Default::default(),
+            local_world_changes: 0,
+            local_world_change_failures: 0,
             touch_requests_rejected: 0,
             last_touch_request_rejection: None,
             server_network_owner: None,
@@ -2180,7 +2185,15 @@ impl ReceivedWorld {
             &mut self.server_network_owner,
         )
         .unwrap_or(u64::MAX);
-        self.owned_parts.legacy_pv_confirmed = self.core.instance_state_legacy_pv_confirmed();
+        refresh_kinematic_supports(
+            &mut self.owned_parts.kinematic_supports,
+            &mut self.character_parts_cache,
+            &self.prediction,
+            &self.rpc_class_parents,
+            &view,
+            &player,
+            local_owner,
+        );
         // Frames are built only once the connection's PV format is known: a
         // record in the other format ends the session (260).
         let pv_format = self.core.instance_state_pv_send_format();
@@ -2349,6 +2362,18 @@ impl ReceivedWorld {
         Ok(frame)
     }
 
+    /// A change this client made and replicated itself, applied to the
+    /// received world (see `WorldStore::apply_local`).
+    fn apply_local_change(&mut self, kind: &str, id: &str, value: &Value) {
+        match self.core.apply_local_change(kind, id, value) {
+            Ok(()) => {
+                self.local_world_changes += 1;
+                self.owned_parts.local_world_changed();
+            }
+            Err(_) => self.local_world_change_failures += 1,
+        }
+    }
+
     /// Touches between the own character's parts and anchored touch
     /// listeners, reported like a real client reports contacts for the parts
     /// it simulates. Only while this client simulates the character: it owns
@@ -2435,6 +2460,8 @@ impl ReceivedWorld {
         // Summaries of the requests this flush queues into the RPC session;
         // they become the summary of the packets drained below.
         let mut queued_notes: Vec<String> = Vec::new();
+        // This client's own replicated changes, for the received world.
+        let mut local_changes: Vec<(&'static str, String, Value)> = Vec::new();
         let mut queued_chat = 0usize;
         let mut queued_requests = 0usize;
         if let Some(engine) = self.engine.as_mut() {
@@ -2526,6 +2553,11 @@ impl ReceivedWorld {
                             if self.client_instances.len() >= 4096 {
                                 self.client_instances.clear();
                             }
+                            // The received world has it too, as a real
+                            // client's (the server does not echo it).
+                            let node = json!({"id":guid,"class_name":class,"parent":parent,
+                                "properties":properties.iter().cloned().collect::<serde_json::Map<_, _>>()});
+                            local_changes.push(("create", guid.clone(), node));
                             self.client_instances.insert(local.to_owned(), guid.clone());
                             self.client_instances_sent += 1;
                             let summary = log.then(|| format!("New {class} {guid} in {}", path_of(parent)));
@@ -2544,6 +2576,7 @@ impl ReceivedWorld {
                     }
                 } else if let Some(local) = event.get("remove_instance").and_then(Value::as_str) {
                     let Some(guid) = self.client_instances.remove(local) else { continue };
+                    local_changes.push(("remove", guid.clone(), Value::Null));
                     if let Ok(payload) = rove_client_core::client_properties::encode_removal(&guid) {
                         let summary = log.then(|| format!("Removed {guid}"));
                         self.ready_rpc_outbound.push(EncodedRpcPacket {
@@ -2578,6 +2611,11 @@ impl ReceivedWorld {
                         continue;
                     };
                     self.client_properties_sent += 1;
+                    if property == "Parent" {
+                        // A Tool this client equipped or put away is where
+                        // it put it in the received world too.
+                        local_changes.push(("set", node.to_owned(), json!({"Parent":event["value"]})));
+                    }
                     let summary = log.then(|| format!("Property {}.{property} ← {}", path_of(node),
                         net::format_value(&event["value"], &resolve, false)));
                     self.ready_rpc_outbound.push(EncodedRpcPacket {
@@ -2751,6 +2789,9 @@ impl ReceivedWorld {
             }
         }
         self.ready_rpc_outbound.append(&mut transport.payloads);
+        for (kind, id, value) in local_changes {
+            self.apply_local_change(kind, &id, &value);
+        }
         Ok(())
     }
     fn observe(&mut self, record: &SessionRecord) -> Result<(), &'static str> {
@@ -3260,6 +3301,7 @@ impl ReceivedWorld {
         report["last_physics_warning"] = json!(self.last_physics_warning);
         report["client_property_changes_sent"] = json!(self.client_properties_sent);
         report["client_instances_sent"] = json!(self.client_instances_sent);
+        report["local_world_changes"] = json!([self.local_world_changes, self.local_world_change_failures]);
         report["client_instance_failures"] = json!(self.client_instance_failures);
         report["remote_messages_dropped"] = json!(self.rpc.as_ref().map_or(0, RpcSession::dropped_messages));
         report["last_client_instance_failure"] = json!(self.last_client_instance_failure);
@@ -4114,6 +4156,37 @@ const OWNED_OUTPUT_BACKLOG: usize = 8;
 /// The longest owned-part output waits in the world for a send loop that is
 /// behind before a copy of its poses (and its contacts) goes anyway.
 const OWNED_OUTPUT_HOLD: Duration = Duration::from_millis(250);
+
+/// The own character's parts where the character controller put them (last
+/// tick's predicted root): what a rope or drive from an owned part to the
+/// character (a fishing bobber's rope to the rod tip) pulls at. Empty while
+/// this client does not simulate the character.
+fn refresh_kinematic_supports(
+    supports: &mut HashMap<String, crate::owned_part_scene::KinematicSupport>,
+    cache: &mut crate::character_contacts::CharacterPartsCache,
+    prediction: &LocalPrediction,
+    parents: &HashMap<String, String>,
+    view: &rove_client_core::world::WorldView,
+    player: &str,
+    local_owner: u64,
+) {
+    supports.clear();
+    if local_owner == u64::MAX || prediction.server_authority() {
+        return;
+    }
+    let Some(frame) = prediction.last_frame().copied() else { return };
+    let guid = |id: u64| format!("{}:{}", id >> 32, id as u32);
+    let root = guid(frame.binding.root_part_id);
+    let character = guid(frame.binding.character_id);
+    if locate_character(view, player).as_deref() != Some(character.as_str())
+        || network_owner_id(view, &root) != Some(local_owner)
+    {
+        return;
+    }
+    for (id, pose) in cache.posed_parts(view, parents, &character, &root, (frame.position, frame.rotation)) {
+        supports.insert(id, crate::owned_part_scene::KinematicSupport { frame: pose, linear: frame.velocity });
+    }
+}
 
 /// This physics tick's owned-part poses and contacts for the send loop.
 /// With no permit free (the send loop lags), they wait in the world for the

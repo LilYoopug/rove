@@ -212,8 +212,19 @@ pub(crate) struct Step {
 /// that is three sends, as a real client sends it before it sleeps).
 const GRANT_AWAKE_SECONDS: f64 = 0.25;
 const GRANT_LIMIT: usize = 4096;
+/// Parts the server hands over in motion that are simulated at once (the
+/// rest of the body budget stays for parts scripts move).
+const GRANTED_BODY_LIMIT: usize = 16;
+/// Slower than this (studs/s, rad/s) a handed-over part is at rest: it is
+/// echoed and sleeps, as a real client's resting assembly does.
+const GRANT_MOTION_EPSILON: f64 = 0.01;
+fn in_motion(frame: &PartFrame) -> bool {
+    frame.linear.iter().chain(&frame.angular).any(|v| v.abs() > GRANT_MOTION_EPSILON)
+}
 const GRANT_RETRY_SECONDS: f64 = 2.;
 pub(crate) struct Simulation {
+    /// Water packets applied, and dropped because a step held the grid.
+    water_packets: [u64; 2],
     bodies: BTreeMap<String, Body>,
     scene: Scene,
     dirty: bool,
@@ -239,6 +250,8 @@ pub(crate) struct Simulation {
     reports: ContactReports,
     /// Parts whose network owner arrived since the last tick.
     grants: Vec<String>,
+    /// Parts whose velocity the server wrote since the last tick.
+    launches: Vec<String>,
     /// Candidates not (yet) ours, rechecked until the deadline: the owner
     /// can arrive a moment after the part.
     grant_retries: BTreeMap<String, f64>,
@@ -249,6 +262,11 @@ pub(crate) struct Simulation {
     grant_candidates: u64,
     grant_rejected: BTreeMap<&'static str, u64>,
     grant_samples: Vec<Value>,
+    /// Bodies seeded from a grant (not from a script's write): the server's
+    /// own later writes to them re-seed them from the received state.
+    granted: HashSet<String>,
+    granted_bodies_seeded: u64,
+    granted_bodies_reseeded: u64,
 }
 /// Own-character touches: (character part, listener) pairs in contact, with
 /// both parts' creation sequences.
@@ -289,12 +307,17 @@ impl Default for Simulation {
             listeners: scene::ListenerIndex::default(),
             reports: ContactReports::default(),
             grants: Vec::new(),
+            launches: Vec::new(),
             grant_retries: BTreeMap::new(),
             waking: BTreeMap::new(),
             granted_parts_sent: 0,
             grant_candidates: 0,
             grant_rejected: BTreeMap::new(),
             grant_samples: Vec::new(),
+            granted: HashSet::new(),
+            granted_bodies_seeded: 0,
+            granted_bodies_reseeded: 0,
+            water_packets: [0; 2],
         }
     }
 }
@@ -401,7 +424,23 @@ impl Simulation {
     }
     pub(super) fn receive_water(&mut self,packet:&[u8]) {
         let water=self.scene.water.get_or_insert_with(Default::default);
-        if let Some(grid)=Arc::get_mut(water) { grid.receive(packet); }
+        if let Some(grid)=Arc::get_mut(water) { grid.receive(packet); self.water_packets[0]+=1; }
+        else { self.water_packets[1]+=1; }
+    }
+    /// Where each granted body is now and the received water in its
+    /// column: the highest wet cell top within 256 studs of it.
+    fn granted_water(&self) -> Value {
+        let grid = self.water_grid();
+        self.granted.iter().take(4).filter_map(|id| {
+            let body = self.bodies.get(id)?;
+            let p = body.frame.position;
+            let cell = p.map(|v| (v / 4.).floor() as i32);
+            let surface = grid.and_then(|g| (-64..=64).rev().find_map(|dy| {
+                let y = cell[1] + dy;
+                g.cell([cell[0],y,cell[2]]).map(|pair| f64::from(y)*4. + f64::from(pair[1])/255.*4.)
+            }));
+            Some(json!({"id":id,"position":p,"linear":body.frame.linear,"water_surface":surface}))
+        }).collect::<Vec<_>>().into()
     }
     fn refresh_scene(&mut self, view: &WorldView, parents: &HashMap<String, String>) {
         if self.pose_changes.iter().any(|id|view.class_name(id)==Some("Terrain")) { self.dirty=true; }
@@ -427,6 +466,10 @@ impl Simulation {
         }
         self.scene.refresh_listener_bounds(view);
         self.pose_changes.clear();
+    }
+    pub fn local_world_changed(&mut self) {
+        self.dirty = true;
+        self.scene.discard_colliders();
     }
     pub fn observe_replication(&mut self, record: &SessionRecord) {
         if let Some(rows) = record.world_delta.lifecycle_actions() {
@@ -455,6 +498,15 @@ impl Simulation {
             if owner_set && self.grants.len() < GRANT_LIMIT {
                 if let Some(id) = action["id"].as_str().or(action["node"]["id"].as_str()) {
                     self.grants.push(id.to_owned());
+                }
+            } else if self.launches.len() < GRANT_LIMIT
+                && ["AssemblyLinearVelocity", "Velocity", "AssemblyAngularVelocity", "RotVelocity"]
+                    .iter().any(|key| action["fields"].get(*key).is_some())
+            {
+                // A velocity the server writes into a part it gave this
+                // client launches it (a cast after the grant).
+                if let Some(id) = action["id"].as_str() {
+                    self.launches.push(id.to_owned());
                 }
             }
             match action["kind"].as_str() {
@@ -497,8 +549,12 @@ impl Simulation {
         }
     }
     /// A part this client was given (its NetworkOwnerV3 became ours) and no
-    /// script moves goes out with its received pose for a moment and then
-    /// sleeps. Only the received pose is sent: nothing is simulated.
+    /// script moves: one in motion (the server launched it: a thrown or cast
+    /// part such as a fishing bobber) is simulated from its received pose and
+    /// velocity, as the owning real client does (real 0.751, Fisch 29 Dec
+    /// 2026: a bobber launched at 6 studs above the water falls, floats at
+    /// the water line within a second and the server then sends the bite).
+    /// One at rest goes out with its received pose for a moment and sleeps.
     fn wake_granted(
         &mut self,
         owner: &mut OwnedPartPoses,
@@ -511,6 +567,14 @@ impl Simulation {
         self.grant_retries.retain(|_, until| now <= *until);
         let mut candidates: Vec<(String, bool)> = std::mem::take(&mut self.grants).into_iter().map(|id| (id, true)).collect();
         candidates.extend(self.grant_retries.keys().map(|id| (id.clone(), false)));
+        // Launches count only for parts already ours (most are the server's).
+        for id in std::mem::take(&mut self.launches) {
+            if view.read_only_node(&id).and_then(|n| n.property("NetworkOwnerV3")).as_ref()
+                .and_then(super::owner) == Some(scope) && !self.waking.contains_key(&id)
+            {
+                candidates.push((id, false));
+            }
+        }
         for (id, fresh) in candidates {
             if self.bodies.contains_key(&id) || self.waking.len() >= GRANT_LIMIT {
                 continue;
@@ -523,6 +587,23 @@ impl Simulation {
                 continue;
             };
             if !is_a(node.class_name(), "BasePart", parents) {
+                continue;
+            }
+            // Most candidates are the server's parts streaming in: settle
+            // them on the owner alone. One owned by another id is not
+            // rechecked (handing it over later writes its owner, a fresh
+            // candidate), unless this client's own id is not known yet.
+            let current = node.property("NetworkOwnerV3").as_ref().and_then(super::owner);
+            if current != Some(scope) {
+                if fresh && current.is_some() {
+                    *self.grant_rejected.entry("ownership_not_current").or_default() += 1;
+                    if scope == u64::MAX && self.grant_retries.len() < GRANT_LIMIT {
+                        self.grant_retries.insert(id, now + GRANT_RETRY_SECONDS);
+                    }
+                }
+                if current.is_none() {
+                    *self.grant_rejected.entry("grant_fields_missing").or_default() += u64::from(fresh);
+                }
                 continue;
             }
 
@@ -540,9 +621,11 @@ impl Simulation {
             // Not ours, anchored, part of a character or a jointed assembly,
             // outside Workspace: nothing to send, as before.
             match owner.frame(view, parents, scope, &id, &intent) {
-                Ok(_) => {
+                Ok((frame, _)) => {
                     self.grant_retries.remove(&id);
-                    self.waking.insert(id, (intent, now + GRANT_AWAKE_SECONDS));
+                    if !self.seed_granted(&id, intent.clone(), frame, now) {
+                        self.waking.insert(id, (intent, now + GRANT_AWAKE_SECONDS));
+                    }
                 }
                 Err(reason) => {
                     if fresh {
@@ -558,6 +641,7 @@ impl Simulation {
         }
         let bodies = &self.bodies;
         self.waking.retain(|id, (_, until)| now <= *until && !bodies.contains_key(id));
+        let mut launched = Vec::new();
         for (id, (intent, _)) in &self.waking {
             // Refreshed each tick: a newer received pose or owner wins.
             let mut intent = intent.clone();
@@ -566,13 +650,58 @@ impl Simulation {
                 intent["cframe"] = cframe;
             }
             if let Ok((frame, _)) = owner.frame(view, parents, scope, id, &intent) {
+                if in_motion(&frame) {
+                    // Launched after the grant: simulated from here.
+                    launched.push((id.clone(), intent, frame));
+                    continue;
+                }
                 self.granted_parts_sent += 1;
                 output.parts.push(frame);
             }
         }
+        for (id, intent, frame) in launched {
+            if self.seed_granted(&id, intent, frame, now) {
+                self.waking.remove(&id);
+            }
+        }
+    }
+    /// Makes a handed-over part in motion a simulated body (false: at rest,
+    /// or no room).
+    fn seed_granted(&mut self, id: &str, intent: Value, frame: PartFrame, now: f64) -> bool {
+        if !in_motion(&frame) || self.bodies.contains_key(id) || self.bodies.len() >= LIMIT
+            || self.granted.len() >= GRANTED_BODY_LIMIT
+        {
+            return false;
+        }
+        if self.grant_samples.len() < 8 {
+            self.grant_samples.push(json!({"id":id,"simulated":true,"position":frame.position,
+                "linear":frame.linear,"angular":frame.angular,"at_seconds":now}));
+        }
+        self.granted_bodies_seeded += 1;
+        self.granted.insert(id.to_owned());
+        self.bodies.insert(id.to_owned(), Body { intent, frame, at: now });
+        true
+    }
+    /// A body seeded from a grant whose part the server wrote since (a new
+    /// pose, velocity or owner) restarts from what it received; anything
+    /// else that makes its receipt invalid ends it.
+    fn reseed_granted(&mut self, owner: &OwnedPartPoses, view: &WorldView,
+        parents: &HashMap<String, String>, scope: u64, id: &str) -> Result<(), &'static str> {
+        let body = self.bodies.get_mut(id).ok_or("part_removed")?;
+        let mut intent = body.intent.clone();
+        intent["received_sequence"] = json!(view.sequence());
+        intent["received_owner"] = view.read_only_node(id).and_then(|n| n.property("NetworkOwnerV3"))
+            .ok_or("ownership_not_current")?;
+        intent["cframe"] = scene::received_cframe(view, id).ok_or("invalid_part_pose")?;
+        let (frame, _) = owner.frame(view, parents, scope, id, &intent)?;
+        body.intent = intent;
+        body.frame = frame;
+        self.granted_bodies_reseeded += 1;
+        Ok(())
     }
     pub fn discard(&mut self, id: &str) {
         self.waking.remove(id);
+        self.granted.remove(id);
         self.bodies.remove(id);
         self.active.retain(|(a, _), _| a != id);
     }
@@ -832,6 +961,7 @@ impl Simulation {
                     };
                     *owner.velocity_sources.entry(source).or_default() += 1;
                     authored.insert(id.clone());
+                    self.granted.remove(&id);
                     self.bodies.insert(id, Body { intent, frame, at });
                 }
                 Err(reason) => {
@@ -840,15 +970,29 @@ impl Simulation {
                 }
             }
         }
-        if owner.legacy_pv_confirmed {
-            self.wake_granted(owner, view, parents, scope, now, &mut output);
-        }
+        // The connection's PV format is known here (`legacy`), and records
+        // go out in it: a part handed over waits for nothing more.
+        self.wake_granted(owner, view, parents, scope, now, &mut output);
         output.written = authored.iter().filter_map(|id| self.bodies.get(id)).map(|b| b.frame.id).collect();
         if self.bodies.is_empty() {
             output.contacts = self.owned_report(now);
             return output;
         }
         self.refresh_scene(view, parents);
+        self.scene.kinematic.clone_from(&owner.kinematic_supports);
+        // The server's own writes to a part it handed over restart it.
+        let granted: Vec<String> = self.granted.iter().cloned().collect();
+        for id in granted {
+            let Some(body) = self.bodies.get(&id) else {
+                self.granted.remove(&id);
+                continue;
+            };
+            if matches!(owner.frame(view, parents, scope, &id, &body.intent), Err("newer_received_state"))
+                && self.reseed_granted(owner, view, parents, scope, &id).is_err()
+            {
+                self.discard(&id);
+            }
+        }
         // Stream-out/recreation or changed listener authority does not invent
         // TouchEnded. A later supported step may establish a new contact.
         self.active.retain(|(a, b), (ga, gb)| {
@@ -869,6 +1013,7 @@ impl Simulation {
             if let Err(reason) = owner.frame(view, parents, scope, &id, &body.intent) {
                 self.active.retain(|(a, _), _| a != &id);
                 transitioned.retain(|(a, _), _| a != &id);
+                self.granted.remove(&id);
                 owner.reject(reason);
                 continue;
             }
@@ -1115,8 +1260,31 @@ impl Simulation {
                 Err(reason) => {
                     if reason != "awaiting_physical_step" {
                         self.skip(reason);
+                        if self.granted.contains(&id) && self.grant_samples.len() < 8
+                            && !self.grant_samples.iter().any(|s| s["id"] == json!(id) && s["failed"] == json!(reason))
+                        {
+                            // What the received record held when a part given
+                            // in motion could not be stepped.
+                            let node = view.read_only_node(&id);
+                            let keys: Vec<String> = node.as_ref().and_then(|n| match n.properties() {
+                                rove_client_core::world::ReadOnlyField::Value(map) => Some(map.keys().take(96).cloned().collect()),
+                                _ => None,
+                            }).unwrap_or_default();
+                            let pick = |key: &str| view.get_property(&id, key);
+                            self.grant_samples.push(json!({"id":id,"failed":reason,"class":view.class_name(&id),
+                                "creation_complete":node.as_ref().and_then(|n| n.record_field("received_creation_complete")),
+                                "Material":pick("Material"),"MaterialVariant":pick("MaterialVariant"),
+                                "MaterialVariantSerialized":pick("MaterialVariantSerialized"),
+                                "CustomPhysicalProperties":pick("CustomPhysicalProperties"),
+                                "CurrentPhysicalProperties":pick("CurrentPhysicalProperties"),"Mass":pick("Mass"),
+                                "properties":keys,
+                                "nearby":(reason == "nearby_collision_geometry_unsupported").then(||
+                                    self.scene.unsupported_near(view,&id,body.frame.position,8.))}));
+                        }
                     }
-                    if authored.contains(&id) {
+                    // A handed-over part that cannot be stepped is sent
+                    // where it is (and sleeps), as before it was simulated.
+                    if authored.contains(&id) || self.granted.contains(&id) {
                         owner.prepared += 1;
                         output.parts.push(body.frame.clone());
                     }
@@ -1146,8 +1314,15 @@ impl Simulation {
         seats
     }
     pub fn report(&self, submitted: bool) -> Value {
+        let mut report = self.report_fields(submitted);
+        report["granted_water"] = self.granted_water();
+        report["water_packets"] = json!(self.water_packets);
+        report["water_tiles"] = json!(self.water_grid().map_or([0,0],|g|[g.tiles() as u64,g.evicted]));
+        report
+    }
+    fn report_fields(&self, submitted: bool) -> Value {
         json!({"model":if submitted {"python_submitted_owned_box_overlap"} else {"isolated_boxes_gravity_single_body_velocity_static_contacts"},
-            "scene_builds":self.scene_builds,"scene_rereads":self.scene_rereads,"granted_part_frames":self.granted_parts_sent,"grant_candidates":self.grant_candidates,"grant_rejected":self.grant_rejected,"grant_samples":self.grant_samples,"waking_parts":self.waking.len(),"scene_pose_refreshes":self.scene_pose_refreshes,"active_bodies":self.bodies.len(),"physical_steps":self.steps,"simulated_body_seconds":self.seconds,
+            "scene_builds":self.scene_builds,"scene_rereads":self.scene_rereads,"granted_part_frames":self.granted_parts_sent,"granted_bodies":self.granted.len(),"granted_bodies_seeded":self.granted_bodies_seeded,"granted_bodies_reseeded":self.granted_bodies_reseeded,"grant_candidates":self.grant_candidates,"grant_rejected":self.grant_rejected,"grant_samples":self.grant_samples,"waking_parts":self.waking.len(),"scene_pose_refreshes":self.scene_pose_refreshes,"active_bodies":self.bodies.len(),"physical_steps":self.steps,"simulated_body_seconds":self.seconds,
             "discarded_wall_seconds":self.discarded_seconds,"contact_begins_prepared":self.begins,
             "contact_ends_prepared":self.ends,"active_contacts":self.active.len(),"skipped":self.skipped,
             "last_contact_check":self.last_contact_check,
@@ -3335,6 +3510,27 @@ mod scene_cache_tests {
         ]})).unwrap();
         assert_eq!(mass(&store.view(),"wood"),Ok(24.));
         assert_eq!(mass(&store.view(),"named"),Ok(24.));
+    }
+
+    #[test]
+    fn a_server_made_mesh_part_without_custom_physics_weighs_its_material() {
+        // A cast bobber: a MeshPart a server script made, whose creation
+        // carries only the fields it changed (no CustomPhysicalProperties).
+        let store = created(json!([
+            {"id":"ws","class_name":"Workspace","received_creation_complete":true,"properties":{}},
+            {"id":"svc","class_name":"MaterialService","properties":{}},
+            {"id":"1:7","class_name":"MeshPart","parent":"ws","received_creation_complete":true,"properties":{
+                "Material":512,"size":{"$vector3":[0.5,0.5,0.5]},"InitialSize":{"$vector3":[0.5,0.5,0.5]}}},
+            {"id":"1:8","class_name":"MeshPart","parent":"ws","properties":{"Material":512}}
+        ]));
+        let view = store.view();
+        {
+            let scene = Scene::build(&view,&HashMap::new());
+            let mass = scene.body_mass(&view,"1:7",[0.5;3]).unwrap();
+            assert!((mass-0.35*0.125).abs()<1e-6,"{mass}"); // Wood: 0.35
+            // Without a complete creation the default is not known.
+            assert!(scene.body_mass(&view,"1:8",[0.5;3]).is_err());
+        }
     }
 
     #[test]
@@ -6805,11 +7001,10 @@ mod scene_cache_tests {
         let mut sim = Simulation::default();
         let mut owner = OwnedPartPoses::default();
         sim.observe_scene_actions(&rows);
-        // Until the server's own records show legacy PV, nothing it handed
-        // over is sent.
-        let step = sim.advance(&mut owner, &store.view(), &parents, 9, true, 0.99);
+        // While the PV format is unknown nothing is sent; once it is known
+        // (either one: records go out in it) the part goes at once.
+        let step = sim.advance(&mut owner, &store.view(), &parents, 9, false, 0.98);
         assert!(step.parts.is_empty());
-        owner.legacy_pv_confirmed = true;
         let sent: Vec<usize> = (0..30).map(|i| {
             let step = sim.advance(&mut owner, &store.view(), &parents, 9, true, 1. + i as f64 / 60.);
             assert!(step.parts.iter().all(|p| p.id == 1u64 << 32 | 7 && p.position == [0., -255., 252.] && p.linear == [0.; 3]));
@@ -6819,6 +7014,230 @@ mod scene_cache_tests {
         // server's part is never sent.
         assert_eq!(sent.iter().take_while(|n| **n == 1).count(), 16, "{sent:?}");
         assert!(sent[16..].iter().all(|n| *n == 0), "{sent:?}");
+    }
+
+    /// Fisch's bobber, reduced: a light part the server creates, launches
+    /// and gives this client. Real 0.751 (29 Dec 2026): from 6 studs above
+    /// Terrain water at -5.5 studs/s it sat at the water line within 0.53 s
+    /// and floated there.
+    fn launched_part(position: [f64; 3], velocity: [f64; 3]) -> Value {
+        json!([
+            {"id":"1:1","class_name":"Workspace","received_creation_complete":true,"properties":{"Gravity":196.2}},
+            {"id":"1:7","class_name":"Part","parent":"1:1","received_creation_complete":true,
+             "properties":{"NetworkOwnerV3":9,"Anchored":false,"CanCollide":false,"Size":{"$vector3":[1,1,1]},
+                "Mass":0.16,"AssemblyLinearVelocity":{"$vector3":velocity},
+                "AssemblyAngularVelocity":{"$vector3":[0,0,0]},
+                "CFrame":{"$cframe":{"position":position,"rotation":[1,0,0,0,1,0,0,0,1]}}}}
+        ])
+    }
+    fn creations(nodes: &Value) -> Vec<Value> {
+        nodes.as_array().unwrap()[1..].iter().enumerate()
+            .map(|(i, n)| json!({"kind":"create","sequence":2 + i,"id":n["id"],"node":n})).collect()
+    }
+
+    #[test]
+    fn parts_streaming_in_with_another_owner_are_not_rechecked_every_tick() {
+        // Fisch, 29 Dec 2026: 59k parts streamed in within minutes, and each
+        // one the server owned was rechecked every tick for two seconds.
+        let parents = HashMap::from([("Part".into(), "BasePart".into())]);
+        let mut nodes = launched_part([0., 50., 0.], [0., -1., 0.]);
+        nodes[1]["properties"]["NetworkOwnerV3"] = json!(2);
+        let store = created(nodes.clone());
+        for (scope, retried) in [(9, 0), (u64::MAX, 1)] {
+            let mut sim = Simulation::default();
+            let mut owner = OwnedPartPoses::default();
+            sim.observe_scene_actions(&creations(&nodes));
+            let step = sim.advance(&mut owner, &store.view(), &parents, scope, true, 0.);
+            assert!(step.parts.is_empty() && sim.bodies.is_empty());
+            // Only while this client's own id is unknown can it still turn
+            // out to be ours.
+            assert_eq!(sim.grant_retries.len(), retried, "{scope}");
+            assert_eq!(sim.grant_rejected.get("ownership_not_current"), Some(&1));
+        }
+    }
+
+    #[test]
+    fn a_part_given_in_motion_is_simulated_and_floats_on_received_water() {
+        let parents = HashMap::from([("Part".into(), "BasePart".into())]);
+        for water in [false, true] {
+            let nodes = launched_part([-4., 12., 4.], [0., -5.5, 0.]);
+            let store = created(nodes.clone());
+            let view = store.view();
+            let mut sim = Simulation::default();
+            let mut owner = OwnedPartPoses::default();
+            if water {
+                // Water over [-8,0] x [0,8] x [0,8]: its top is y = 8.
+                sim.receive_water(&water_packet(&[1,255,0,0,0,129,7,0]));
+            }
+            sim.observe_scene_actions(&creations(&nodes));
+            let mut last = None;
+            for i in 0..=180 {
+                let step = sim.advance(&mut owner, &view, &parents, 9, true, i as f64 / 60.);
+                assert_eq!(step.parts.len(), 1, "{i} {:?} {:?}", sim.skipped, owner.rejected);
+                last = Some(step.parts[0].clone());
+                if i == 30 && water {
+                    // Half a second in, it is down at the water line.
+                    assert!(last.as_ref().unwrap().position[1] < 9.2, "{last:?}");
+                }
+            }
+            let p = last.unwrap();
+            assert_eq!((sim.granted.len(), sim.granted_bodies_seeded), (1, 1));
+            assert!(sim.waking.is_empty());
+            if water {
+                // Density 0.16 floats with about a sixth of it under the line.
+                assert!(p.position[1] > 8. && p.position[1] < 8.6, "{p:?}");
+                assert!(p.linear.iter().all(|v| v.abs() < 0.3), "{p:?}");
+            } else {
+                // No water: it falls freely (from 12 at -5.5/s for 3 s).
+                let expected = 12. - 5.5 * 3. - 0.5 * 196.2 * 9.;
+                assert!((p.position[1] - expected).abs() < 1., "{p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_part_launched_after_its_grant_is_simulated_from_the_launch() {
+        let parents = HashMap::from([("Part".into(), "BasePart".into())]);
+        let nodes = launched_part([0., 50., 0.], [0., 0., 0.]);
+        let mut store = created(nodes.clone());
+        let mut sim = Simulation::default();
+        let mut owner = OwnedPartPoses::default();
+        sim.observe_scene_actions(&creations(&nodes));
+        // At rest: sent where it is, not simulated.
+        let step = sim.advance(&mut owner, &store.view(), &parents, 9, true, 0.);
+        assert_eq!(step.parts[0].position, [0., 50., 0.]);
+        assert!(sim.bodies.is_empty() && sim.waking.contains_key("1:7"));
+        // Long asleep, then the server launches it.
+        sim.advance(&mut owner, &store.view(), &parents, 9, true, 1.);
+        assert!(sim.waking.is_empty());
+        let launch = vec![json!({"kind":"set","sequence":3,"id":"1:7",
+            "fields":{"AssemblyLinearVelocity":{"$vector3":[10,0,0]}}})];
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":3,"actions":launch})).unwrap();
+        sim.observe_scene_actions(&launch);
+        sim.advance(&mut owner, &store.view(), &parents, 9, true, 2.);
+        assert!(sim.granted.contains("1:7"), "{:?}", sim.grant_rejected);
+        let mut step = Step::default();
+        for i in 1..=30 {
+            step = sim.advance(&mut owner, &store.view(), &parents, 9, true, 2. + i as f64 / 60.);
+        }
+        let p = &step.parts[0];
+        assert!((p.position[0] - 5.).abs() < 0.1 && p.position[1] < 30., "{p:?}");
+        // The server teleports it: simulation restarts from its write.
+        let teleport = vec![json!({"kind":"set","sequence":4,"id":"1:7","fields":{
+            "CFrame":{"$cframe":{"position":[100,50,0],"rotation":[1,0,0,0,1,0,0,0,1]}},
+            "AssemblyLinearVelocity":{"$vector3":[0,0,0]}}})];
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":4,"actions":teleport})).unwrap();
+        sim.observe_scene_actions(&teleport);
+        let step = sim.advance(&mut owner, &store.view(), &parents, 9, true, 2.5 + 1. / 60.);
+        let p = &step.parts[0];
+        assert!((p.position[0] - 100.).abs() < 1e-6 && p.position[1] > 49.9 && p.position[1] < 50., "{p:?}");
+        assert_eq!(sim.granted_bodies_reseeded, 1);
+        // A part another client owns is never launched here.
+        let other = vec![json!({"kind":"set","sequence":5,"id":"1:7","fields":{"NetworkOwnerV3":4}})];
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":5,"actions":other})).unwrap();
+        sim.observe_scene_actions(&other);
+        let step = sim.advance(&mut owner, &store.view(), &parents, 9, true, 3.);
+        assert!(step.parts.is_empty() && sim.granted.is_empty() && sim.bodies.is_empty());
+    }
+
+    #[test]
+    fn a_bobber_in_the_own_characters_tool_hangs_from_the_predicted_rod_tip() {
+        check_bobber(None);
+    }
+
+    #[test]
+    fn a_bobber_carrying_massless_welded_bait_is_simulated_as_its_root() {
+        // Fisch's Flimsy Rod bobber (Rove, 29 Dec 2026): Model "Stock" with a
+        // massless Sphere on WeldConstraint "BobberWeld" and a massless Ball
+        // welded to the Sphere.
+        check_bobber(Some(true));
+        // Bait with mass makes it a real multi-part assembly: not simulated.
+        check_bobber(Some(false));
+    }
+
+    fn check_bobber(bait_massless: Option<bool>) {
+        let parents = HashMap::from([("Part".into(), "BasePart".into()), ("Model".into(), "PVInstance".into()),
+            ("RopeConstraint".into(), "Constraint".into()), ("Weld".into(), "JointInstance".into())]);
+        let mut nodes = json!([
+            {"id":"1:1","class_name":"Workspace","received_creation_complete":true,"properties":{"Gravity":196.2}},
+            {"id":"1:2","class_name":"Players","properties":{}},
+            {"id":"1:3","class_name":"Player","parent":"1:2","properties":{"Character":{"$ref":"1:10"}}},
+            {"id":"1:10","class_name":"Model","parent":"1:1","properties":{}},
+            {"id":"1:11","class_name":"Tool","parent":"1:10","properties":{}},
+            // The rod, where the server last saw it (far from the character now).
+            {"id":"1:12","class_name":"Part","parent":"1:11","received_creation_complete":true,
+             "properties":{"NetworkOwnerV3":9,"Anchored":false,"CanCollide":false,"Size":{"$vector3":[1,1,1]},
+                "CFrame":{"$cframe":{"position":[200,10,0],"rotation":[1,0,0,0,1,0,0,0,1]}}}},
+            {"id":"1:13","class_name":"Attachment","parent":"1:12","received_creation_complete":true,"properties":{}},
+            {"id":"1:14","class_name":"Part","parent":"1:11","received_creation_complete":true,
+             "properties":{"NetworkOwnerV3":9,"Anchored":false,"CanCollide":false,"Size":{"$vector3":[0.5,0.5,0.5]},
+                "Mass":0.02,"AssemblyLinearVelocity":{"$vector3":[20,0,0]},
+                "AssemblyAngularVelocity":{"$vector3":[0,0,0]},
+                "CFrame":{"$cframe":{"position":[0,10,0],"rotation":[1,0,0,0,1,0,0,0,1]}}}},
+            {"id":"1:15","class_name":"Attachment","parent":"1:14","received_creation_complete":true,"properties":{}},
+            {"id":"1:16","class_name":"RopeConstraint","parent":"1:14","received_creation_complete":true,
+             "properties":{"Enabled":true,"Length":5.,"Attachment0":{"$ref":"1:15"},"Attachment1":{"$ref":"1:13"}}},
+            // The character's root, a direct child: never sent from here.
+            {"id":"1:17","class_name":"Part","parent":"1:10","received_creation_complete":true,
+             "properties":{"NetworkOwnerV3":9,"Anchored":false,"CanCollide":false,"Size":{"$vector3":[2,2,1]},
+                "AssemblyLinearVelocity":{"$vector3":[0,-3,0]},"AssemblyAngularVelocity":{"$vector3":[0,0,0]},
+                "CFrame":{"$cframe":{"position":[0,3,0],"rotation":[1,0,0,0,1,0,0,0,1]}}}}
+        ]);
+        if let Some(massless) = bait_massless {
+            let bait = |id: &str, y: f64| json!({"id":id,"class_name":"Part","parent":"1:20","received_creation_complete":true,
+                "properties":{"NetworkOwnerV3":9,"Anchored":false,"CanCollide":false,"Massless":massless,
+                    "Size":{"$vector3":[0.3,0.3,0.3]},"AssemblyLinearVelocity":{"$vector3":[20,0,0]},
+                    "AssemblyAngularVelocity":{"$vector3":[0,0,0]},
+                    "CFrame":{"$cframe":{"position":[0,y,0],"rotation":[1,0,0,0,1,0,0,0,1]}}}});
+            let rows = nodes.as_array_mut().unwrap();
+            rows.push(json!({"id":"1:20","class_name":"Model","parent":"1:14","properties":{}}));
+            rows.push(bait("1:21", 9.6));
+            rows.push(bait("1:22", 9.3));
+            rows.push(json!({"id":"1:23","class_name":"WeldConstraint","parent":"1:14","received_creation_complete":true,
+                "properties":{"Part0":{"$ref":"1:21"},"Part1":{"$ref":"1:14"}}}));
+            rows.push(json!({"id":"1:24","class_name":"Weld","parent":"1:21","received_creation_complete":true,
+                "properties":{"Part0":{"$ref":"1:21"},"Part1":{"$ref":"1:22"}}}));
+        }
+        let store = created(nodes.clone());
+        let view = store.view();
+        let bobber = |step: &Step| step.parts.iter().find(|p| p.id == 1u64 << 32 | 14).cloned();
+        for kinematic in [false, true] {
+            let mut sim = Simulation::default();
+            let mut owner = OwnedPartPoses::default();
+            if kinematic {
+                owner.kinematic_supports.insert("1:12".into(), scene::KinematicSupport {
+                    frame: ([0., 10., 0.], rove_client_core::physics::IDENTITY_ROTATION), linear: [0.; 3] });
+            }
+            sim.observe_scene_actions(&creations(&nodes));
+            let mut last = None;
+            for i in 0..=120 {
+                let step = sim.advance(&mut owner, &view, &parents, 9, true, i as f64 / 60.);
+                assert!(step.parts.iter().all(|p| p.id != 1u64 << 32 | 17), "the root is the character's");
+                last = bobber(&step).or(last);
+            }
+            assert_eq!(sim.grant_rejected.get("character_pose_excluded"), Some(&1), "{:?}", sim.grant_rejected);
+            if let Some(massless) = bait_massless {
+                // The bait is never sent itself: the server moves it with
+                // the bobber it is welded to.
+                assert_eq!(sim.grant_rejected.get("connected_assembly_unsupported"),
+                    Some(&if massless { 2 } else { 3 }), "{:?}", sim.grant_rejected);
+                if !massless {
+                    assert!(last.is_none());
+                    return;
+                }
+            }
+            let p = last.expect("the bobber is sent");
+            if kinematic {
+                // Swung down on its 5-stud rope from the tip at (0,10,0).
+                let d = ((p.position[0]).powi(2) + (p.position[1] - 10.).powi(2) + p.position[2].powi(2)).sqrt();
+                assert!(d < 5.1 && p.position[1] < 6., "{p:?} {:?}", sim.skipped);
+            } else {
+                // Without the tip's pose the rope cannot be solved: the part
+                // goes out where the server put it, as before.
+                assert_eq!(p.position, [0., 10., 0.]);
+                assert!(sim.skipped.contains_key("distance_requires_coupled_body"), "{:?}", sim.skipped);
+            }
+        }
     }
 
     #[test]

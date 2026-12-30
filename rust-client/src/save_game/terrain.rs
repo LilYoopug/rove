@@ -668,8 +668,16 @@ pub(crate) struct Liquid {
     slots:Vec<[i32;3]>,
     free:Vec<u16>,
     hand:usize,
+    /// Wet tiles dropped by the clock to stay within LIQUID_LIMIT.
+    pub(crate) evicted:u64,
+    /// A lower tile budget (tests); 0 is LIQUID_LIMIT.
+    limit:usize,
 }
-const LIQUID_LIMIT:usize=4096;
+// Slots are u16. A uniform or single-slab tile (open water, a lake
+// surface) costs a map entry; only shore tiles hold 512 cells. A whole
+// ocean map (Fisch: more than 4096 wet tiles) must stay resident, or the
+// clock evicts the water a body is floating on.
+const LIQUID_LIMIT:usize=1<<16;
 
 #[derive(Debug)]
 struct WetTile {
@@ -734,17 +742,18 @@ impl Liquid {
         // Only scan when full, and reuse holes left by streamed clears.
         let slot=if let Some(slot)=self.free.pop() {
             usize::from(slot)
-        } else if self.slots.len()<LIQUID_LIMIT {
+        } else if self.slots.len()<self.capacity() {
             self.slots.push(key);
             self.slots.len()-1
         } else {
             loop {
                 let slot=self.hand;
-                self.hand=(slot+1)%LIQUID_LIMIT;
+                self.hand=(slot+1)%self.capacity();
                 let old=self.slots[slot];
                 let tile=self.tiles.get_mut(&old).expect("occupied water slot");
                 if std::mem::take(tile.sampled.get_mut()) {continue;}
                 self.tiles.remove(&old);
+                self.evicted+=1;
                 break slot;
             }
         };
@@ -752,6 +761,8 @@ impl Liquid {
         self.tiles.insert(key,WetTile {layer,slot:slot as u16,sampled:Default::default()});
     }
     pub(crate) fn empty(&self)->bool { self.tiles.is_empty() }
+    pub(crate) fn tiles(&self)->usize { self.tiles.len() }
+    fn capacity(&self)->usize { if self.limit==0 {LIQUID_LIMIT} else {self.limit.min(LIQUID_LIMIT)} }
     // Conservative broad phase: a wet 8-cell tile spans 32 studs.
     // Large sweeps use the regular solver rather than scanning the map.
     pub(crate) fn may_overlap(&self,low:[f64;3],high:[f64;3])->bool {
@@ -1259,7 +1270,7 @@ mod tests {
 
     #[test]
     fn received_water_streaming_keeps_active_tiles_and_admits_new_lakes() {
-        let mut lake=Liquid::default();
+        let mut lake=Liquid { limit:4096, ..Liquid::default() };
         let full=|x:u8| {
             let mut raw=vec![6,x,0,0,0];
             for _ in 0..1024 {raw.extend([129,255]);}
@@ -1285,6 +1296,25 @@ mod tests {
         lake.receive(&full(9));
         assert_eq!(lake.tiles.len(),4096);
         assert_eq!(lake.cell([576,0,0]),Some([0,255]));
+        assert!(lake.evicted>0);
+    }
+
+    #[test]
+    fn received_water_keeps_an_ocean_of_more_than_four_thousand_tiles() {
+        // Fisch streams an ocean wider than the old 4096-tile budget; the
+        // water near the player arrives first and must still be there.
+        let mut lake=Liquid::default();
+        let full=|x:u8| {
+            let mut raw=vec![6,x,0,0,0];
+            for _ in 0..1024 {raw.extend([129,255]);}
+            raw.push(0);
+            packet(&raw)
+        };
+        for x in 0..16 {lake.receive(&full(x));}
+        assert_eq!(lake.tiles.len(),8192);
+        assert_eq!(lake.evicted,0);
+        assert_eq!(lake.cell([0,0,0]),Some([0,255]));
+        assert_eq!(lake.cell([1023,63,63]),Some([0,255]));
     }
 
     #[test]
