@@ -479,3 +479,78 @@ fn hookfunction_copy_is_the_replacement_and_its_siblings_are_not() {
     assert_eq!(by("in hook"), Some(Some(hook_vid)), "{}", dump(&log));
     assert_ne!(by("sibling").expect("sibling printed"), Some(hook_vid), "{}", dump(&log));
 }
+
+/// Calls of `name` in the log: kept ones plus the `n` of its Repeats.
+fn total_calls(log: &EnvLog, name: &str, before_seq: u64) -> u64 {
+    let is = |k: &EventKind| matches!(k, EventKind::Call { callee: Callee::Builtin { name: n } | Callee::Executor { name: n, .. }, .. } if n == name);
+    log.events
+        .iter()
+        .filter(|e| e.seq < before_seq)
+        .map(|e| match &e.kind {
+            EventKind::Repeat { of, n, .. } if is(of) => *n,
+            k if is(k) => 1,
+            _ => 0,
+        })
+        .sum()
+}
+
+#[test]
+fn vm_counted_calls_past_the_budget_keep_exact_totals_in_place() {
+    // An interpreter loop (all calls through a table, one line): past a
+    // site's budget the VM only counts them. Totals stay exact, and each
+    // loop's Repeat lands before what came after it.
+    let src = "local F = {pcall, rawset, rawget} local t = {} \
+        local function h(st, i) F[2](st, 1, i) return F[3](st, 1) end \
+        for i = 1, 5000 do local ok, v = F[1](h, t, i) end print('between') \
+        for i = 1, 3000 do F[1](h, t, i) end warn('after') return 1";
+    let (_, log) = run_logged(src);
+    let print = calls(&log, "print");
+    let warn = calls(&log, "warn");
+    assert_eq!((print.len(), warn.len()), (1, 1), "{}", dump(&log));
+    let (ps, ws) = (print[0].seq, warn[0].seq);
+    assert!(ps < ws);
+    for name in ["pcall", "rawset", "rawget"] {
+        assert_eq!(total_calls(&log, name, ps), 5000, "{name} before the print\n{}", dump(&log));
+        assert_eq!(total_calls(&log, name, ws) - total_calls(&log, name, ps), 3000, "{name} between print and warn");
+        assert_eq!(total_calls(&log, name, u64::MAX), 8000, "{name} in all");
+    }
+    // Nothing the script printed got lost or moved.
+    let lua = crate::envlog::lua_out::render(&log, &Default::default()).text;
+    let (a, b) = (lua.find("print(\"between\")").expect("print"), lua.find("warn(\"after\")").expect("warn"));
+    assert!(a < b, "{lua}");
+}
+
+#[test]
+fn an_event_inside_a_counted_pcall_still_runs_inside_it() {
+    // The print at i == 900 happens inside a pcall the VM only counted: the
+    // pcall gets its record then, so the print is in the function's body.
+    let src = "local p = pcall local function body(i) if i == 5 or i == 900 then print('inside', i) end return i end \
+        for i = 1, 1000 do p(body, i) end return 1";
+    let (_, log) = run_logged(src);
+    let prints = calls(&log, "print");
+    assert_eq!(prints.len(), 2, "{}", dump(&log));
+    assert!(prints[0].caller.within.is_some(), "{}", dump(&log));
+    assert_eq!(prints[0].caller.within, prints[1].caller.within, "{}", dump(&log));
+    assert_eq!(total_calls(&log, "pcall", u64::MAX), 1000, "{}", dump(&log));
+}
+
+#[test]
+fn a_run_cut_short_mid_loop_says_what_was_still_running() {
+    let src = "local F = {pcall} local function step(i) return i + 1 end \
+        local function run() local i = 0 while true do local ok, v = F[1](step, i) i = v end end \
+        F[1](run) return 1";
+    let mut s = session();
+    let (_, log) = run_logged_with(&mut s, src, json!({}), 3, 30);
+    let at_end = log.counters.running_at_end.clone().unwrap_or_default();
+    assert!(at_end.contains("pcall"), "{at_end}\n{}", dump(&log));
+    assert!(at_end.contains("never returned"), "{at_end}");
+    // The outer pcall(run) never returned: it is shown as still running, not as returned.
+    let outer: Vec<&Event> = calls(&log, "pcall").into_iter().filter(|e| e.note.as_deref().is_some_and(|n| n.contains("still running"))).collect();
+    assert!(!outer.is_empty(), "{}", dump(&log));
+    assert!(outer.iter().all(|e| matches!(&e.kind, EventKind::Call { ret: None, .. })));
+    // The loop's Repeat says it was still going, with its count so far.
+    let rep = log.events.iter().find(|e| matches!(&e.kind, EventKind::Repeat { .. }) && e.note.as_deref().is_some_and(|n| n.contains("so far")));
+    assert!(rep.is_some(), "{}", dump(&log));
+    let lua = crate::envlog::lua_out::render(&log, &Default::default()).text;
+    assert!(lua.contains("Still running when the log ended"), "{lua}");
+}

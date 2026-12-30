@@ -153,7 +153,22 @@ LUAU_FASTFLAG(LuauRuntimeFeedback)
  */
 #if VM_USE_CGOTO
 #define VM_CASE(op) CASE_##op:
-#define VM_NEXT() goto*(SingleStep ? &&dispatch : kDispatchTable[LUAU_INSN_OP(*pc)])
+// Rove: the single-step interpreter dispatches through `dtab`: straight to
+// the op when it needs no step logic, else to `dispatch` (a debug step hook,
+// an op the env logger records, a frame it waits on for results). VM_RETABLE
+// picks the table when that can change: at the frame's start, after the step
+// logic ran, on a call or return into another frame.
+#define VM_NEXT() goto*(SingleStep ? dtab[LUAU_INSN_OP(*pc)] : kDispatchTable[LUAU_INSN_OP(*pc)])
+#define VM_RETABLE() \
+    do \
+    { \
+        if (SingleStep) \
+            dtab = (L->global->cb.debugstep || ((L->rovecalls & ROVE_THREAD_ENVLOG) && (cl->l.p->execflags & PEF_ROVE_ENVLOG) && \
+                                                   (L->rovecalls & ROVE_THREAD_ENVPENDING) && int(L->ci - L->base_ci) <= L->rovependingci)) \
+                       ? kStepAll \
+                   : ((L->rovecalls & ROVE_THREAD_ENVLOG) && (cl->l.p->execflags & PEF_ROVE_ENVLOG)) ? kHookTable \
+                                                                                                     : kDispatchTable; \
+    } while (0)
 #define VM_CONTINUE(op) goto* kDispatchTable[uint8_t(op)]
 #else
 #define VM_CASE(op) case op:
@@ -283,11 +298,34 @@ static void luau_addexeccount(Proto* p, double count)
     p->execcount += count < double(space) ? uint32_t(count) : space;
 }
 
+// Rove: fills the single-step dispatch tables (see VM_RETABLE).
+static bool rove_step_tables(const void** all, const void** hook, const void* const* direct, const void* step)
+{
+    static const LuauOpcode hooked[] = {LOP_GETGLOBAL, LOP_SETGLOBAL, LOP_GETIMPORT, LOP_GETTABLEKS, LOP_GETUDATAKS, LOP_GETTABLE, LOP_SETTABLEKS,
+        LOP_SETUDATAKS, LOP_SETTABLE, LOP_NAMECALL, LOP_NAMECALLUDATA, LOP_CALL, LOP_FASTCALL, LOP_FASTCALL1, LOP_FASTCALL2, LOP_FASTCALL2K,
+        LOP_FASTCALL3, LOP_FASTPCALL, LOP_FORGPREP, LOP_FORGPREP_NEXT, LOP_FORGPREP_INEXT};
+    for (int i = 0; i < 256; i++)
+    {
+        all[i] = step;
+        hook[i] = direct[i];
+    }
+    for (LuauOpcode op : hooked)
+        hook[op] = step;
+    return true;
+}
+
 template<bool SingleStep>
 static void luau_execute(lua_State* L)
 {
 #if VM_USE_CGOTO
     static const void* kDispatchTable[256] = {VM_DISPATCH_TABLE()};
+    // Rove (single step): every op to the step logic, or only the ops the env
+    // logger records (the list of rove_envlog_begin, vm_envlog.cpp).
+    static const void* kStepAll[256];
+    static const void* kHookTable[256];
+    static const bool kTablesReady = rove_step_tables(kStepAll, kHookTable, kDispatchTable, &&dispatch);
+    (void)kTablesReady;
+    const void* const* dtab = kDispatchTable;
 #endif
 
     // the critical interpreter state, stored in locals for performance
@@ -341,6 +379,7 @@ reentry:
     cl = clvalue(L->ci->func);
     base = L->base;
     k = L->ci->p->k;
+    VM_RETABLE();
 
     VM_NEXT(); // starts the interpreter "loop"
 
@@ -374,6 +413,7 @@ reentry:
             }
 
 #if VM_USE_CGOTO
+            VM_RETABLE();
             VM_CONTINUE(LUAU_INSN_OP(*pc));
 #endif
         }
@@ -1254,6 +1294,7 @@ reentry:
                     cl = ccl;
                     base = L->base;
                     k = p->k;
+                    VM_RETABLE();
                     VM_NEXT();
                 }
                 else
@@ -1378,6 +1419,7 @@ reentry:
                     cl = ccl;
                     base = L->base;
                     k = p->k;
+                    VM_RETABLE();
                     VM_NEXT();
                 }
                 else
@@ -1477,6 +1519,7 @@ reentry:
                 cl = nextcl;
                 base = L->base;
                 k = nextproto->k;
+                VM_RETABLE();
                 VM_NEXT();
             }
 
@@ -3945,6 +3988,7 @@ reentry:
                     cl = fcl;
                     base = L->base;
                     k = p->k;
+                    VM_RETABLE();
                     VM_NEXT();
                 }
                 else if (pr == PCRC)

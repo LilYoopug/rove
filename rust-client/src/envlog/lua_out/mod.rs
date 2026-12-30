@@ -369,6 +369,9 @@ fn footer(log: &EnvLog) -> Vec<String> {
     if log.counters.raw_overflow > 0 || log.counters.unpinned > 0 {
         f.push(format!("Not recorded: {} over the per-frame buffer, {} values freed before they were read", log.counters.raw_overflow, log.counters.unpinned));
     }
+    if let Some(what) = &log.counters.running_at_end {
+        f.push(format!("Still running when the log ended: {what}"));
+    }
     f.push(match &log.state {
         RunStateKind::Running => format!("End of log so far ({} in).", human_us(log.duration_us)),
         RunStateKind::Ended { reason } => format!("End of log: {} after {}.", reason, human_us(log.duration_us)),

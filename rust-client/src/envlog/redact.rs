@@ -130,6 +130,11 @@ impl SecretMatcher {
         self
     }
 
+    /// The shortest pattern: a shorter string cannot hold a secret.
+    pub fn min_len(&self) -> usize {
+        self.patterns.iter().map(|(p, _, _)| p.len()).filter(|n| *n > 0).min().unwrap_or(usize::MAX >> 1)
+    }
+
     /// Whether the matcher has the session cookie (not only the markers).
     pub fn has_cookie(&self) -> bool {
         self.patterns.iter().any(|(_, k, r)| *k == Redaction::Cookie && *r != Run::Exact && *r != Run::Warning)

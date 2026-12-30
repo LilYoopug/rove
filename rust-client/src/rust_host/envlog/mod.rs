@@ -684,6 +684,7 @@ fn collect_names(lua: &Lua, env: &Table, run: &mut Run) -> mlua::Result<()> {
         yes
     };
     let mut quiet: Vec<Function> = Vec::new();
+    let mut fold: Vec<(Function, i32)> = Vec::new();
     let add = |name: String, f: &Function, run: &mut Run| {
         let ptr = f.to_pointer() as usize;
         let executor = !QUIET_FNS.contains(&name.as_str()) && is_executor(f);
@@ -725,6 +726,13 @@ fn collect_names(lua: &Lua, env: &Table, run: &mut Run) -> mlua::Result<()> {
                     if QUIET_FNS.contains(&key.as_str()) {
                         quiet.push(f.clone());
                     }
+                    // Past a site's budget these are only counted by the VM
+                    // (no record) while their values cannot matter.
+                    match canonical(&key) {
+                        "pcall" | "xpcall" | "ypcall" => fold.push((f.clone(), 2)),
+                        "rawget" | "rawset" | "rawequal" => fold.push((f.clone(), 1)),
+                        _ => {}
+                    }
                     add(key, &f, run);
                 }
                 _ => {}
@@ -734,6 +742,14 @@ fn collect_names(lua: &Lua, env: &Table, run: &mut Run) -> mlua::Result<()> {
     for f in quiet {
         unsafe { lua.exec_raw::<()>((f,), |state| raw::rove_envlog_quiet_fn(state, -1))? };
     }
+    for (f, cls) in fold {
+        unsafe { lua.exec_raw::<()>((f,), |state| raw::rove_envlog_fold_fn(state, -1, cls))? };
+    }
+    // A slot folds once the Rust side folds it too (`call_seen` past
+    // budget + 1); a string that could hold a secret is never folded.
+    let after = run.builder.caps().site_budget as u32 + 1;
+    let min_str = run.secrets.min_len().max(1) as u32;
+    unsafe { lua.exec_raw::<()>((), |state| raw::rove_envlog_fold_config(state, after, min_str))? };
     // A named function that is freed (a script overwrote the only global
     // holding it) must not name what is made at its address next.
     for p in run.names.keys() {
@@ -952,8 +968,13 @@ pub(crate) fn stop(lua: &Lua, reason: &str) -> Option<String> {
         if r.as_ref().is_some_and(|run| run.vm == vm) { r.take() } else { None }
     })?;
     let mut run = run;
+    // Counted calls still running get their records: the log says what was
+    // running when it ended.
+    unsafe {
+        let _ = lua.exec_raw::<()>((), |state| raw::rove_envlog_materialize_all(state));
+    }
     flush::flush(lua, &mut run);
-    flush::finish(&mut run);
+    flush::finish(lua, &mut run, reason);
     unsafe {
         let _ = lua.exec_raw::<()>((), |state| raw::rove_envlog_end(state));
     }

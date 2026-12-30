@@ -386,9 +386,12 @@ static void rove_note_suspended_call(lua_State* L, CallInfo* ci)
 
 // Rove: the host preempts L (the deadline interrupt, or a coroutine passing a
 // preemption up). Call right before the lua_yield.
+extern "C" void rove_envlog_preempted(lua_State* L); // rust-runtime-sys vm_envlog.cpp
 extern "C" void rove_mark_preempted(lua_State* L)
 {
     L->rovecalls |= ROVE_THREAD_PREEMPTED;
+    if (L->rovecalls & ROVE_THREAD_ENVLOG)
+        rove_envlog_preempted(L);
 }
 
 // Rove: Roblox's built-ins are leaf native functions: calling one costs a
