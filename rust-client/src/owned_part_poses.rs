@@ -161,6 +161,16 @@ impl OwnedPartPoses {
     pub(crate) fn receive_water(&mut self,packet:&[u8]) {
         self.simulation.receive_water(packet);
     }
+    /// The received world took a change this client made itself (a Tool
+    /// it equipped, the grip it made): what it joins and contains is read
+    /// again.
+    pub fn local_world_changed(&mut self) {
+        self.simulation.local_world_changed();
+        let t = self.topology.get_mut();
+        t.ready = false;
+        t.pending_frames.clear();
+        t.pending_enabled.clear();
+    }
     pub fn observe_replication(&mut self, record: &SessionRecord) {
         self.simulation.observe_replication(record);
         let t = self.topology.get_mut();

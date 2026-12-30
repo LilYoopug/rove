@@ -448,6 +448,10 @@ impl Simulation {
         self.scene.refresh_listener_bounds(view);
         self.pose_changes.clear();
     }
+    pub fn local_world_changed(&mut self) {
+        self.dirty = true;
+        self.scene.discard_colliders();
+    }
     pub fn observe_replication(&mut self, record: &SessionRecord) {
         if let Some(rows) = record.world_delta.lifecycle_actions() {
             self.observe_scene_actions(rows);
