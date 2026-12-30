@@ -227,12 +227,39 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
         }
     }
     // A Repeat (landed at the end of the run) reads where its site last ran.
+    // Without that seq (the site ran out of budget before its Repeat began
+    // counting), where the last shown event of the same site and kind ran.
+    let same_site = |r: &Event, e: &Event| -> bool {
+        let EventKind::Repeat { of, .. } = &r.kind else { return false };
+        e.caller.chunk == r.caller.chunk
+            && e.caller.line == r.caller.line
+            && e.kind.tag() == of.tag()
+            && match (&e.kind, &**of) {
+                (EventKind::Call { callee: a, .. }, EventKind::Call { callee: b, .. }) => callee_name(a) == callee_name(b),
+                (EventKind::NewIndex { key: a, .. }, EventKind::NewIndex { key: b, .. }) => a == b,
+                _ => true,
+            }
+    };
     for list in a.thread_events.values_mut() {
-        let repeats: Vec<usize> = list.iter().copied().filter(|&i| matches!(events[i].kind, EventKind::Repeat { last_seq, .. } if last_seq > 0)).collect();
+        let repeats: Vec<usize> = list.iter().copied().filter(|&i| matches!(events[i].kind, EventKind::Repeat { .. })).collect();
         for r in repeats {
             let EventKind::Repeat { last_seq, .. } = events[r].kind else { continue };
+            let last_seq = if last_seq > 0 {
+                last_seq
+            } else {
+                match list.iter().rev().find(|&&i| i != r && same_site(&events[r], &events[i])) {
+                    Some(&i) => events[i].seq,
+                    None => continue,
+                }
+            };
             list.retain(|&i| i != r);
-            let at = list.iter().position(|&i| events[i].seq > last_seq).unwrap_or(list.len());
+            // After the last event at or before that seq, and after the
+            // Repeats already placed there (they keep their order).
+            let is_repeat = |i: usize| matches!(events[i].kind, EventKind::Repeat { .. });
+            let mut at = list.iter().rposition(|&i| !is_repeat(i) && events[i].seq <= last_seq).map_or(0, |p| p + 1);
+            while at < list.len() && is_repeat(list[at]) && events[list[at]].seq < events[r].seq {
+                at += 1;
+            }
             list.insert(at, r);
         }
     }
@@ -327,7 +354,9 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
     // A script function handed to a call (pcall, xpcall, hookfunction,
     // newcclosure, ...) that ran on the same thread: its events are its body,
     // shown inside the function literal, not after the call. They move to a
-    // synthetic thread grouped by the function.
+    // synthetic thread grouped by the function. For a pcall / xpcall that
+    // is also what ran in the functions it called (`within`): an error
+    // there stays inside the pcall, so replaying the log goes on past it.
     let mut synthetic: HashMap<u32, Vid> = HashMap::new();
     let mut synth_func: HashMap<Vid, Value> = HashMap::new();
     let mut next_synth = SYNTH_TID;
@@ -338,11 +367,12 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
         let mut keep: Vec<usize> = Vec::with_capacity(list.len());
         for &i in &list {
             let e = &events[i];
-            if let Some(c) = e.caller.closure.filter(|c| offered.contains(c)) {
+            let home = e.caller.closure.filter(|c| offered.contains(c)).or_else(|| e.caller.within.filter(|c| offered.contains(c)));
+            if let Some(c) = home {
                 moved.entry(c).or_default().push(i);
-                continue;
+            } else {
+                keep.push(i);
             }
-            keep.push(i);
             if let EventKind::Call { args, .. } = &e.kind {
                 for v in args {
                     if let Value::Func { vid, kind: crate::envlog::model::FuncKind::Script | crate::envlog::model::FuncKind::LoadedChunk { .. }, .. } = v {

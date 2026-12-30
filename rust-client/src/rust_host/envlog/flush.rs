@@ -48,6 +48,10 @@ struct PendingEv {
     /// Past its site budget: the args and results were not converted (the
     /// event only counts toward its Repeat).
     light: bool,
+    /// A light call whose arguments were plain values (numbers, booleans,
+    /// short strings) and were converted after all: its Repeat can show
+    /// the last ones and tell a counted loop (`SetAttribute("Step", i)`).
+    light_args: bool,
 }
 
 #[derive(Default)]
@@ -67,6 +71,12 @@ struct RepeatAgg {
     /// The aggregate's only event, whole (converted): a "Repeat" of one
     /// lands as that event.
     single: Option<Event>,
+    /// The first instance, while every one so far differed from the one
+    /// before it only in numbers stepping by one fixed amount (a counted
+    /// loop); None once one did not, or had no values.
+    first: Option<EventKind>,
+    counted: bool,
+    step: Option<(f64, Vec<usize>)>,
 }
 
 #[derive(Default)]
@@ -99,6 +109,9 @@ pub(crate) struct FlushState {
     /// irefs of the Instances the run created.
     pub created: std::collections::HashSet<String>,
     prop_writes: HashMap<(String, String), u64>,
+    /// The last write of each (object, property): its site, its value and the
+    /// step of the counted loop it is in, if any.
+    prop_last: HashMap<(String, String), (Site, Value, Option<f64>)>,
     read_names: HashMap<usize, String>,
     born: HashMap<u32, Vec<(u32, u32)>>,
     threads: HashMap<u32, ThreadInfo>,
@@ -110,6 +123,10 @@ pub(crate) struct FlushState {
     call_seen: HashMap<Site, u64>,
     /// Orders of light events in the current flush.
     light: HashSet<u64>,
+    /// Per thread, the pcall / xpcall calls still running a script
+    /// function: (call token, call depth, the function's vid), innermost
+    /// last. What runs inside one belongs in that function's body.
+    protected: HashMap<u32, Vec<(u32, u32, Vid)>>,
     /// The script left something that can run later (a connection, a
     /// callback, a hook): the run cannot end just because its threads did.
     pub lingering: bool,
@@ -338,6 +355,7 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
             func,
             linedefined,
             closure: (!r.closure.is_null()).then(|| vid_of(lua, run, r.closure as usize)),
+            within: run.flush.protected.get(&r.tid).and_then(|l| l.last()).filter(|(token, depth, _)| *token != r.token && r.depth > *depth).map(|(_, _, vid)| *vid),
         };
         let site = Site { chunk, line: r.line, pc: r.pc };
         let v0 = r.val0 as usize;
@@ -345,7 +363,7 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
         conv.reset(run);
         conv.redacted = None;
         let order = run.flush.order + index as u64 + 1;
-        let new_pending = |kind: PendKind| PendingEv { order, token: r.token, tid: r.tid, caller: caller.clone(), site, t_us: r.t_us, kind, api: None, flags: Vec::new(), notes: Vec::new(), loads: Vec::new(), redacted: false, light: false };
+        let new_pending = |kind: PendKind| PendingEv { order, token: r.token, tid: r.tid, caller: caller.clone(), site, t_us: r.t_us, kind, api: None, flags: Vec::new(), notes: Vec::new(), loads: Vec::new(), redacted: false, light: false, light_args: false };
         match r.op {
             raw::REC_GETGLOBAL if n >= 1 => {
                 let name = values.get(v0).and_then(str_of).unwrap_or_default();
@@ -423,6 +441,14 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
                     });
                 if light {
                     let self_v = if namecall { raw_args.first().map(|a| conv.value(run, a)) } else { None };
+                    // Plain arguments are cheap to keep: the Repeat then shows
+                    // the last ones, and a counted loop shows as one.
+                    let plain = raw_args.iter().skip(namecall as usize).all(|a| match a {
+                        LValue::Nil | LValue::Boolean(_) | LValue::Integer(_) | LValue::Number(_) => true,
+                        LValue::String(s) => s.as_bytes().len() <= 64,
+                        _ => false,
+                    });
+                    let light_args: Vec<Value> = if plain { raw_args.iter().skip(namecall as usize).map(|a| conv.value(run, a)).collect() } else { Vec::new() };
                     let callee = if namecall {
                         let class = match &self_v {
                             Some(Value::Instance { class, .. }) => class.clone(),
@@ -438,8 +464,9 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
                         Callee::Executor { name, .. } | Callee::Builtin { name } => Some(name.clone()),
                         _ => method.clone(),
                     };
-                    let mut p = new_pending(PendKind::Call { callee, callee_ptr, self_: self_v, args: Vec::new(), raw_args: Vec::new(), name });
+                    let mut p = new_pending(PendKind::Call { callee, callee_ptr, self_: self_v, args: light_args, raw_args: Vec::new(), name });
                     p.light = true;
+                    p.light_args = plain;
                     run.flush.pending.insert(r.token, p);
                     continue;
                 }
@@ -489,6 +516,13 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
                     Callee::Executor { name, .. } | Callee::Builtin { name } => Some(name.clone()),
                     _ => method.clone(),
                 };
+                // pcall(f, …) / xpcall(f, h, …) running a script function:
+                // what the function does until the call returns ran inside it.
+                if matches!(name.as_deref().map(super::canonical), Some("pcall" | "xpcall" | "ypcall")) {
+                    if let Some(Value::Func { vid, kind: FuncKind::Script | FuncKind::LoadedChunk { .. }, .. }) = args.first() {
+                        run.flush.protected.entry(r.tid).or_default().push((r.token, r.depth, *vid));
+                    }
+                }
                 // hookmetamethod(x, "__namecall", …): later namecalls run the
                 // script's hook (Rove wraps it in a C closure, so the VM's own
                 // through-hook test misses them).
@@ -540,6 +574,11 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
                 }
             }
             raw::REC_RESULT => {
+                if let Some(list) = run.flush.protected.get_mut(&r.tid) {
+                    if let Some(at) = list.iter().rposition(|(token, ..)| *token == r.token) {
+                        list.truncate(at);
+                    }
+                }
                 let Some(mut p) = run.flush.pending.remove(&r.token) else { continue };
                 if r.aux == raw::RES_DROP {
                     // The VM took the fallback of a fast call after a yield:
@@ -554,7 +593,7 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
                 }
                 let (results, raw_results): (Vec<LValue>, Vec<RawVal>) =
                     if p.light { (Vec::new(), Vec::new()) } else { (values[v0..v0 + n].to_vec(), raws[v0..v0 + n].to_vec()) };
-                if p.light {
+                if p.light && !p.light_args {
                     run.flush.light.insert(p.order);
                 }
                 let waited = (r.pc > 1000).then_some(r.pc as u64);
@@ -588,6 +627,7 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
             }
             raw::REC_END => {
                 run.flush.alive.remove(&r.tid);
+                run.flush.protected.remove(&r.tid);
                 let message = run.flush.end_messages.remove(&r.tid).flatten().or_else(|| {
                     (r.aux == 1 && n >= 1).then(|| values.get(v0).and_then(str_of)).flatten()
                 });
@@ -1204,16 +1244,45 @@ fn submit_inner(run: &mut Run, ev: Event, light: bool) {
         let n = run.flush.site_counts.entry(site_key).or_default();
         *n += 1;
         over = *n > budget;
-        if let EventKind::NewIndex { target, key, .. } = &ev.kind {
+        if let EventKind::NewIndex { target, key, value, .. } = &ev.kind {
             let id = match target {
                 Value::Instance { iref, .. } => iref.clone(),
                 Value::Userdata { vid, .. } => vid.to_string(),
                 _ => String::new(),
             };
-            let w = run.flush.prop_writes.entry((id, key.clone())).or_default();
-            *w += 1;
-            if *w > 8 {
-                over = true;
+            // A write that steps on from the last one at the same site
+            // (part.Name = "P" .. i) is a counted loop, kept until the site's
+            // own budget: only the other writes count toward the cap.
+            let slot = (id, key.clone());
+            let stepping = match run.flush.prop_last.get_mut(&slot) {
+                Some((at, last, step)) if *at == site_key => {
+                    let d = step_value(last, value).filter(|d| *d != 0.0);
+                    let ok = d.is_some() && (step.is_none() || *step == d);
+                    *step = if ok { d } else { None };
+                    ok
+                }
+                _ => false,
+            };
+            // Only numbers and strings can step; anything else is kept as nil.
+            let kept = if matches!(value, Value::Num { .. } | Value::Str { .. }) { value.clone() } else { Value::Nil };
+            match run.flush.prop_last.get_mut(&slot) {
+                Some((at, last, step)) => {
+                    if *at != site_key {
+                        *step = None;
+                    }
+                    *at = site_key;
+                    *last = kept;
+                }
+                None => {
+                    run.flush.prop_last.insert(slot.clone(), (site_key, kept, None));
+                }
+            }
+            if !stepping {
+                let w = run.flush.prop_writes.entry(slot).or_default();
+                *w += 1;
+                if *w > 8 {
+                    over = true;
+                }
             }
         }
     }
@@ -1229,6 +1298,15 @@ fn submit_inner(run: &mut Run, ev: Event, light: bool) {
         }
         agg.n += 1;
         agg.single = (agg.n == 1 && !light).then(|| ev.clone());
+        if agg.n == 1 {
+            agg.counted = !light;
+            agg.first = (!light).then(|| ev.kind.clone());
+        } else if agg.counted {
+            agg.counted = !light && agg.of.as_ref().is_some_and(|prev| counted_step(prev, &ev.kind, &mut agg.step));
+            if !agg.counted {
+                agg.first = None;
+            }
+        }
         // One converted sample stands for the repeat (a light one has no
         // values: the site's earlier sample does, if it has one).
         if !light {
@@ -1323,7 +1401,8 @@ fn land_repeats(run: &mut Run) {
         // A remote fired past its site budget is spam by definition (§7.5:
         // more than 50 identical calls or 20 a second).
         let flags = if is_remote_call(&of) && agg.n + budget > 50 { vec![Flag::RemoteSpam] } else { vec![] };
-        let kind = EventKind::Repeat { site, of: Box::new(of), n: agg.n, first_seq: agg.first_seq, last_seq: run.flush.last_seq };
+        let first = agg.first.filter(|_| agg.counted && agg.n >= 2).map(Box::new);
+        let kind = EventKind::Repeat { site, of: Box::new(of), n: agg.n, first_seq: agg.first_seq, last_seq: run.flush.last_seq, first };
         run.flush.events += 1;
         let seq = run.builder.push(Event { seq: 0, t_us: agg.t_us, tid: agg.tid, cat: Category::Other, caller: agg.caller, kind, flags, note: None, waited_us: None, errored: None });
         run.flush.last_seq = seq;
@@ -1348,6 +1427,60 @@ fn site_pc(ev: &Event) -> u32 {
             tag ^ tag_pc(&key).rotate_left(11)
         }
         _ => tag,
+    }
+}
+
+/// Whether `cur` is `prev` with its numbers (and the digits of its strings)
+/// moved on by one fixed step, everything else equal: one more turn of a
+/// counted loop. `step` is the loop's: its step and which values move, set
+/// by the first pair and the same for every later one.
+fn counted_step(prev: &EventKind, cur: &EventKind, step: &mut Option<(f64, Vec<usize>)>) -> bool {
+    let diffs: Vec<Option<f64>> = match (prev, cur) {
+        (EventKind::Call { callee: c1, self_: s1, args: a1, .. }, EventKind::Call { callee: c2, self_: s2, args: a2, .. })
+            if c1 == c2 && s1 == s2 && a1.len() == a2.len() =>
+        {
+            a1.iter().zip(a2).map(|(x, y)| step_value(x, y)).collect()
+        }
+        (EventKind::NewIndex { target: t1, key: k1, value: v1, .. }, EventKind::NewIndex { target: t2, key: k2, value: v2, .. }) if t1 == t2 && k1 == k2 => {
+            vec![step_value(v1, v2)]
+        }
+        _ => return false,
+    };
+    let mut d = None;
+    let mut moving = Vec::new();
+    for (i, x) in diffs.into_iter().enumerate() {
+        match x {
+            None => return false,
+            Some(0.0) => {}
+            Some(x) if d.is_none() || d == Some(x) => {
+                d = Some(x);
+                moving.push(i);
+            }
+            Some(_) => return false,
+        }
+    }
+    let now = (d.unwrap_or(0.0), moving);
+    match step {
+        Some(s) => *s == now,
+        None => {
+            *step = Some(now);
+            true
+        }
+    }
+}
+
+/// How far `b` is from `a`: 0 when equal, the difference of two whole
+/// numbers, or of the digits of two strings that differ only there.
+fn step_value(a: &Value, b: &Value) -> Option<f64> {
+    match (a, b) {
+        (Value::Num { v: x }, Value::Num { v: y }) if x.fract() == 0.0 && y.fract() == 0.0 && x.abs() < 1e14 && y.abs() < 1e14 => Some(y - x),
+        (Value::Str { s: x, cut: false, taint: None, redacted: None, bin: false, .. }, Value::Str { s: y, cut: false, taint: None, redacted: None, bin: false, .. }) if x != y => {
+            match (crate::envlog::lua_out::digit_run(x), crate::envlog::lua_out::digit_run(y)) {
+                (Some((xa, xv, xb)), Some((ya, yv, yb))) if xa == ya && xb == yb => Some((yv - xv) as f64),
+                _ => None,
+            }
+        }
+        _ => (a == b).then_some(0.0),
     }
 }
 

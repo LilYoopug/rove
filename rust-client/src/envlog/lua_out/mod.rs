@@ -13,6 +13,7 @@ mod analyze;
 pub(crate) mod blocks;
 mod check;
 mod collapse;
+pub(crate) use collapse::digit_run;
 mod instance;
 mod literal;
 mod names;

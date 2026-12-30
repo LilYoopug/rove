@@ -153,6 +153,12 @@ pub struct Caller {
     pub func: Option<String>,
     pub linedefined: i32,
     pub closure: Option<Vid>,
+    /// The script function handed to a pcall / xpcall on this thread that
+    /// this event ran inside (the innermost one still running), when the
+    /// event's own closure is deeper (a function it called): replaying
+    /// keeps the event inside that pcall.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub within: Option<Vid>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -177,7 +183,18 @@ pub enum EventKind {
     ThreadEnd { result: ThreadResult },
     HookRun { hook: Vid, method: Option<String>, from_game: u64, from_script: u64, passed_through: u64 },
     /// `of` = the last instance, values summarised.
-    Repeat { site: Site, of: Box<EventKind>, n: u64, first_seq: u64, last_seq: u64 },
+    Repeat {
+        site: Site,
+        of: Box<EventKind>,
+        n: u64,
+        first_seq: u64,
+        last_seq: u64,
+        /// The first instance, when each one differed from the one before
+        /// only in numbers (or the digits of a string) stepping by one fixed
+        /// amount: `of` is then exactly the last, and the run a counted loop.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        first: Option<Box<EventKind>>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -592,7 +609,7 @@ mod tests {
     use super::*;
 
     fn caller() -> Caller {
-        Caller { chunk: 0, line: 3, func: Some("main".into()), linedefined: 0, closure: Some(1) }
+        Caller { chunk: 0, line: 3, func: Some("main".into()), linedefined: 0, closure: Some(1), within: None }
     }
 
     fn ev(seq: u64, kind: EventKind) -> Event {
@@ -644,7 +661,7 @@ mod tests {
             EventKind::Error { message: "boom".into(), uncaught: true, traceback_line: Some(4) },
             EventKind::ThreadEnd { result: ThreadResult::Returned { values: vec![Value::Enum { path: "Enum.KeyCode.E".into() }] } },
             EventKind::HookRun { hook: 8, method: Some("FireServer".into()), from_game: 3, from_script: 1, passed_through: 2 },
-            EventKind::Repeat { site: Site { chunk: 0, line: 9, pc: 12 }, of: Box::new(EventKind::Yield { values: vec![] }), n: 37, first_seq: 1, last_seq: 99 },
+            EventKind::Repeat { site: Site { chunk: 0, line: 9, pc: 12 }, of: Box::new(EventKind::Yield { values: vec![] }), n: 37, first_seq: 1, last_seq: 99, first: None },
             EventKind::Call { callee: Callee::GameFunc { name: None, script: Some("Players.LocalPlayer.PlayerScripts.X".into()), line: 2 }, self_: None, args: vec![Value::Buffer { len: 3, sha256: "e".into(), head: Some("AQID".into()) }, Value::Userdata { vid: 9, ty: "WebSocket".into() }, Value::Code { size: 1, sha256: "f".into(), origin: CodeOrigin::Asset { id: 5 } }], ret: Some(vec![]), api: Some(ApiDetail::Setting { name: "fps".into(), old: None, new: Value::num(f64::NEG_INFINITY) }) },
         ]
     }

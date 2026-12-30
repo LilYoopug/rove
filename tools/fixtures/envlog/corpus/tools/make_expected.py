@@ -234,6 +234,25 @@ e("s55-id-defined-names", "surface", "render",
   flags=["hook", "metatable"], callees=["hookfunction", "setnamecallmethod"],
   lua_contains=["local mt = getrawmetatable(game)", "mt.__namecall(game, \"Players\")", "local conn; conn = "],
   lua_not_contains=["R.fn", "R.gameFunction"])
+e("s40-method-call-syntax", "surface", "readability",
+  "Methods called through their function values (gs(game, 'Players'), pcall(game.GetService, game, 'Lighting')), the way an obfuscator's VM calls them: the .lua writes them as method calls, never (nil --[[ C function ... ]])(obj, ...).",
+  callees=[":GetService|GetService"],
+  lua_contains=['game:GetService("Players")', ':FindFirstChild("NoSuchChild")', 'pcall(game.GetService, game, "Lighting")', 'pcall(game.GetService, game, "NotAService")', ':SetAttribute("Key", 2)'],
+  lua_not_contains=["(nil --[[ C function GetService ]])(", "(nil --[[ C function FindFirstChild ]])(", "(nil --[[ C function SetAttribute ]])("])
+e("s41-loop-folding", "surface", "readability",
+  "Loops fold even when a value changes: SetAttribute('Step', i) 300 times past the 256 site budget is one 'for i = 1, 300' in place (before print('after')); part.Name = 'P' .. i with task.wait(0.01) folds as a two-statement body; task.wait's measured 14-19 ms does not break a fold.",
+  lua_contains=['for i = 1, 300 do ', ':SetAttribute("Step", i) end -- x300', 'for i = 1, 40 do -- x40', '.Name = "P" .. i -- L', 'for _ = 1, 10 do task.wait(0.01) end -- x10', 'for i = 1, 20 do print("tick", i) end -- x20'],
+  lua_not_contains=['SetAttribute("Step", 257)'])
+e("s42-errors-in-pcall", "surface", "readability",
+  "Errors raised in a function a pcall'd function called, in a metamethod it set off, in a nested pcall and under xpcall: each shows inside its pcall's function literal, so replaying the log goes on past it.",
+  callees=["pcall", "xpcall", "error"],
+  lua_contains=['pcall(function()', 'xpcall(mid, function(m)', 'local mid = function()', 'print("end")'],
+  lua_not_contains=['pcall(function() --[[ script function mid'])
+e("s43-remote-server-only", "surface", "remotes",
+  "Remote server-only methods as a real 0.751 client answers them (oracle, 30 Dec 2026): nothing outside the DataModel, the server-only error in it, FireClient's player read first, InvokeClient always 'Argument 1 missing or nil'. A string Transparency does not raise.",
+  lua_contains=['print("F1", "ok")', 'print("F1b", "ok")', 'print("F1c", "Argument 1 missing or nil")', 'print("A9", "Unable to cast value to Object")',
+                'print("F2", "FireClient can only be called from the server")', 'print("F4", "ok")', 'print("A4", "FireAllClients can only be called from the server")',
+                'print("A1", "ok")', 'print("A5", "FireClient can only be called from the server")', 'print("A2", "Argument 1 missing or nil")', 'print("A13", "ok")', 'print("T1", "ok")'])
 
 # ---------------------------------------------------------------- hostile
 e("h01-cyclic-tables", "hostile", "values",

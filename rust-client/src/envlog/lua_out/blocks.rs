@@ -13,7 +13,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::analyze::{callee_name, Analysis, TopItem};
-use super::collapse::{self, Pending};
+use super::collapse::{self, Fold};
 use super::instance;
 use super::literal::{self, is_dotted, is_ident, long_comment, lua_bytes, lua_string, member, num, num32};
 use super::names::{call_hint, lower_first, sanitize, Namer};
@@ -272,7 +272,7 @@ pub struct Out {
     pub cut_at: Option<u64>,
     /// (first line, last line, seq) of each top-level statement, 0-based.
     pub top_ranges: Vec<(usize, usize, u64)>,
-    pending: Vec<Option<Pending>>,
+    pending: Vec<Fold>,
 }
 
 pub struct Renderer<'a> {
@@ -337,7 +337,7 @@ impl<'a> Renderer<'a> {
             owned: Vec::new(),
             rendered_groups: HashSet::new(),
             depth: 0,
-            out: Out { lines: Vec::new(), line_map: Vec::new(), stmts: 0, bytes: 0, cut_at: None, top_ranges: Vec::new(), pending: vec![None] },
+            out: Out { lines: Vec::new(), line_map: Vec::new(), stmts: 0, bytes: 0, cut_at: None, top_ranges: Vec::new(), pending: vec![Fold::default()] },
             reads_seen: HashSet::new(),
             flat: false,
             fallback_bad: HashSet::new(),
@@ -384,7 +384,7 @@ impl<'a> Renderer<'a> {
         }
         self.block_stack.push(id);
         self.block_keys.push(Vec::new());
-        self.out.pending.push(None);
+        self.out.pending.push(Fold::default());
     }
 
     fn close_block(&mut self) {
@@ -1245,9 +1245,52 @@ impl<'a> Renderer<'a> {
         }
     }
 
+    /// A method the script called through its function value
+    /// (`local gs = game.GetService; gs(game, "Players")`, or an
+    /// obfuscator's VM calling every method that way): its name, when the
+    /// first argument is the object it belongs to, so it can be written
+    /// `game:GetService("Players")`.
+    fn method_by_value<'v>(&self, callee: &'v Callee, args: &[Value]) -> Option<&'v str> {
+        let Callee::Builtin { name } = callee else { return None };
+        let receiver = matches!(args.first(), Some(Value::Instance { .. } | Value::Signal { .. } | Value::Userdata { .. }));
+        (receiver && is_ident(name) && !self.known_global(name)).then_some(name.as_str())
+    }
+
+    /// `pcall(game.GetService, game, "X")`: a method's function value handed
+    /// on with its object right after it is written `object.Method`.
+    fn args_with_methods(&mut self, callee: &Callee, args: &[Value], seq: u64) -> Option<String> {
+        // The object follows the function (pcall) or its handler (xpcall).
+        let recv_at = match callee {
+            Callee::Builtin { name } if matches!(name.as_str(), "pcall" | "ypcall") => 1,
+            Callee::Builtin { name } if name == "xpcall" => 2,
+            _ => return None,
+        };
+        let Some(Value::Func { kind: FuncKind::C | FuncKind::Builtin, name: Some(m), .. }) = args.first() else { return None };
+        if !is_ident(m) || self.known_global(m) || !matches!(args.get(recv_at), Some(Value::Instance { .. } | Value::Signal { .. } | Value::Userdata { .. })) {
+            return None;
+        }
+        let m = m.clone();
+        let recv = self.val(&args[recv_at], seq);
+        let mut parts = vec![format!("{}.{m}", recv.as_prefix())];
+        let rest = self.args(&args[1..], seq);
+        if !rest.is_empty() {
+            parts.push(rest);
+        }
+        Some(parts.join(", "))
+    }
+
     fn call_text(&mut self, callee: &Callee, self_: Option<&Value>, args: &[Value], seq: u64) -> String {
+        if let Some(m) = self.method_by_value(callee, args) {
+            let m = m.to_owned();
+            let recv = self.val(&args[0], seq);
+            let a = self.args(&args[1..], seq);
+            return format!("{}:{m}({a})", recv.as_prefix());
+        }
         let (c, _method) = self.callee_expr(callee, self_, seq);
-        let a = self.args(args, seq);
+        let a = match self.args_with_methods(callee, args, seq) {
+            Some(a) => a,
+            None => self.args(args, seq),
+        };
         if let Some((f, selfx)) = c.split_once('\u{3}') {
             if a.is_empty() { format!("{f}({selfx})") } else { format!("{f}({selfx}, {a})") }
         } else {
@@ -1785,6 +1828,21 @@ impl<'a> Renderer<'a> {
         if self.take_cut(e.seq) {
             return;
         }
+        if let EventKind::Repeat { of, n, first: Some(first), .. } = &e.kind {
+            self.bodies.clear();
+            let f = self.stmt_for(e, None, first, false);
+            let l = self.stmt_for(e, None, of, false);
+            let pre = std::mem::take(&mut self.pre);
+            for p in pre {
+                self.emit(p);
+            }
+            if let (Some(f), Some(l)) = (f, l) {
+                if self.bodies.is_empty() && self.emit_run(f, l, *n) {
+                    return;
+                }
+            }
+            self.bodies.clear();
+        }
         let saved_owned = std::mem::take(&mut self.owned);
         if let Some(gs) = idx.and_then(|i| self.an.owner.get(&i)) {
             self.owned = gs.clone();
@@ -1837,15 +1895,44 @@ impl<'a> Renderer<'a> {
     }
 
     fn flush_pending(&mut self) {
-        if let Some(Some(p)) = self.out.pending.last_mut().map(|p| p.take()) {
-            let (text, seq) = collapse::pending_text(p);
+        let mut out = Vec::new();
+        if let Some(f) = self.out.pending.last_mut() {
+            f.finish(&mut out);
+        }
+        self.write_emits(out);
+    }
+
+    /// Writes the statements the fold let go of (one statement each).
+    fn write_emits(&mut self, emits: Vec<collapse::Emit>) {
+        for em in emits {
+            self.out.stmts += 1;
             let top = self.depth == 0;
             let start = self.out.lines.len();
-            self.push_line(text, Some(seq));
+            for (text, extra, seq) in em.lines {
+                let text = if extra > 0 { format!("{}{text}", "\t".repeat(extra)) } else { text };
+                self.push_line(text, seq);
+            }
             if top && self.mode == Mode::Print {
-                self.out.top_ranges.push((start, self.out.lines.len() - 1, seq));
+                self.out.top_ranges.push((start, self.out.lines.len().saturating_sub(1), em.seq));
             }
         }
+    }
+
+    /// A Repeat known to be a counted loop (its first and last turns): it
+    /// joins the fold, so it continues the loop of the turns before it.
+    /// false: not shown that way (render it as usual).
+    fn emit_run(&mut self, first: Stmt, last: Stmt, n: u64) -> bool {
+        let ok = |s: &Stmt| s.simple && s.bodies.is_empty() && !s.code.is_empty();
+        if !ok(&first) || !ok(&last) || self.take_cut(first.seq) {
+            return false;
+        }
+        let wrap = |c: String| if c.starts_with('(') { format!("do {c} end") } else { c };
+        let f = collapse::Item { code: wrap(first.code), comment: first.comment, seq: first.seq };
+        let l = collapse::Item { code: wrap(last.code), comment: last.comment, seq: last.seq };
+        let mut out = Vec::new();
+        let done = self.out.pending.last_mut().is_some_and(|fold| fold.push_run(f, l, n, &mut out));
+        self.write_emits(out);
+        done
     }
 
     pub fn emit(&mut self, mut st: Stmt) {
@@ -1880,29 +1967,19 @@ impl<'a> Renderer<'a> {
             // `(x):f()` on a new line could continue the previous call.
             st.code = format!("do {} end", st.code);
         }
-        self.out.stmts += 1;
-        // Identical simple statements in a row collapse into a loop.
+        // Repeated simple statements collapse into a loop (collapse::Fold).
+        // Only the same statement with the same comment folds (a measured
+        // wait aside): a flagged call never hides in an unflagged one.
         if st.simple && st.bodies.is_empty() {
-            let slot = self.out.pending.last_mut().unwrap();
-            if let Some(p) = slot.as_mut() {
-                // Only the same statement with the same comment folds: a
-                // flagged call never hides in an unflagged one.
-                if p.code == st.code && p.comment == st.comment && p.step.is_none() {
-                    p.n += 1;
-                    self.out.stmts -= 1;
-                    return;
-                }
-                // FireServer("spam", i) for i = 1..50: a counted loop.
-                if collapse::extend_step(p, &st.code, &st.comment) {
-                    self.out.stmts -= 1;
-                    return;
-                }
+            let mut out = Vec::new();
+            if let Some(f) = self.out.pending.last_mut() {
+                f.push(collapse::Item { code: st.code, comment: st.comment, seq: st.seq }, &mut out);
             }
-            self.flush_pending();
-            *self.out.pending.last_mut().unwrap() = Some(Pending { code: st.code, comment: st.comment, seq: st.seq, n: 1, step: None });
+            self.write_emits(out);
             return;
         }
         self.flush_pending();
+        self.out.stmts += 1;
         let top = self.depth == 0;
         let start = self.out.lines.len();
         let comment = if st.comment.is_empty() { String::new() } else { format!(" -- {}", literal::comment_text(&st.comment, 400)) };
