@@ -4406,8 +4406,22 @@ fn committed_pings(records: &[Value]) -> Result<Vec<PingItem>, &'static str> {
 /// When the next physics tick is due after one that took `spent` and ended at
 /// `now`: on cadence (`due`) normally; while messages wait, no sooner than
 /// `spent` from now, so a slow tick leaves them at least half the thread.
-fn physics_next_due(due: Instant, now: Instant, spent: Duration, messages_waiting: bool) -> Instant {
-    if messages_waiting { due.max(now + spent) } else { due }
+/// How long received messages get after a slow tick while they keep up
+/// (PHYSICS_MESSAGES_BEHIND_MS): a tick that simulates a part in water or
+/// among meshes costs in proportion to the time it steps (240 Hz substeps),
+/// so giving messages as long again as a 120 ms tick made the next tick
+/// step 240 ms and cost twice as much, until every step hit the 0.25 s
+/// clamp (Fisch, 30 Dec 2026: a floating bobber stepped and sent 2-3 times
+/// a second where a real client sends it 13 times). Decoding and handing a
+/// message to the VM takes well under a millisecond.
+const PHYSICS_MESSAGE_SLICE: Duration = Duration::from_millis(20);
+/// Messages that left the transport this long ago are behind: they get as
+/// long again as the slow tick took.
+const PHYSICS_MESSAGES_BEHIND_MS: u64 = 250;
+
+fn physics_next_due(due: Instant, now: Instant, spent: Duration, messages_waiting: bool, behind: bool) -> Instant {
+    let slice = if behind { spent } else { spent.min(PHYSICS_MESSAGE_SLICE) };
+    if messages_waiting { due.max(now + slice) } else { due }
 }
 
 #[cfg(test)]
@@ -4419,12 +4433,16 @@ mod physics_due_tests {
         let interval = Duration::from_micros(16_667);
         // On cadence (a 1 ms tick): unchanged, messages or not.
         let due = now + interval;
-        assert_eq!(physics_next_due(due, now, Duration::from_millis(1), true), due);
+        assert_eq!(physics_next_due(due, now, Duration::from_millis(1), true, true), due);
         // A 40 ms tick on a starved machine left the next one already due.
         let late = now - Duration::from_millis(20);
-        assert_eq!(physics_next_due(late, now, Duration::from_millis(40), true), now + Duration::from_millis(40));
+        assert_eq!(physics_next_due(late, now, Duration::from_millis(40), true, true), now + Duration::from_millis(40));
         // Nothing waiting: the next tick runs at once.
-        assert_eq!(physics_next_due(late, now, Duration::from_millis(40), false), late);
+        assert_eq!(physics_next_due(late, now, Duration::from_millis(40), false, true), late);
+        // Messages that keep up get a slice, not as long again: a 120 ms
+        // tick is followed by 20 ms of messages.
+        assert_eq!(physics_next_due(late, now, Duration::from_millis(120), true, false), now + PHYSICS_MESSAGE_SLICE);
+        assert_eq!(physics_next_due(late, now, Duration::from_millis(5), true, false), now + Duration::from_millis(5));
     }
 }
 
@@ -4495,6 +4513,7 @@ fn worker(
     // The longest a received message waited for this owner (a busy VM holds
     // it back); the network loop keeps running meanwhile.
     let mut max_receive_wait_ms = 0u64;
+    let mut last_receive_age_ms = 0u64;
     loop {
         // A busy receiver may never reach the idle branch. Once the VM
         // exits, don't let later packet errors hide its failure. Only
@@ -4653,7 +4672,8 @@ fn worker(
             crate::receive_lag::note_worker_physics(spent);
             // A tick that ran past the next one's due time (a starved machine:
             // collider rebuilds and contacts take tens of ms of wall time) gives
-            // received messages at least as long again before the next tick.
+            // received messages PHYSICS_MESSAGE_SLICE before the next tick, and
+            // as long again as it took while they are behind.
             // Otherwise a tick was always due and the loop turned one message
             // into an update per tick, so the VM waited on this thread and the
             // client fell seconds behind the server. Ticks that keep their
@@ -4666,7 +4686,8 @@ fn worker(
             // 4 times a second where a real client sends it 13 times).
             let vm_full = world.engine.as_ref().is_some_and(|engine| engine.update_would_wait());
             next_physics = physics_next_due(next_physics, Instant::now(), spent,
-                (held.is_some() || !incoming.is_empty()) && !vm_full);
+                (held.is_some() || !incoming.is_empty()) && !vm_full,
+                last_receive_age_ms >= PHYSICS_MESSAGES_BEHIND_MS);
         }
         let next = match held.take() {
             Some(message) => Ok(message),
@@ -4674,6 +4695,7 @@ fn worker(
         };
         let age = next.as_ref().ok().and_then(|message| crate::receive_lag::note_worker_word(message.received_clock_word));
         max_receive_wait_ms = max_receive_wait_ms.max(age.unwrap_or(0));
+        if let Some(age) = age { last_receive_age_ms = age; }
         if let Some(engine) = world.engine.as_ref() {
             // A drain on the VM may wait a moment for this message's update,
             // and the rest of its budget when the message is already late.
