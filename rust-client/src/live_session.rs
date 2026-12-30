@@ -1146,8 +1146,10 @@ struct ReceivedWorld {
     /// send loop, and pending poses a newer one replaced before it was sent.
     owned_physics_sends_deferred: u64,
     owned_part_poses_superseded: u64,
+    /// Simulated poses of handed-over parts given to the VM.
+    owned_pose_mirrors: u64,
     physics_contacts_dropped: u64,
-    /// When the owned parts' poses may next be sent (send_sleep::PHYSICS_SEND_HZ).
+    /// When the owned parts' poses may next be sent (send_sleep::OWNED_PART_SEND_HZ).
     owned_parts_send_rate: crate::send_sleep::SendRate,
     /// Which owned parts are still awake (sent) or asleep, by part id.
     owned_parts_sleep: HashMap<u64, crate::send_sleep::SendSleep>,
@@ -1304,6 +1306,7 @@ impl ReceivedWorld {
             owned_output_held_since: None,
             owned_physics_sends_deferred: 0,
             owned_part_poses_superseded: 0,
+            owned_pose_mirrors: 0,
             physics_contacts_dropped: 0,
             owned_parts_send_rate: Default::default(),
             owned_parts_sleep: HashMap::new(),
@@ -1689,6 +1692,7 @@ impl ReceivedWorld {
                     reference_id: root
                         .reference_guid
                         .map(|(scope, index)| format!("{scope}:{index}")),
+                    owned: false,
                 };
                 if let Some(existing) = self.dirty_remote_physics_poses.get_mut(&node_id) {
                     *existing = update;
@@ -2215,13 +2219,42 @@ impl ReceivedWorld {
         } else {
             self.physics_contacts_dropped += simulated.contacts.len() as u64;
         }
-        // A Roblox client's PhysicsSenderS2 sends at DFIntS2PhysicsSenderRate
-        // (15 per second in the live client settings): a part moved every
-        // frame reaches the server every 4 or 5 frames, with its pose at send
-        // time, and a part that stopped changing goes to sleep (send_sleep).
+        // A Roblox client sends its owned parts about every 80 ms (real 0.751,
+        // Fisch 30 Dec 2026; send_sleep::OWNED_PART_SEND_HZ): a part moved
+        // every frame reaches the server every 4 or 5 frames, with its pose
+        // at send time, and a part that stopped changing goes to sleep
+        // (send_sleep) unless it floats.
         // The simulation still steps every tick; only the send waits.
         let now = self.prediction_started.elapsed().as_secs_f64();
         self.owned_parts_written.extend(simulated.written.iter().copied());
+        // A floating handed-over part never sleeps on a real client (real
+        // 0.751, Fisch 30 Dec 2026: a bobber in the water went out ~13 times
+        // a second until it was removed): it is due at every send.
+        self.owned_parts_written.extend(simulated.afloat.iter().copied());
+        // The client's own scripts see the parts it simulates where it
+        // simulates them (on a real client the per-frame Lua samples of a
+        // cast bobber equal the poses it sends), not at their received pose.
+        if self.engine.is_some() {
+            for frame in &simulated.granted {
+                let id = format!("{}:{}", frame.id >> 32, frame.id as u32);
+                let update = crate::live_runtime::RemotePhysicsPoseUpdate {
+                    id: id.clone(),
+                    position: frame.position,
+                    rotation: frame.rotation,
+                    linear_velocity: frame.linear,
+                    angular_velocity: frame.angular,
+                    reference_id: None,
+                    owned: true,
+                };
+                if let Some(existing) = self.dirty_remote_physics_poses.get_mut(&id) {
+                    *existing = update;
+                } else if self.dirty_remote_physics_poses.len() < MAX_DIRTY_REMOTE_PHYSICS_POSES {
+                    self.dirty_remote_physics_poses.insert(id, update);
+                }
+            }
+            self.owned_pose_mirrors += simulated.granted.len() as u64;
+        }
+        let mirrored = !simulated.granted.is_empty();
         let parts = if simulated.parts.is_empty() {
             self.owned_parts_sleep.clear();
             // Nothing is owned now: no pose waits to be sent.
@@ -2268,6 +2301,17 @@ impl ReceivedWorld {
                 Err(reason) => {
                     self.owned_parts.reject(reason);
                     continue;
+                }
+            }
+        }
+        if mirrored {
+            // As flush_remote_physics_poses, on the fields alone (the view
+            // still borrows the core).
+            if let Some(engine) = self.engine.as_mut() {
+                let batch: Vec<_> = std::mem::take(&mut self.dirty_remote_physics_poses).into_values().collect();
+                let count = batch.len() as u64;
+                if engine.queue_remote_physics_poses(batch).is_ok() {
+                    self.remote_physics_poses_forwarded = self.remote_physics_poses_forwarded.saturating_add(count);
                 }
             }
         }
@@ -3276,6 +3320,7 @@ impl ReceivedWorld {
         report["character_contacts_dropped"] = json!(self.character_contacts_dropped);
         report["owned_part_physics"]["sends_deferred"] = json!(self.owned_physics_sends_deferred);
         report["owned_part_physics"]["poses_superseded"] = json!(self.owned_part_poses_superseded);
+        report["owned_part_physics"]["vm_pose_mirrors"] = json!(self.owned_pose_mirrors);
         report["owned_part_physics"]["contacts_dropped"] = json!(self.physics_contacts_dropped);
         // The own root as received: which part, its owner and pose fields.
         if let (Ok(Some(player)), Some(view)) = (self.local_player(), self.core.world_view()) {

@@ -67,7 +67,14 @@ impl SendSleep {
 /// 4-6 server frames.
 pub(crate) const PHYSICS_SEND_HZ: f64 = 15.;
 
-/// Send opportunities at PHYSICS_SEND_HZ on a fixed grid: the first comes at
+/// Owned-part (instance-state) sends per second. A real 0.751 Mac client in
+/// Fisch (30 Dec 2026, rolog capture of its id-161 packets) sent a cast
+/// bobber every 79-81 ms (median; at most 89 ms) in flight and afloat alike,
+/// 12.9-13.6 a second: an 80 ms period at frame granularity, not
+/// PHYSICS_SEND_HZ.
+pub(crate) const OWNED_PART_SEND_HZ: f64 = 12.5;
+
+/// Send opportunities at OWNED_PART_SEND_HZ on a fixed grid: the first comes at
 /// once, the next ones every interval after it, so 60 ticks a second send
 /// every fourth tick (a deadline counted from each send would land just
 /// after the fourth tick and send every fifth, 12 a second). A tick that
@@ -80,7 +87,7 @@ pub(crate) struct SendRate {
 
 impl SendRate {
     pub fn ready(&mut self, now: f64) -> bool {
-        const INTERVAL: f64 = 1. / PHYSICS_SEND_HZ;
+        const INTERVAL: f64 = 1. / OWNED_PART_SEND_HZ;
         // Tick clocks jitter by a fraction of a millisecond.
         const SLACK: f64 = 1e-3;
         let next = match self.next {
@@ -102,16 +109,21 @@ mod tests {
     }
 
     #[test]
-    fn sixty_ticks_a_second_send_fifteen_times_a_second() {
+    fn sixty_ticks_a_second_send_every_eighty_milliseconds() {
+        // The real client's owned-part cadence: 79-81 ms median, at most
+        // 89 ms, about 13 a second.
         let mut rate = SendRate::default();
         let sent: Vec<usize> = (0..600).filter(|i| rate.ready(*i as f64 / 60.)).collect();
-        assert_eq!(sent.len(), 150);
-        assert!(sent.windows(2).all(|w| w[1] - w[0] == 4));
-        // Jittered ticks still average fifteen.
+        assert_eq!(sent.len(), 125);
+        assert!(sent.windows(2).all(|w| (4..=5).contains(&(w[1] - w[0]))));
+        let mut gaps: Vec<usize> = sent.windows(2).map(|w| w[1] - w[0]).collect();
+        gaps.sort();
+        assert_eq!(gaps[gaps.len() / 2], 5, "median 83 ms at 60 ticks");
+        // Jittered ticks still average 12.5.
         let mut rate = SendRate::default();
         let sent = (0..600).filter(|i| rate.ready(*i as f64 / 60. + if i % 3 == 0 { 0.004 } else { -0.002 })).count();
-        assert!((148..=151).contains(&sent), "{sent}");
-        // At a real client's 36 fps it is every 2 or 3 frames.
+        assert!((123..=127).contains(&sent), "{sent}");
+        // At 36 fps it is every 2 or 3 frames.
         let mut rate = SendRate::default();
         let sent: Vec<usize> = (0..360).filter(|i| rate.ready(*i as f64 / 36.)).collect();
         assert!(sent.windows(2).all(|w| (2..=3).contains(&(w[1] - w[0]))));

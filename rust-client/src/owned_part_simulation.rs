@@ -207,6 +207,12 @@ pub(crate) struct Step {
     pub contacts: Vec<Vec<u8>>,
     /// Parts a script wrote this tick (a write wakes a sleeping part).
     pub written: Vec<u64>,
+    /// Handed-over parts floating at the water surface: a real client keeps
+    /// their assembly awake and sends them at every send (they never sleep).
+    pub afloat: Vec<u64>,
+    /// Handed-over parts this client simulates, at their simulated pose: the
+    /// client's own scripts read that pose, as on a real client.
+    pub granted: Vec<PartFrame>,
 }
 /// How long a part the client was just given stays awake (at the send rate
 /// that is three sends, as a real client sends it before it sleeps).
@@ -222,6 +228,26 @@ fn in_motion(frame: &PartFrame) -> bool {
     frame.linear.iter().chain(&frame.angular).any(|v| v.abs() > GRANT_MOTION_EPSILON)
 }
 const GRANT_RETRY_SECONDS: f64 = 2.;
+/// A handed-over part that cannot be stepped this many ticks in a row is
+/// given up: it is sent where it is for a moment and then sleeps, as before
+/// it was simulated (a part Rove cannot simulate is not sent at every send).
+const GRANT_STEP_FAILURES: u32 = 30;
+/// How long a given-up handed-over part is not simulated again.
+const GRANT_GIVE_UP_SECONDS: f64 = 5.;
+/// A handed-over part the server writes more often than this in a second is
+/// not really this client's to simulate (a real owner receives no pose for
+/// its own parts): it is given up like an unsteppable one.
+const GRANT_RESEED_LIMIT: u32 = 4;
+/// A full scene rebuild walks the whole world (about 0.2 s at Fisch's
+/// Moosewood): while handed-over or scripted bodies move, the scene is
+/// rebuilt at most once per this many times the last rebuild's cost, so the
+/// rebuilds take at most a tenth of the world thread and the bodies keep
+/// their send rate. Pose changes are still applied every tick.
+const SCENE_REBUILD_COST_FACTOR: f64 = 10.;
+/// The longest a scene may stay unrebuilt while changes wait.
+const SCENE_STALE_LIMIT: f64 = 2.;
+/// Rebuilds cheaper than this (a tenth of it) are never deferred.
+const SCENE_DEFER_MIN: f64 = 0.005;
 pub(crate) struct Simulation {
     /// Water packets applied, and dropped because a step held the grid.
     water_packets: [u64; 2],
@@ -267,6 +293,22 @@ pub(crate) struct Simulation {
     granted: HashSet<String>,
     granted_bodies_seeded: u64,
     granted_bodies_reseeded: u64,
+    /// Handed-over bodies seeded this tick (their first pose goes out now).
+    fresh_seeds: Vec<String>,
+    /// Consecutive ticks a handed-over body could not be stepped.
+    grant_failures: HashMap<String, u32>,
+    /// Handed-over parts given up, until when (not simulated again before).
+    given_up: HashMap<String, f64>,
+    granted_given_up: BTreeMap<&'static str, u64>,
+    /// Server writes to a handed-over body: (window start, count).
+    reseeds: HashMap<String, (f64, u32)>,
+    /// When (simulation clock) and how long (wall seconds) the last rebuild.
+    last_build: Option<(f64, f64)>,
+    /// The colliders were dropped since the last rebuild (none to step on).
+    colliders_dropped: bool,
+    scene_rebuilds_deferred: u64,
+    scene_build_us: [u64; 2],
+    first_seed_ticks_deferred: u64,
 }
 /// Own-character touches: (character part, listener) pairs in contact, with
 /// both parts' creation sequences.
@@ -318,6 +360,16 @@ impl Default for Simulation {
             granted_bodies_seeded: 0,
             granted_bodies_reseeded: 0,
             water_packets: [0; 2],
+            fresh_seeds: Vec::new(),
+            grant_failures: HashMap::new(),
+            given_up: HashMap::new(),
+            granted_given_up: BTreeMap::new(),
+            reseeds: HashMap::new(),
+            last_build: None,
+            colliders_dropped: true,
+            scene_rebuilds_deferred: 0,
+            scene_build_us: [0; 2],
+            first_seed_ticks_deferred: 0,
         }
     }
 }
@@ -362,7 +414,7 @@ impl Simulation {
         parents: &HashMap<String,String>, scope: u64, legacy: bool,
     ) -> Step {
         let parts = owner.prepare(view,parents,scope,legacy);
-        let mut output = Step {written:parts.iter().map(|p| p.id).collect(), parts, contacts:vec![]};
+        let mut output = Step {written:parts.iter().map(|p| p.id).collect(), parts, ..Default::default()};
         if !legacy { self.active.clear(); return output; }
         self.active.retain(|(a,b),(ga,gb)| {
             view.read_only_node(a).and_then(|n|n.created_sequence())==Some(*ga)
@@ -419,6 +471,13 @@ impl Simulation {
         self.active=updated;
         output
     }
+    /// Whether a body floats at the received water's surface (partly wet).
+    fn afloat(&self, frame: &PartFrame, size: [f64; 3], shape: Option<i64>) -> bool {
+        let Some(grid) = self.water_grid() else { return false };
+        let wet = crate::rust_host::geometry::terrain_voxels::water::received_with_budget(
+            grid, shape.unwrap_or(1) as u8, frame.position, &frame.rotation, size, 4096, None);
+        wet.fraction > 0. && wet.fraction < 1.
+    }
     pub(super) fn water_grid(&self) -> Option<&Arc<crate::save_game::terrain::Liquid>> {
         self.scene.water.as_ref().filter(|grid| !grid.empty())
     }
@@ -455,11 +514,18 @@ impl Simulation {
             self.scene.reread_build_inputs(view);
             self.scene_rereads += 1;
         } else if self.dirty {
+            let started = std::time::Instant::now();
             let water=self.scene.water.take();
             self.scene.rebuild(view, parents);
             self.scene.water=water;
             self.scene_builds += 1;
             self.dirty = false;
+            self.colliders_dropped = false;
+            let spent = started.elapsed();
+            let us = spent.as_micros() as u64;
+            self.scene_build_us[0] += us;
+            self.scene_build_us[1] = self.scene_build_us[1].max(us);
+            self.last_build = Some((f64::NAN, spent.as_secs_f64()));
         } else if !self.pose_changes.is_empty() {
             self.scene.refresh_poses(view, &self.pose_changes);
             self.scene_pose_refreshes += 1;
@@ -467,8 +533,35 @@ impl Simulation {
         self.scene.refresh_listener_bounds(view);
         self.pose_changes.clear();
     }
+    /// `refresh_scene`, except that a rebuild the last one's cost makes too
+    /// frequent waits (see SCENE_REBUILD_COST_FACTOR): the scene keeps its
+    /// membership a moment longer and only takes the received pose changes.
+    /// A scene whose colliders were dropped is always rebuilt.
+    fn refresh_scene_at(&mut self, view: &WorldView, parents: &HashMap<String, String>, now: f64) {
+        let wait = self.last_build.map_or(0., |(_, cost)| (cost * SCENE_REBUILD_COST_FACTOR).min(SCENE_STALE_LIMIT));
+        let since = self.last_build.map_or(f64::INFINITY, |(at, _)| if at.is_finite() { now - at } else { 0. });
+        if self.dirty && !self.colliders_dropped && wait >= SCENE_DEFER_MIN && (0. ..wait).contains(&since)
+            && !self.pose_changes.iter().any(|id| view.class_name(id) == Some("Terrain"))
+        {
+            self.created.clear();
+            if !self.pose_changes.is_empty() {
+                self.scene.refresh_poses(view, &self.pose_changes);
+                self.scene_pose_refreshes += 1;
+            }
+            self.scene.refresh_listener_bounds(view);
+            self.pose_changes.clear();
+            self.scene_rebuilds_deferred += 1;
+            return;
+        }
+        let builds = self.scene_builds;
+        self.refresh_scene(view, parents);
+        if self.scene_builds != builds {
+            if let Some(last) = self.last_build.as_mut() { last.0 = now; }
+        }
+    }
     pub fn local_world_changed(&mut self) {
         self.dirty = true;
+        self.colliders_dropped = true;
         self.scene.discard_colliders();
     }
     pub fn observe_replication(&mut self, record: &SessionRecord) {
@@ -479,10 +572,13 @@ impl Simulation {
     fn observe_scene_actions(&mut self, rows: &[Value]) {
         self.listeners.observe(rows);
         self.note_scene_actions(rows);
-        if self.dirty {
+        if self.dirty && self.bodies.is_empty() {
             // The next refresh rebuilds the scene from the world: pose
             // updates are moot, and the old colliders (every collidable part)
             // need not stay in memory while no owned body asks for them.
+            // (While bodies move, a rebuild may wait: they keep stepping on
+            // the old colliders, posed afresh.)
+            self.colliders_dropped = true;
             if self.pose_changes.capacity() != 0 {
                 self.pose_changes = HashSet::new();
             }
@@ -565,6 +661,7 @@ impl Simulation {
         output: &mut Step,
     ) {
         self.grant_retries.retain(|_, until| now <= *until);
+        self.given_up.retain(|_, until| now <= *until);
         let mut candidates: Vec<(String, bool)> = std::mem::take(&mut self.grants).into_iter().map(|id| (id, true)).collect();
         candidates.extend(self.grant_retries.keys().map(|id| (id.clone(), false)));
         // Launches count only for parts already ours (most are the server's).
@@ -650,7 +747,7 @@ impl Simulation {
                 intent["cframe"] = cframe;
             }
             if let Ok((frame, _)) = owner.frame(view, parents, scope, id, &intent) {
-                if in_motion(&frame) {
+                if in_motion(&frame) && !self.given_up.contains_key(id) {
                     // Launched after the grant: simulated from here.
                     launched.push((id.clone(), intent, frame));
                     continue;
@@ -669,10 +766,11 @@ impl Simulation {
     /// or no room).
     fn seed_granted(&mut self, id: &str, intent: Value, frame: PartFrame, now: f64) -> bool {
         if !in_motion(&frame) || self.bodies.contains_key(id) || self.bodies.len() >= LIMIT
-            || self.granted.len() >= GRANTED_BODY_LIMIT
+            || self.granted.len() >= GRANTED_BODY_LIMIT || self.given_up.contains_key(id)
         {
             return false;
         }
+        self.fresh_seeds.push(id.to_owned());
         if self.grant_samples.len() < 8 {
             self.grant_samples.push(json!({"id":id,"simulated":true,"position":frame.position,
                 "linear":frame.linear,"angular":frame.angular,"at_seconds":now}));
@@ -703,7 +801,23 @@ impl Simulation {
         self.waking.remove(id);
         self.granted.remove(id);
         self.bodies.remove(id);
+        self.grant_failures.remove(id);
+        self.reseeds.remove(id);
         self.active.retain(|(a, _), _| a != id);
+    }
+    /// Stops simulating a handed-over body (see GRANT_STEP_FAILURES and
+    /// GRANT_RESEED_LIMIT): its received pose goes out for a moment, as for a
+    /// part given at rest, and it is not simulated again for a while.
+    fn give_up_granted(&mut self, id: &str, reason: &'static str, now: f64) {
+        let intent = self.bodies.get(id).map(|b| b.intent.clone());
+        self.discard(id);
+        *self.granted_given_up.entry(reason).or_default() += 1;
+        self.given_up.insert(id.to_owned(), now + GRANT_GIVE_UP_SECONDS);
+        if let Some(intent) = intent {
+            if self.waking.len() < GRANT_LIMIT {
+                self.waking.insert(id.to_owned(), (intent, now + GRANT_AWAKE_SECONDS));
+            }
+        }
     }
     fn skip(&mut self, reason: &'static str) {
         *self.skipped.entry(reason).or_default() += 1;
@@ -941,6 +1055,7 @@ impl Simulation {
             return output;
         }
         let mut authored = HashSet::new();
+        self.fresh_seeds.clear();
         for (id, intent) in std::mem::take(&mut owner.pending) {
             match owner.frame(view, parents, scope, &id, &intent) {
                 Ok((mut frame, source)) => {
@@ -978,19 +1093,44 @@ impl Simulation {
             output.contacts = self.owned_report(now);
             return output;
         }
-        self.refresh_scene(view, parents);
+        // A real client sends a part handed to it in motion at its next send
+        // (real 0.751, Fisch 30 Dec 2026: the bobber's first pose left 1-35 ms
+        // after the grant frame). A scene that must be rebuilt first (the
+        // whole world, ~0.2 s at Moosewood) would hold that pose back: the
+        // received launch pose goes out now and the rebuild and the first
+        // step come next tick.
+        let rebuild_due = self.dirty || self.colliders_dropped;
+        if !self.fresh_seeds.is_empty() && rebuild_due && authored.is_empty()
+            && self.bodies.keys().all(|id| self.granted.contains(id))
+        {
+            self.first_seed_ticks_deferred += 1;
+            for body in self.bodies.values() {
+                owner.prepared += 1;
+                output.parts.push(body.frame.clone());
+                output.granted.push(body.frame.clone());
+            }
+            output.contacts = self.owned_report(now);
+            return output;
+        }
+        self.refresh_scene_at(view, parents, now);
         self.scene.kinematic.clone_from(&owner.kinematic_supports);
-        // The server's own writes to a part it handed over restart it.
+        // The server's own writes to a part it handed over restart it; one
+        // the server keeps writing is not this client's to simulate.
         let granted: Vec<String> = self.granted.iter().cloned().collect();
         for id in granted {
             let Some(body) = self.bodies.get(&id) else {
                 self.granted.remove(&id);
                 continue;
             };
-            if matches!(owner.frame(view, parents, scope, &id, &body.intent), Err("newer_received_state"))
-                && self.reseed_granted(owner, view, parents, scope, &id).is_err()
-            {
-                self.discard(&id);
+            if matches!(owner.frame(view, parents, scope, &id, &body.intent), Err("newer_received_state")) {
+                let window = self.reseeds.entry(id.clone()).or_insert((now, 0));
+                if !(0. ..1.).contains(&(now - window.0)) { *window = (now, 0); }
+                window.1 += 1;
+                if window.1 > GRANT_RESEED_LIMIT {
+                    self.give_up_granted(&id, "server_keeps_writing", now);
+                } else if self.reseed_granted(owner, view, parents, scope, &id).is_err() {
+                    self.discard(&id);
+                }
             }
         }
         // Stream-out/recreation or changed listener authority does not invent
@@ -1009,6 +1149,7 @@ impl Simulation {
         // Reuse one path buffer across bodies. Test listeners once per frame,
         // and only sweep segments for candidates inside the path envelope.
         let mut path = Vec::new();
+        let mut give_up = Vec::new();
         for (id, mut body) in std::mem::take(&mut bodies) {
             if let Err(reason) = owner.frame(view, parents, scope, &id, &body.intent) {
                 self.active.retain(|(a, _), _| a != &id);
@@ -1070,6 +1211,15 @@ impl Simulation {
                     body.frame = frame;
                     self.steps += 1;
                     self.seconds += dt;
+                    if self.granted.contains(&id) {
+                        self.grant_failures.remove(&id);
+                        if !authored.contains(&id) {
+                            output.granted.push(body.frame.clone());
+                            if self.afloat(&body.frame, size, loads.primitive) {
+                                output.afloat.push(body.frame.id);
+                            }
+                        }
+                    }
                     *owner
                         .velocity_sources
                         .entry(if paired {
@@ -1283,7 +1433,15 @@ impl Simulation {
                         }
                     }
                     // A handed-over part that cannot be stepped is sent
-                    // where it is (and sleeps), as before it was simulated.
+                    // where it is (and sleeps), as before it was simulated;
+                    // one that stays unsteppable is given up.
+                    if self.granted.contains(&id) && !authored.contains(&id) && reason != "awaiting_physical_step" {
+                        let failures = self.grant_failures.entry(id.clone()).or_default();
+                        *failures += 1;
+                        if *failures >= GRANT_STEP_FAILURES {
+                            give_up.push(id.clone());
+                        }
+                    }
                     if authored.contains(&id) || self.granted.contains(&id) {
                         owner.prepared += 1;
                         output.parts.push(body.frame.clone());
@@ -1291,6 +1449,9 @@ impl Simulation {
                 }
             }
             self.bodies.insert(id, body);
+        }
+        for id in give_up {
+            self.give_up_granted(&id, "not_steppable", now);
         }
         self.scene.unresolved.clear();
         self.scene.disjoint_flight = false;
@@ -1318,6 +1479,10 @@ impl Simulation {
         report["granted_water"] = self.granted_water();
         report["water_packets"] = json!(self.water_packets);
         report["water_tiles"] = json!(self.water_grid().map_or([0,0],|g|[g.tiles() as u64,g.evicted]));
+        report["granted_given_up"] = json!(self.granted_given_up);
+        report["scene_rebuilds_deferred"] = json!(self.scene_rebuilds_deferred);
+        report["scene_build_us"] = json!(self.scene_build_us);
+        report["first_seed_ticks_deferred"] = json!(self.first_seed_ticks_deferred);
         report
     }
     fn report_fields(&self, submitted: bool) -> Value {
@@ -7140,6 +7305,163 @@ mod scene_cache_tests {
         assert!(step.parts.is_empty() && sim.granted.is_empty() && sim.bodies.is_empty());
     }
 
+    fn bobber_pose(p: &PartFrame) -> crate::send_sleep::Pose {
+        crate::send_sleep::Pose { position: p.position, rotation: p.rotation, linear: p.linear, angular: p.angular }
+    }
+
+    #[test]
+    fn a_floating_part_is_sent_at_every_send_and_one_at_rest_on_ground_sleeps() {
+        // Real 0.751, Fisch (30 Dec 2026): a cast bobber afloat went out ~13
+        // times a second until it was removed (53-55 float records a cast);
+        // one that came to rest on land went out 3 more times and slept.
+        let parents = HashMap::from([("Part".into(), "BasePart".into())]);
+        let id = 1u64 << 32 | 7;
+        for water in [true, false] {
+            let mut nodes = launched_part([-4., 12., 4.], [0., -5.5, 0.]);
+            if !water {
+                nodes[1]["properties"]["CanCollide"] = json!(true);
+                nodes.as_array_mut().unwrap().push(json!({"id":"1:30","class_name":"Part","parent":"1:1",
+                    "received_creation_complete":true,"properties":{"Anchored":true,"CanCollide":true,
+                    "Size":{"$vector3":[64,1,64]},
+                    "CFrame":{"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}}}));
+            }
+            let store = created(nodes.clone());
+            let view = store.view();
+            let mut sim = Simulation::default();
+            let mut owner = OwnedPartPoses::default();
+            if water {
+                sim.receive_water(&water_packet(&[1,255,0,0,0,129,7,0]));
+            }
+            sim.observe_scene_actions(&creations(&nodes));
+            let mut rate = crate::send_sleep::SendRate::default();
+            let mut sleep = crate::send_sleep::SendSleep::default();
+            let (mut late_sends, mut last) = (0, None);
+            for i in 0..=600 {
+                let now = i as f64 / 60.;
+                let step = sim.advance(&mut owner, &view, &parents, 9, true, now);
+                let part = step.parts.iter().find(|p| p.id == id).cloned().expect("simulated every tick");
+                // The VM is given the pose that is sent.
+                assert_eq!(step.granted.iter().find(|p| p.id == id).map(|p| (p.position, p.linear)), Some((part.position, part.linear)));
+                let afloat = step.afloat.contains(&id);
+                if i >= 120 {
+                    assert_eq!(afloat, water, "{i} {part:?}");
+                }
+                if rate.ready(now) && sleep.due(bobber_pose(&part), afloat) && i > 300 {
+                    late_sends += 1;
+                }
+                last = Some(part);
+            }
+            let p = last.unwrap();
+            if water {
+                assert!(p.position[1] > 8. && p.position[1] < 8.6, "{p:?}");
+                // 5 s at 12.5 sends a second.
+                assert!((60..=63).contains(&late_sends), "{late_sends}");
+            } else {
+                assert!((p.position[1] - 1.).abs() < 0.05, "{p:?} {:?}", sim.skipped);
+                assert_eq!(late_sends, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_part_given_in_motion_goes_out_in_the_tick_it_is_given() {
+        // Real 0.751, Fisch: the bobber's first pose left 1-35 ms after the
+        // grant frame. Rove's first one waited for a whole-world scene
+        // rebuild (~0.2 s at Moosewood), and the server held the launch pose.
+        let parents = HashMap::from([("Part".into(), "BasePart".into())]);
+        let nodes = launched_part([-4., 12., 4.], [0., 48., -35.]);
+        let store = created(nodes.clone());
+        let view = store.view();
+        let mut sim = Simulation::default();
+        let mut owner = OwnedPartPoses::default();
+        sim.observe_scene_actions(&creations(&nodes));
+        let step = sim.advance(&mut owner, &view, &parents, 9, true, 5.);
+        assert_eq!(step.parts.len(), 1);
+        assert_eq!((step.parts[0].position, step.parts[0].linear), ([-4., 12., 4.], [0., 48., -35.]));
+        assert_eq!(step.granted.iter().map(|p| (p.id, p.position)).collect::<Vec<_>>(),
+            step.parts.iter().map(|p| (p.id, p.position)).collect::<Vec<_>>());
+        assert_eq!((sim.scene_builds, sim.first_seed_ticks_deferred, sim.steps), (0, 1, 0));
+        // The next tick builds the scene and steps it from the grant.
+        let step = sim.advance(&mut owner, &view, &parents, 9, true, 5. + 1. / 60.);
+        assert_eq!((sim.scene_builds, sim.steps), (1, 1));
+        let p = &step.parts[0];
+        assert!((p.position[1] - (12. + 48. / 60.)).abs() < 0.05 && (p.position[2] - (4. - 35. / 60.)).abs() < 1e-6, "{p:?}");
+    }
+
+    #[test]
+    fn a_costly_scene_rebuild_waits_while_bodies_move_but_not_after_a_local_change() {
+        let parents = HashMap::from([("Part".into(), "BasePart".into())]);
+        let mut nodes = launched_part([-4., 500., 4.], [0., 0., 3.]);
+        nodes.as_array_mut().unwrap().push(json!({"id":"1:30","class_name":"Part","parent":"1:1",
+            "received_creation_complete":true,"properties":{"Anchored":true,"CanCollide":true,
+            "Size":{"$vector3":[4,1,4]},"CFrame":{"$cframe":{"position":[100,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}}}));
+        let store = created(nodes.clone());
+        let view = store.view();
+        let mut sim = Simulation::default();
+        let mut owner = OwnedPartPoses::default();
+        sim.observe_scene_actions(&creations(&nodes));
+        for i in 0..3 {
+            sim.advance(&mut owner, &view, &parents, 9, true, i as f64 / 60.);
+        }
+        assert_eq!(sim.scene_builds, 1);
+        // Pretend the last rebuild took 0.1 s: the next may wait 1 s.
+        sim.last_build = Some((2. / 60., 0.1));
+        let far = vec![json!({"kind":"set","sequence":9,"id":"1:30","fields":{"CanCollide":false}})];
+        sim.observe_scene_actions(&far);
+        assert!(sim.dirty && !sim.scene.colliders.is_empty(), "the moving body keeps its colliders");
+        let step = sim.advance(&mut owner, &view, &parents, 9, true, 3. / 60.);
+        assert_eq!((sim.scene_builds, sim.scene_rebuilds_deferred), (1, 1));
+        assert_eq!(step.parts.len(), 1, "still stepped and sent");
+        let steps = sim.steps;
+        sim.advance(&mut owner, &view, &parents, 9, true, 0.5);
+        assert_eq!((sim.scene_builds, sim.steps), (1, steps + 1));
+        sim.advance(&mut owner, &view, &parents, 9, true, 1.1);
+        assert_eq!(sim.scene_builds, 2, "rebuilt once the wait is over");
+        // A change this client made itself drops the colliders: rebuilt now.
+        sim.last_build = Some((1.1, 0.1));
+        sim.local_world_changed();
+        sim.advance(&mut owner, &view, &parents, 9, true, 1.12);
+        assert_eq!(sim.scene_builds, 3);
+        // Cheap rebuilds never wait.
+        sim.last_build = Some((1.12, 0.0001));
+        sim.observe_scene_actions(&far);
+        sim.advance(&mut owner, &view, &parents, 9, true, 1.13);
+        assert_eq!(sim.scene_builds, 4);
+    }
+
+    #[test]
+    fn a_part_the_server_keeps_writing_is_given_up() {
+        // Crossroads (29 Dec 2026): loose bricks handed over in motion were
+        // re-read from the server ~270 times a second and sent 100-150 times
+        // a second. A real owner gets no poses for its own parts.
+        let parents = HashMap::from([("Part".into(), "BasePart".into())]);
+        let nodes = launched_part([0., 50., 0.], [0., 0., 2.]);
+        let mut store = created(nodes.clone());
+        let mut sim = Simulation::default();
+        let mut owner = OwnedPartPoses::default();
+        sim.observe_scene_actions(&creations(&nodes));
+        sim.advance(&mut owner, &store.view(), &parents, 9, true, 0.);
+        assert!(sim.granted.contains("1:7"));
+        for i in 1..=8u64 {
+            let write = vec![json!({"kind":"set","sequence":2 + i,"id":"1:7","fields":{
+                "CFrame":{"$cframe":{"position":[0,50,i],"rotation":[1,0,0,0,1,0,0,0,1]}}}})];
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":2 + i,"actions":write})).unwrap();
+            sim.observe_scene_actions(&write);
+            sim.advance(&mut owner, &store.view(), &parents, 9, true, i as f64 / 60.);
+        }
+        assert_eq!(sim.granted_bodies_reseeded, GRANT_RESEED_LIMIT as u64);
+        assert_eq!(sim.granted_given_up.get("server_keeps_writing"), Some(&1));
+        assert!(sim.granted.is_empty() && sim.bodies.is_empty());
+        // Echoed for a moment, then nothing; a velocity write does not
+        // launch it again while it is given up.
+        let launch = vec![json!({"kind":"set","sequence":20,"id":"1:7","fields":{"AssemblyLinearVelocity":{"$vector3":[0,0,9]}}})];
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":20,"actions":launch})).unwrap();
+        sim.observe_scene_actions(&launch);
+        let sent: usize = (9..60).map(|i| sim.advance(&mut owner, &store.view(), &parents, 9, true, i as f64 / 60.).parts.len()).sum();
+        assert!(sim.bodies.is_empty() && sent <= 16, "{sent}");
+        assert_eq!(sim.advance(&mut owner, &store.view(), &parents, 9, true, 1.5).parts.len(), 0);
+    }
+
     #[test]
     fn a_bobber_in_the_own_characters_tool_hangs_from_the_predicted_rod_tip() {
         check_bobber(None);
@@ -7233,9 +7555,13 @@ mod scene_cache_tests {
                 assert!(d < 5.1 && p.position[1] < 6., "{p:?} {:?}", sim.skipped);
             } else {
                 // Without the tip's pose the rope cannot be solved: the part
-                // goes out where the server put it, as before.
+                // goes out where the server put it, as before, and is given
+                // up after half a second (no endless sends of a part Rove
+                // cannot simulate).
                 assert_eq!(p.position, [0., 10., 0.]);
                 assert!(sim.skipped.contains_key("distance_requires_coupled_body"), "{:?}", sim.skipped);
+                assert_eq!(sim.granted_given_up.get("not_steppable"), Some(&1), "{:?}", sim.granted_given_up);
+                assert!(sim.bodies.is_empty() && sim.granted.is_empty());
             }
         }
     }
