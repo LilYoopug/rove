@@ -12,8 +12,16 @@
 //!
 //! This is not `client_version::FALLBACK_VERSION`. That constant only stands
 //! in for the live version in the User-Agent while clientsettings can't be
-//! reached, and it follows the live deployment so gamejoin keeps accepting the
-//! agent. The supported version moves only when Rove's internals do.
+//! reached (the newest baked build). The supported version moves only when
+//! Rove ships for a new build.
+//!
+//! What a running Rove warns about is narrower: every build in
+//! `roblox_builds.rs` is presented whole (version, login keys, git hash), so
+//! a live version that is baked in is no alarm even when it isn't the
+//! supported one (Roblox rolling the Mac client forward or back). Only a live
+//! version with no baked build is: Rove then presents its newest baked build,
+//! and `warning()` and the session report say "Roblox build X is not baked
+//! into this Rove".
 
 use std::sync::OnceLock;
 
@@ -74,28 +82,55 @@ pub fn warning_for(supported: &str, live: &str) -> Option<String> {
     ))
 }
 
-/// `warning_for` against the live version this process fetched for its
-/// User-Agent. Never touches the network, and never compares the fallback
-/// version, which Roblox didn't confirm.
+/// The warning for the live version this process fetched for its User-Agent
+/// (`build_warning`). Never touches the network, and never judges the
+/// fallback version, which Roblox didn't confirm.
 pub fn warning() -> Option<String> {
-    let live = crate::client_version::fetched_version()?;
-    warning_for(supported_version()?, &live)
+    build_warning(crate::client_version::fetched_version().as_deref())
+}
+
+/// The warning for Roblox's live version `live`: that it has no baked build
+/// (so Rove presents its newest one), or, when testing, that a build is forced.
+/// `None` when the live build is baked in and presented.
+pub fn build_warning(live: Option<&str>) -> Option<String> {
+    use crate::client_version::roblox_builds;
+    let live = live.filter(|live| valid_version(live))?;
+    match roblox_builds::forced() {
+        Some(forced) if forced.version != live => Some(format!(
+            "Testing: {} forces Roblox {} while Roblox is on {live}.",
+            roblox_builds::FORCE_ENV,
+            forced.version
+        )),
+        Some(_) => None,
+        None => roblox_builds::not_baked_warning(Some(live)),
+    }
 }
 
 /// A session report's `client_version`: the version and User-Agent the session
-/// used, the supported version and, when Roblox confirmed a different live
-/// version (`fetched`), the warning.
+/// used, the whole build presented (its upload and git hash: the login keys
+/// came from the same build), the builds baked in, the supported version and,
+/// when Roblox confirmed a live version (`fetched`) with no baked build, the
+/// warning (`version_warning`, and `build_baked: false` for alerts).
 pub fn client_version_report(version: &str, user_agent: &str, fetched: Option<&str>) -> Value {
+    use crate::client_version::roblox_builds;
     let supported = supported_version();
+    let presented = roblox_builds::for_live(Some(version));
     let mut report = json!({
         "version": version,
         "user_agent": user_agent,
         "supported_version": supported,
+        "build": {
+            "version": presented.version,
+            "upload": presented.upload,
+            "git_hash": presented.git_hash,
+        },
+        "baked_versions": roblox_builds::baked_versions().collect::<Vec<_>>(),
     });
-    if let Some(warning) = fetched
-        .zip(supported)
-        .and_then(|(live, supported)| warning_for(supported, live))
-    {
+    if let Some(live) = fetched.filter(|live| valid_version(live)) {
+        report["live_version"] = json!(live);
+        report["build_baked"] = json!(roblox_builds::baked(live).is_some());
+    }
+    if let Some(warning) = build_warning(fetched) {
         report["version_warning"] = json!(warning);
     }
     report
@@ -175,21 +210,50 @@ mod tests {
         assert_eq!(same["version"], supported);
         assert_eq!(same["user_agent"], ua.as_str());
         assert_eq!(same["supported_version"], supported);
+        assert_eq!(same["build"]["version"], supported);
+        assert_eq!(same["build"]["git_hash"], "8103ba16c15ba5b51910099a97e143be9f6db7b2");
+        assert_eq!(same["live_version"], supported);
+        assert_eq!(same["build_baked"], true);
         assert!(same.get("version_warning").is_none());
 
-        let moved_ua = crate::client_version::app_user_agent("0.999.0.9990001");
-        let moved = client_version_report("0.999.0.9990001", &moved_ua, Some("0.999.0.9990001"));
-        assert_eq!(moved["user_agent"], "Roblox/DarwinRobloxApp/0.999.0.9990001 (GlobalDist; RobloxDirectDownload)");
-        assert_eq!(moved["version"], "0.999.0.9990001");
+        // Roblox on another baked build (the Mac client rolled forward):
+        // Rove presents it whole, no alarm.
+        let rolled_ua = crate::client_version::app_user_agent("0.753.0.7530000");
+        let rolled = client_version_report("0.753.0.7530000", &rolled_ua, Some("0.753.0.7530000"));
+        assert_eq!(rolled["build"]["version"], "0.753.0.7530000");
+        assert_eq!(rolled["build"]["upload"], "version-59e78f132afa431f");
+        assert_eq!(rolled["build"]["git_hash"], "92cf9da274731f0a492255df34c93308eac6fc81");
+        assert_eq!(rolled["build_baked"], true);
+        assert!(rolled.get("version_warning").is_none());
+        assert!(rolled["baked_versions"].as_array().unwrap().contains(&json!("0.751.0.7511608")));
+
+        // A build Rove hasn't baked in: the newest baked one is presented and
+        // the report says so.
+        let newest = crate::client_version::FALLBACK_VERSION;
+        let newest_ua = crate::client_version::app_user_agent(newest);
+        let moved = client_version_report(newest, &newest_ua, Some("0.999.0.9990001"));
+        assert_eq!(moved["user_agent"], newest_ua.as_str());
+        assert_eq!(moved["version"], newest);
+        assert_eq!(moved["build"]["version"], newest);
         assert_eq!(moved["supported_version"], supported);
+        assert_eq!(moved["live_version"], "0.999.0.9990001");
+        assert_eq!(moved["build_baked"], false);
         assert_eq!(
             moved["version_warning"].as_str(),
-            warning_for(supported, "0.999.0.9990001").as_deref()
+            Some("Roblox build 0.999.0.9990001 is not baked into this Rove; it presents Roblox 0.753.0.7530000 (its version, login keys and git hash), so games may be able to detect it until Rove is updated.")
         );
 
         // The User-Agent's fallback isn't a version Roblox confirmed: no warning.
-        let unconfirmed = client_version_report("0.999.0.9990001", &moved_ua, None);
+        let unconfirmed = client_version_report(newest, &newest_ua, None);
         assert_eq!(unconfirmed["supported_version"], supported);
         assert!(unconfirmed.get("version_warning").is_none());
+        assert!(unconfirmed.get("build_baked").is_none());
+    }
+
+    /// The build Rove ships for is one it can present whole.
+    #[test]
+    fn the_supported_build_is_baked_in() {
+        let supported = supported_version().unwrap();
+        assert!(crate::client_version::roblox_builds::baked(supported).is_some(), "{supported}");
     }
 }

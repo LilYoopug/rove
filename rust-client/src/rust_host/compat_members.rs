@@ -1114,27 +1114,12 @@ fn user_feature_enabled(_lua: &Lua, _ctx: &WorldRef, _id: &str, args: MultiValue
     }
 }
 
-/// Git hashes of the real client builds Rove has read, oldest first.
-/// ClientGitHash names the build that version() and RunService:GetRobloxVersion
-/// report, so the three never disagree. A build not listed here gets the newest
-/// hash known.
-const CLIENT_GIT_HASHES: &[(&str, &str)] = &[
-    // Read on a real client: tests/fixtures/real-client/engine-surface-0751.txt.
-    ("0.751.0.7511587", "b255d6d43711c7d38147611b1b20f03862d82c28"),
-    // The 0.751.0.7511605 binary's own build string, in place of the one above.
-    ("0.751.0.7511605", "73ab4c4ef732352377aab7e22e3a9a1dd46310ce"),
-    // The 0.751.0.7511608 build string, the same in the Mac and Windows binaries.
-    ("0.751.0.7511608", "8103ba16c15ba5b51910099a97e143be9f6db7b2"),
-];
-
-/// The git hash of the client build `version` names.
+/// The git hash of the client build `version` names: that baked build's
+/// (`roblox_builds.rs`, with its version and login keys), else the newest
+/// baked build's. ClientGitHash names the build that version() and
+/// RunService:GetRobloxVersion report, so the three never disagree.
 pub(crate) fn client_git_hash(version: &str) -> &'static str {
-    CLIENT_GIT_HASHES
-        .iter()
-        .find(|(known, _)| *known == version)
-        .or(CLIENT_GIT_HASHES.last())
-        .map(|(_, hash)| *hash)
-        .unwrap_or_default()
+    crate::client_version::roblox_builds::for_live(Some(version)).git_hash
 }
 
 fn client_identity_string(lua: &Lua, ctx: &WorldRef, _id: &str, key: &str) -> mlua::Result<Option<Value>> {
@@ -1161,6 +1146,8 @@ fn client_git_hash_names_the_build_the_reported_version_names() {
     assert_eq!(client_git_hash("0.751.0.7511587"), "b255d6d43711c7d38147611b1b20f03862d82c28");
     assert_eq!(client_git_hash("0.751.0.7511605"), "73ab4c4ef732352377aab7e22e3a9a1dd46310ce");
     assert_eq!(client_git_hash("0.751.0.7511608"), "8103ba16c15ba5b51910099a97e143be9f6db7b2");
-    // A newer build Rove has not read yet gets the newest hash it knows.
-    assert_eq!(client_git_hash("0.752.0.7520001"), "8103ba16c15ba5b51910099a97e143be9f6db7b2");
+    assert_eq!(client_git_hash("0.753.0.7530000"), "92cf9da274731f0a492255df34c93308eac6fc81");
+    // A build Rove has not baked in gets the newest baked build's hash.
+    assert_eq!(client_git_hash("0.754.0.7540001"), "92cf9da274731f0a492255df34c93308eac6fc81");
+    assert_eq!(client_git_hash("0.752.0.7520001"), "92cf9da274731f0a492255df34c93308eac6fc81");
 }

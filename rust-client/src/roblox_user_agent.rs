@@ -14,6 +14,11 @@
 
 use std::time::Duration;
 
+// Every baked client build, whole (version, git hash, login keys). A sibling
+// file, by path, so it resolves the same wherever this file is included.
+#[path = "roblox_builds.rs"]
+pub mod roblox_builds;
+
 /// The macOS client's platform prefix (entry 1 of its platform table).
 pub const PLATFORM_PREFIX: &str = "Roblox/Darwin";
 
@@ -21,15 +26,22 @@ pub const PLATFORM_PREFIX: &str = "Roblox/Darwin";
 pub const VERSION_URL: &str = "https://clientsettings.roblox.com/v2/client-version/MacPlayer";
 
 /// Used until a live fetch succeeds, and when a fetch fails with no version
-/// read before it (see `version_after_read`). Kept current with the live
-/// deployment so a clientsettings outage never drops the UA to a stale version
-/// gamejoin would reject as an unknown agent (status 12).
+/// read before it (see `version_after_read`): the newest build baked into this
+/// Rove (`roblox_builds::NEWEST`), so the version, the login keys and the git
+/// hash presented without a live read all come from one build.
 ///
 /// This is only the User-Agent's stand-in, not the version Rove supports. The
 /// supported version (`supported_version`, from the repository's
-/// supported-roblox.json) is the build Rove was checked against and changes
-/// only when it is checked again; this one may follow Roblox ahead of it.
-pub const FALLBACK_VERSION: &str = "0.751.0.7511608";
+/// supported-roblox.json) is the build Rove ships for.
+pub const FALLBACK_VERSION: &str = roblox_builds::NEWEST.version;
+
+/// The version to present while Roblox's live (MacPlayer) version is `live`:
+/// that version when its build is baked in, else the newest baked one. What
+/// the User-Agent carries, so it always names the build whose keys and git
+/// hash Rove sends (`roblox_builds::presented`).
+pub fn presented_version(live: Option<&str>) -> &'static str {
+    roblox_builds::presented(live).version
+}
 
 /// How long a fetched version stays good before another attempt.
 pub const VERSION_TTL: Duration = Duration::from_secs(6 * 60 * 60);
@@ -81,5 +93,14 @@ mod tests {
         assert_eq!(version_after_read(None, Some("0.752.0.7520001")), "0.752.0.7520001");
         assert_eq!(version_after_read(Some("0.752.0.7520001"), None), "0.752.0.7520001");
         assert_eq!(version_after_read(None, None), FALLBACK_VERSION);
+    }
+
+    #[test]
+    fn the_presented_version_is_always_a_baked_build() {
+        assert_eq!(FALLBACK_VERSION, roblox_builds::NEWEST.version);
+        assert_eq!(presented_version(Some("0.751.0.7511608")), "0.751.0.7511608");
+        assert_eq!(presented_version(Some("0.753.0.7530000")), "0.753.0.7530000");
+        assert_eq!(presented_version(Some("0.754.0.7540001")), FALLBACK_VERSION);
+        assert_eq!(presented_version(None), FALLBACK_VERSION);
     }
 }

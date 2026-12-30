@@ -928,19 +928,21 @@ impl IssuedJoinAllocation {
             .tickets
             .client_ticket()
             .ok_or_else(|| SessionError::new("Issued client ticket missing"))?;
+        // One build for the whole login: the one the User-Agent gamejoin
+        // just got names (its version in UserAgentStr, its keys and words),
+        // read without touching the network on the way into the game.
+        let build = crate::client_version::known_build();
         let encode = || -> Result<Vec<Vec<u8>>, crate::login::LoginCodecError> {
             Ok(vec![
                 crate::login::issued_early_auth(ticket)?,
-                // UserAgentStr: the User-Agent gamejoin just got, without
-                // touching the network on the way into the game.
                 crate::login::protocol_sync(
                     &self.game_join_fields,
                     self.game_join_ticket.as_ref(),
                     range,
-                    &crate::client_version::known_app_user_agent(),
+                    build,
                 )?,
-                crate::login::verification_packet()?,
-                crate::login::ticket_packet(&self.game_join_fields)?,
+                crate::login::verification_packet(build)?,
+                crate::login::ticket_packet(&self.game_join_fields, build)?,
                 crate::login::server_id_packet(),
             ])
         };
@@ -1949,20 +1951,50 @@ pub(crate) mod tests {
             packets.iter().map(|p| p[0]).collect::<Vec<_>>(),
             vec![168, 144, 146, 138, 143]
         );
+        let real = crate::client_version::roblox_builds::baked("0.751.0.7511587").unwrap();
         assert_eq!(
             packets[1],
-            crate::login::protocol_sync(
-                &body["joinScript"],
-                Some(&body["joinTicket"]),
-                Some((13, 14)),
-                "Roblox/DarwinRobloxApp/0.751.0.7511587 (GlobalDist; RobloxDirectDownload)",
-            )
-            .unwrap()
+            crate::login::protocol_sync(&body["joinScript"], Some(&body["joinTicket"]), Some((13, 14)), real)
+                .unwrap()
         );
         assert_eq!(
             packets[3],
-            crate::login::ticket_packet(&body["joinScript"]).unwrap()
+            crate::login::ticket_packet(&body["joinScript"], real).unwrap()
         );
+        // Roblox's live version picks the build the whole login is sent as:
+        // a baked one as itself, any other as the newest baked build.
+        for (live, presented) in [
+            ("0.751.0.7511608", "0.751.0.7511608"),
+            ("0.753.0.7530000", "0.753.0.7530000"),
+            ("0.754.0.7540001", crate::client_version::roblox_builds::NEWEST.version),
+        ] {
+            crate::client_version::seed(live);
+            let build = crate::client_version::roblox_builds::baked(presented).unwrap();
+            let packets = issued.game_login_packets(Some((13, 14))).unwrap();
+            assert_eq!(
+                packets[1],
+                crate::login::protocol_sync(&body["joinScript"], Some(&body["joinTicket"]), Some((13, 14)), build)
+                    .unwrap(),
+                "{live}"
+            );
+            assert_eq!(packets[3], crate::login::ticket_packet(&body["joinScript"], build).unwrap(), "{live}");
+            // Packet 146: the nonce over itself xor the build's constant.
+            let keys = &build.login;
+            let constant = ((keys.a << 16) | (keys.mix_seed & 0xffff)) ^ keys.mix_both_second;
+            let mut wire = &packets[2][1..];
+            let mut zigzag = 0u64;
+            let mut shift = 0;
+            while let Some((&byte, rest)) = wire.split_first() {
+                zigzag |= u64::from(byte & 0x7f) << shift;
+                shift += 7;
+                wire = rest;
+                if byte & 0x80 == 0 {
+                    break;
+                }
+            }
+            let value = ((zigzag >> 1) as i64 ^ -((zigzag & 1) as i64)) as u64;
+            assert_eq!(((value >> 32) as u32) ^ constant, value as u32, "{live}");
+        }
         let debug = format!("{issued:?}");
         for secret in [ticket.as_str(), "issued-join-ticket", "session-secret"] {
             assert!(!debug.contains(secret));
