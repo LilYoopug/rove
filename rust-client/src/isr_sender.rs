@@ -32,7 +32,7 @@ impl StackGuid {
     }
 }
 
-fn trace_enabled() -> bool {
+pub(crate) fn trace_enabled() -> bool {
     static TRACE: OnceLock<bool> = OnceLock::new();
     *TRACE.get_or_init(|| std::env::var_os("ROVE_ISR_SEND_TRACE").is_some())
 }

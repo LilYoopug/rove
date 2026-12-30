@@ -2303,7 +2303,9 @@ impl ReceivedWorld {
         let (co_sent, co_send) = Self::character_co_send(&self.prediction, &view, &player, local_owner, &simulated.granted, &parts);
         self.owned_parts_co_sent = co_sent;
         self.owned_parts_co_sends += u64::from(co_send.is_some());
-        for part in parts.into_iter().chain(co_send) {
+        // The real client writes the root first, then the part (n=2 packets in
+        // the Fisch capture: the character root, then the bobber).
+        for part in co_send.into_iter().chain(parts) {
             match crate::isr_sender::record(schema, &view, &part, send_adaptive) {
                 Ok(record) => {
                     if queue_owned_pose(&mut self.ready_owned_parts, (part.id, record, self.owned_part_clock.step)) {
@@ -6060,6 +6062,12 @@ fn run_session(
                             }
                             for batch in records.chunks(8).filter(|_| !blocked) {
                                 let payload=crate::isr_sender::packet_with_offset(step,batch,offset)?;
+                                if crate::isr_sender::trace_enabled() {
+                                    // The packet as sent, for comparison with a real
+                                    // client's capture (tools decode id-161 hex).
+                                    let hex: String = payload.iter().map(|b| format!("{b:02x}")).collect();
+                                    eprintln!("ISR-PKT ms={} {}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis()), hex);
+                                }
                                 if !owned_part_announced {
                                     let announcement=control_open(crate::isr_sender::APPLICATION,crate::isr_sender::CHANNEL,crate::isr_sender::WIRE_ID)
                                         .map_err(|_| "isr-channel-invalid")?;
