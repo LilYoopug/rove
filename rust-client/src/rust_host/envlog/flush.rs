@@ -94,6 +94,18 @@ pub(crate) struct FlushState {
     /// callback, a hook): the run cannot end just because its threads did.
     pub lingering: bool,
     pub source: Option<String>,
+    /// Signals the script connected a handler to (the signal value and its
+    /// event name), for the sandbox's simulated input after idle.
+    pub connected: Vec<(LValue, String)>,
+    /// Handler threads the simulated input started: tid -> what was fired.
+    pub sim_tids: HashMap<u32, String>,
+    /// `Enum.KeyCode.*` / `Enum.UserInputType.*` items the script read (the
+    /// keys its input handlers check).
+    pub input_enums: std::collections::BTreeSet<String>,
+    /// Prototypes of the script's hook replacements -> the replacement's vid.
+    /// hookfunction runs a copy of a Luau replacement: the copy's frames are
+    /// the replacement's body.
+    hook_protos: HashMap<usize, Vid>,
 }
 
 impl FlushState {
@@ -266,11 +278,17 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
             line: r.line,
             func,
             linedefined,
-            closure: (!r.closure.is_null()).then(|| *run.vids.entry(r.closure as usize).or_insert_with(|| {
-                let v = run.next_vid;
-                run.next_vid += 1;
-                v
-            })),
+            closure: (!r.closure.is_null()).then(|| {
+                // A hook replacement's copy (first seen running) is the replacement.
+                let alias = if run.vids.contains_key(&(r.closure as usize)) { None } else { run.flush.hook_protos.get(&(r.proto as usize)).copied() };
+                *run.vids.entry(r.closure as usize).or_insert_with(|| {
+                    alias.unwrap_or_else(|| {
+                        let v = run.next_vid;
+                        run.next_vid += 1;
+                        v
+                    })
+                })
+            }),
         };
         let site = Site { chunk, line: r.line, pc: r.pc };
         let v0 = r.val0 as usize;
@@ -430,6 +448,19 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
                 {
                     run.flush.namecall_hooked = true;
                 }
+                // A hook replacement: its copy's frames are its body (by prototype).
+                if name.as_deref().is_some_and(|n| matches!(super::canonical(n), "hookfunction" | "hookmetamethod")) && run.flush.hook_protos.len() < 4096 {
+                    for (i, a) in raw_args.iter().enumerate().skip(1) {
+                        let LValue::Function(f) = a else { continue };
+                        let mut proto: *const std::ffi::c_void = std::ptr::null();
+                        unsafe {
+                            let _ = conv.lua.exec_raw::<()>((f.clone(),), |s| proto = raw::rove_envlog_fn_proto(s, -1));
+                        }
+                        if let (false, Some(Value::Func { vid, .. })) = (proto.is_null(), args.get(i)) {
+                            run.flush.hook_protos.insert(proto as usize, *vid);
+                        }
+                    }
+                }
                 let env_flags = raw_env_flags(&mut conv, run, name.as_deref(), &raw_args, |c, run, i| val_of(c, run, &raw_args, i));
                 let mut p = new_pending(PendKind::Call { callee, callee_ptr, self_, args, raw_args, name });
                 for (f, w) in env_flags {
@@ -505,7 +536,7 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
                     // sets the real kind when it returns (spawn_how).
                     _ => SpawnHow::Callback,
                 };
-                let info = ThreadInfo { tid: r.tid, parent: (r.extra != 0).then_some(r.extra), how, at: caller.clone(), func, runs: 0, ended: None };
+                let info = ThreadInfo { tid: r.tid, parent: (r.extra != 0).then_some(r.extra), how, at: caller.clone(), func, runs: 0, ended: None, simulated: run.flush.sim_tids.get(&r.tid).cloned() };
                 run.flush.alive.insert(r.tid);
                 run.flush.threads.insert(r.tid, info.clone());
                 run.builder.thread(info);
@@ -925,6 +956,15 @@ fn finish_pending(conv: &mut Conv, run: &mut Run, p: PendingEv, status: u32, res
                 };
                 if let (Some(how), Some(signal)) = (how, self_.clone()) {
                     if matches!(signal, Value::Userdata { ref ty, .. } if ty == "RBXScriptSignal") || matches!(signal, Value::Signal { .. }) {
+                        if ok && run.flush.connected.len() < 512 {
+                            if let Some(sig @ LValue::UserData(_)) = raw_args.first() {
+                                let event = match &signal {
+                                    Value::Signal { event, .. } => event.clone(),
+                                    _ => String::new(),
+                                };
+                                run.flush.connected.push((sig.clone(), event));
+                            }
+                        }
                         let func = args.first().cloned().unwrap_or(Value::Nil);
                         let kind = EventKind::Connect { signal, how, func, conn: value0.clone() };
                         done.push((p.order, mk(kind, flags, note, errored)));
@@ -1140,6 +1180,7 @@ fn submit_inner(run: &mut Run, ev: Event, light: bool) {
             }
         }
     }
+    note_input_enums(run, &ev.kind);
     if over {
         if is_remote_call(&ev.kind) && run.flagged.insert(Flag::RemoteSpam) {
             super::push(json!({"type":"flag","run":run.opts.run,"flag":Flag::RemoteSpam,"seq":0,"label":classify::flag_label(Flag::RemoteSpam)}));
@@ -1245,5 +1286,48 @@ pub(crate) fn finish(run: &mut Run) {
     }
     for tid in run.flush.alive.drain().collect::<Vec<_>>() {
         run.builder.thread_end(tid, ThreadResult::StillRunning);
+    }
+}
+
+/// Remembers the input enum items an event holds (`input.KeyCode == Enum.KeyCode.F`
+/// reads `Enum.KeyCode.F`): the keys the simulated input presses.
+fn note_input_enums(run: &mut Run, kind: &EventKind) {
+    fn add(run: &mut Run, path: &str) {
+        let wanted = path.strip_prefix("Enum.KeyCode.").or_else(|| path.strip_prefix("Enum.UserInputType.")).is_some_and(|n| !n.is_empty() && !n.contains('.'));
+        if wanted && run.flush.input_enums.len() < 32 && !run.flush.input_enums.contains(path) {
+            run.flush.input_enums.insert(path.to_string());
+        }
+    }
+    fn walk(run: &mut Run, v: &Value, depth: usize) {
+        match v {
+            Value::Enum { path } => add(run, path),
+            Value::Table { array, hash, .. } if depth < 3 => {
+                for x in array.iter().take(64) {
+                    walk(run, x, depth + 1);
+                }
+                for (k, x) in hash.iter().take(64) {
+                    walk(run, k, depth + 1);
+                    walk(run, x, depth + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    match kind {
+        EventKind::ImportRead { path, value } => {
+            if path.len() == 3 && path[0] == "Enum" {
+                add(run, &path.join("."));
+            }
+            walk(run, value, 0);
+        }
+        EventKind::Index { value, .. } | EventKind::GlobalRead { value, .. } => walk(run, value, 0),
+        EventKind::NewIndex { value, .. } => walk(run, value, 0),
+        EventKind::Call { self_, args, ret, .. } => {
+            for a in self_.iter().chain(args.iter()).chain(ret.iter().flatten()) {
+                walk(run, a, 0);
+            }
+        }
+        EventKind::Repeat { of, .. } => note_input_enums(run, of),
+        _ => {}
     }
 }

@@ -1303,6 +1303,23 @@ impl<'a> Renderer<'a> {
                     Some(a) => extra.push(api_text(a)),
                     None => {}
                 }
+                // A hook whose replacement never ran: its body is empty because nothing called it.
+                if callee_name(callee).is_some_and(|n| matches!(n, "hookfunction" | "hookmetamethod" | "replaceclosure")) {
+                    let quiet = args.iter().skip(1).find_map(|v| match v {
+                        Value::Func { vid, kind: FuncKind::Script | FuncKind::LoadedChunk { .. }, .. } if !self.an.func_group.contains_key(vid) => Some(*vid),
+                        _ => None,
+                    });
+                    if let Some(vid) = quiet {
+                        extra.push(
+                            match self.an.hook_ran.get(&vid).copied().flatten() {
+                                Some(true) => "the hook ran, with no logged calls inside",
+                                Some(false) => "the hook never ran while logged",
+                                None => "no logged calls inside the hook",
+                            }
+                            .into(),
+                        );
+                    }
+                }
                 if let Some(EventKind::Load { chunk, origin, size, sha256, ok, error }) = load.map(|l| &l.kind) {
                     let mut s = format!("chunk {chunk}: {} sha256:{} from {}", literal::human_bytes(*size), literal::short_sha(sha256), origin_text(origin));
                     if !ok {
@@ -1553,12 +1570,18 @@ impl<'a> Renderer<'a> {
                 }
                 let bodies = std::mem::take(&mut self.bodies);
                 let mut extra = Vec::new();
-                let has_runs = match func {
-                    Value::Func { vid, .. } | Value::Ref { vid } => self.an.func_group.contains_key(vid),
-                    _ => false,
+                let (has_body, runs) = match func {
+                    Value::Func { vid, .. } | Value::Ref { vid } => {
+                        (self.an.func_group.contains_key(vid), self.an.func_runs.get(vid).copied().unwrap_or(0))
+                    }
+                    _ => (false, 0),
                 };
-                if !has_runs {
-                    extra.push("no logged calls inside the handler".into());
+                if !has_body {
+                    extra.push(match runs {
+                        0 => "handler never ran".to_string(),
+                        1 => "the handler ran once, with no logged calls".to_string(),
+                        n => format!("the handler ran {n} times, with no logged calls"),
+                    });
                 }
                 Some(Stmt { seq, code, comment: self.finish_comment(e, extra), simple: false, bodies })
             }
@@ -1873,6 +1896,11 @@ impl<'a> Renderer<'a> {
                 } else {
                     self.push_line(format!("-- run {} (thread {tid})", k + 1), None);
                 }
+            }
+            if let Some(label) = self.an.simulated.get(tid) {
+                self.flush_pending();
+                let t = literal::comment_text(&format!("simulated by the env logger, not the script: after the script went idle it fired {label}"), 300);
+                self.push_line(format!("-- {t}"), None);
             }
             shown.push(sig);
             let list = self.an.thread_events[tid].clone();

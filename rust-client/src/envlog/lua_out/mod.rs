@@ -295,6 +295,26 @@ fn footer(log: &EnvLog) -> Vec<String> {
         let v: Vec<String> = by_how.iter().map(|(k, n)| format!("{n} {k}")).collect();
         f.push(format!("Threads: {} besides the script's own ({})", log.threads.iter().filter(|t| t.how != SpawnHow::Root).count(), v.join(", ")));
     }
+    let simulated: Vec<&str> = log.threads.iter().filter_map(|t| t.simulated.as_deref()).collect();
+    if !simulated.is_empty() {
+        let mut uniq: Vec<&str> = Vec::new();
+        for s in &simulated {
+            if !uniq.contains(s) {
+                uniq.push(s);
+            }
+        }
+        let more = uniq.len().saturating_sub(12);
+        let mut list: Vec<String> = uniq.iter().take(12).map(|s| s.to_string()).collect();
+        if more > 0 {
+            list.push(format!("{more} more"));
+        }
+        f.push(format!(
+            "Simulated input (sandbox, not the script): after the script went idle the logger fired its handlers with fake input, {} handler run{}: {}",
+            simulated.len(),
+            if simulated.len() == 1 { "" } else { "s" },
+            list.join("; ")
+        ));
+    }
     for h in &log.counters.hook_runs {
         f.push(format!(
             "Your hook #{}{} ran {} times from game code, {} from this script, {} passed through",

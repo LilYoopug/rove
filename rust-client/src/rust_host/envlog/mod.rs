@@ -15,6 +15,7 @@
 pub(crate) mod convert;
 pub(crate) mod flush;
 pub(crate) mod raw;
+pub(crate) mod simulate;
 #[cfg(test)]
 mod tests;
 
@@ -223,6 +224,8 @@ pub(crate) struct Run {
     pub hidden_frames: HashSet<usize>,
     /// The real workspace while a sandbox run writes to a scratch copy.
     pub workspace: Option<super::source_helpers::WorkspaceOverlay>,
+    /// Simulated input after idle (sandbox).
+    pub sim: simulate::SimState,
 }
 
 /// A name-map entry.
@@ -457,6 +460,7 @@ fn start_inner(lua: &Lua, function: &Function, env: &Table, source: &str, opts: 
         literal_strs: HashSet::new(),
         hidden_frames: HashSet::new(),
         workspace: None,
+        sim: simulate::SimState::default(),
     };
     run.flush.source = Some(source.to_owned());
     collect_names(lua, env, &mut run).map_err(e)?;
@@ -770,10 +774,25 @@ pub(crate) fn on_enqueue(lua: &Lua, parent: &Thread, child: &Thread, function: &
     } else {
         8 // a callback (a connection, OnClientInvoke, ...)
     };
+    let mut tid = 0;
     unsafe {
         let _ = lua.exec_raw::<()>((function,), |state| {
-            raw::rove_envlog_adopt_fn(if parent_logged || root { parent_ptr } else { std::ptr::null_mut() }, child_ptr, how, state, -1);
+            tid = raw::rove_envlog_adopt_fn(if parent_logged || root { parent_ptr } else { std::ptr::null_mut() }, child_ptr, how, state, -1);
         });
+    }
+    // A handler run the simulated input started.
+    if tid != 0 && !root {
+        if let Some(label) = simulate::FIRING.with(|f| f.borrow().clone()) {
+            RUN.with(|r| {
+                if let Ok(mut r) = r.try_borrow_mut() {
+                    if let Some(run) = r.as_mut() {
+                        if run.flush.sim_tids.len() < 4096 {
+                            run.flush.sim_tids.insert(tid, label);
+                        }
+                    }
+                }
+            });
+        }
     }
     if root {
         RUN.with(|r| {
@@ -858,10 +877,22 @@ fn check_limits(lua: &Lua) {
         if nothing_left {
             return Some(if run.root_error { "error" } else { "finished" });
         }
-        let idle = Duration::from_secs(run.opts.idle_seconds.max(1));
+        let mut idle = Duration::from_secs(run.opts.idle_seconds.max(1));
+        // After simulated input, a round (and the run) ends after a short quiet.
+        if run.sim.round > 0 {
+            idle = idle.min(simulate::ROUND_QUIET);
+        }
         let quiet_threads = run.flush.live_threads() == 0 || now.duration_since(run.last_resume) >= idle;
         // idle_seconds 0: "Stop when idle" is off (the app's switch).
         if run.opts.idle_seconds > 0 && run.root_done && quiet_threads && now.duration_since(run.last_event) >= idle {
+            // Sandbox: before ending, fire the handlers that wait for input.
+            if simulate::wanted(run) {
+                return Some("simulate");
+            }
+            return Some(if run.root_error { "error" } else { "idle" });
+        }
+        // The simulation's own time bound.
+        if run.sim.started.is_some_and(|t| now.duration_since(t) >= simulate::MAX_SIM_TIME) {
             return Some(if run.root_error { "error" } else { "idle" });
         }
         if run.flush.memory_estimate() > 256 << 20 {
@@ -869,8 +900,23 @@ fn check_limits(lua: &Lua) {
         }
         None
     });
-    if let Some(reason) = reason {
-        stop(lua, reason);
+    match reason {
+        Some("simulate") => {
+            if !simulate::round(lua) {
+                // Nothing to fire after all: the next check ends the run.
+                RUN.with(|r| {
+                    if let Ok(mut r) = r.try_borrow_mut() {
+                        if let Some(run) = r.as_mut() {
+                            run.sim.exhausted = true;
+                        }
+                    }
+                });
+            }
+        }
+        Some(reason) => {
+            stop(lua, reason);
+        }
+        None => {}
     }
 }
 

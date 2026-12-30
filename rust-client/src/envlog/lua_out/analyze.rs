@@ -55,6 +55,15 @@ pub struct Analysis {
     /// A value first seen as an element of a call's result table
     /// (getconnections(...)[i]): vid -> (table vid, 1-based index).
     pub elem_of: HashMap<Vid, (Vid, usize)>,
+    /// Func vid -> how many threads ran it (handler runs, logged calls or not).
+    pub func_runs: HashMap<Vid, u32>,
+    /// Threads the sandbox's simulated input started: tid -> what was fired.
+    pub simulated: HashMap<u32, String>,
+    /// Hook replacement vid -> whether it ran: Some(true) when the log shows it
+    /// (HookRun counts, a later call of the hooked function, a namecall through
+    /// the hook), Some(false) when the hooked function was never called after,
+    /// None when the log cannot tell (an __index hook).
+    pub hook_ran: HashMap<Vid, Option<bool>>,
 }
 
 pub fn callee_name(c: &Callee) -> Option<&str> {
@@ -198,7 +207,14 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
         if t.how == SpawnHow::Root {
             a.root_tid = t.tid;
         }
+        if let Some(v) = func_vid(&t.func) {
+            *a.func_runs.entry(v).or_default() += 1;
+        }
+        if let Some(label) = &t.simulated {
+            a.simulated.insert(t.tid, label.clone());
+        }
     }
+    hook_runs_seen(log, &mut a.hook_ran);
     for (i, e) in events.iter().enumerate() {
         a.thread_events.entry(e.tid).or_default().push(i);
         if let EventKind::Call { ret: Some(r), .. } = &e.kind {
@@ -316,13 +332,44 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
     let mut synthetic: HashMap<u32, Vid> = HashMap::new();
     let mut synth_func: HashMap<Vid, Value> = HashMap::new();
     let mut next_synth = SYNTH_TID;
+    // A hook replacement (hookfunction / hookmetamethod) runs wherever the
+    // hooked function is called, on any thread: its body is its own from the
+    // hook call on. Each stretch of it on a thread is one run.
+    let mut hook_at: HashMap<Vid, u64> = HashMap::new();
+    for e in events.iter() {
+        if let EventKind::Call { callee, args, .. } = &e.kind {
+            if canonical_name(callee).is_some_and(|n| matches!(n, "hookfunction" | "hookmetamethod" | "replaceclosure")) {
+                // Not the target (argument 1): the replacement.
+                for v in args.iter().skip(1) {
+                    if let Value::Func { vid, kind: crate::envlog::model::FuncKind::Script | crate::envlog::model::FuncKind::LoadedChunk { .. }, .. } = v {
+                        hook_at.entry(*vid).or_insert(e.seq);
+                        synth_func.entry(*vid).or_insert_with(|| v.clone());
+                    }
+                }
+            }
+        }
+    }
     for tid in &tids {
         let list = a.thread_events[tid].clone();
         let mut offered: HashSet<Vid> = HashSet::new();
         let mut moved: HashMap<Vid, Vec<usize>> = HashMap::new();
+        // Hook runs: (vid, events), one entry per contiguous stretch.
+        let mut hook_runs: Vec<(Vid, Vec<usize>)> = Vec::new();
+        let mut open_run: Option<usize> = None;
         let mut keep: Vec<usize> = Vec::with_capacity(list.len());
         for &i in &list {
             let e = &events[i];
+            if let Some(c) = e.caller.closure.filter(|c| hook_at.get(c).is_some_and(|&at| at < e.seq)) {
+                match open_run {
+                    Some(r) if hook_runs[r].0 == c => hook_runs[r].1.push(i),
+                    _ => {
+                        open_run = Some(hook_runs.len());
+                        hook_runs.push((c, vec![i]));
+                    }
+                }
+                continue;
+            }
+            open_run = None;
             if let Some(c) = e.caller.closure.filter(|c| offered.contains(c)) {
                 moved.entry(c).or_default().push(i);
                 continue;
@@ -337,11 +384,12 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
                 }
             }
         }
-        if moved.is_empty() {
+        if moved.is_empty() && hook_runs.is_empty() {
             continue;
         }
         a.thread_events.insert(*tid, keep);
         let mut by_vid: Vec<(Vid, Vec<usize>)> = moved.into_iter().collect();
+        by_vid.extend(hook_runs);
         by_vid.sort_by_key(|(_, l)| l[0]);
         for (vid, l) in by_vid {
             synthetic.insert(next_synth, vid);
@@ -349,6 +397,7 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
             next_synth += 1;
         }
     }
+
 
     // Groups: a Spawn owns its child; every other thread groups by its function.
     let mut child_owner: HashMap<u32, usize> = HashMap::new();
@@ -559,5 +608,58 @@ fn reserve_kind(k: &EventKind, reserved: &mut HashSet<String, super::blocks::FxB
         }
         EventKind::Repeat { of, .. } => reserve_kind(of, reserved),
         _ => {}
+    }
+}
+
+/// Whether each hook replacement ran (see `Analysis::hook_ran`).
+fn hook_runs_seen(log: &EnvLog, out: &mut HashMap<Vid, Option<bool>>) {
+    let events = &log.events;
+    let mut counted: HashSet<Vid> = log.counters.hook_runs.iter().map(|h| h.hook).collect();
+    for e in events {
+        if let EventKind::HookRun { hook, .. } = &e.kind {
+            counted.insert(*hook);
+        }
+    }
+    // Each looks ahead once: only the first hooks (a script that installs
+    // thousands gets "cannot tell" for the rest).
+    let mut budget = 64;
+    for (i, e) in events.iter().enumerate() {
+        let EventKind::Call { callee, args, .. } = &e.kind else { continue };
+        let Some(which) = canonical_name(callee).filter(|n| matches!(*n, "hookfunction" | "hookmetamethod" | "replaceclosure")) else { continue };
+        let Some(vid) = args.iter().skip(1).find_map(|v| match v {
+            Value::Func { vid, kind: crate::envlog::model::FuncKind::Script | crate::envlog::model::FuncKind::LoadedChunk { .. }, .. } => Some(*vid),
+            _ => None,
+        }) else {
+            continue;
+        };
+        if counted.contains(&vid) {
+            out.insert(vid, Some(true));
+            continue;
+        }
+        if budget == 0 {
+            continue;
+        }
+        budget -= 1;
+        let later = &events[i + 1..];
+        let ran = if which == "hookmetamethod" {
+            match args.get(1) {
+                Some(Value::Str { s, .. }) if s == "__namecall" => {
+                    Some(later.iter().any(|x| matches!(&x.kind, EventKind::Call { callee: Callee::Method { through_hook: true, .. }, .. })))
+                }
+                _ => None,
+            }
+        } else {
+            match args.first() {
+                Some(Value::Func { name: Some(target), .. }) => {
+                    let short = target.rsplit(['.', ':']).next().unwrap_or(target);
+                    Some(later.iter().any(|x| match &x.kind {
+                        EventKind::Call { callee, .. } => callee_name(callee).is_some_and(|n| n == target || n == short),
+                        _ => false,
+                    }))
+                }
+                _ => None,
+            }
+        };
+        out.entry(vid).or_insert(ran);
     }
 }

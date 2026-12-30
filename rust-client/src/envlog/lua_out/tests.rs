@@ -32,7 +32,7 @@ impl B {
             mode: ModeInfo::Sandbox { allow_network: false, fake_status: 200 },
             started_unix_ms: 1_798_520_400_000,
             duration_us: 3_200_000,
-            threads: vec![ThreadInfo { tid: 1, parent: None, how: SpawnHow::Root, at: Caller::default(), func: Value::Nil, runs: 1, ended: None }],
+            threads: vec![ThreadInfo { tid: 1, parent: None, how: SpawnHow::Root, at: Caller::default(), func: Value::Nil, runs: 1, ended: None, simulated: None }],
             chunks: vec![],
             events: vec![],
             tail: vec![],
@@ -63,7 +63,7 @@ impl B {
     }
 
     pub fn thread(&mut self, tid: u32, parent: u32, how: SpawnHow, func: Value) {
-        self.log.threads.push(ThreadInfo { tid, parent: Some(parent), how, at: Caller::default(), func, runs: 1, ended: None });
+        self.log.threads.push(ThreadInfo { tid, parent: Some(parent), how, at: Caller::default(), func, runs: 1, ended: None, simulated: None });
     }
 
     pub fn flag(&mut self, flag: Flag, n: u64, label: &str) {
@@ -1112,4 +1112,74 @@ fn a_script_global_named_r_does_not_clash() {
     assert!(out.text.contains("getfenv()[\"R\"] = 5"), "{}", out.text);
     assert!(out.text.contains("getgenv()[\"R.go\"]()"), "{}", out.text);
     assert!(out.text.contains("local R = {}") && out.text.contains("R.Notify()"));
+}
+
+/// Item 6: a handler the sandbox's simulated input ran is marked as such
+/// inside its body and in the summary; one nobody fired says it never ran.
+#[test]
+fn simulated_handler_runs_are_marked_and_unfired_handlers_say_never_ran() {
+    let mut b = B::new("sim.lua");
+    let gui = inst("iref:btn", "TextButton", vec![seg("TextButton", SegVia::NilParent, "TextButton")]);
+    let click = Value::Signal { owner: Box::new(gui.clone()), event: "MouseButton1Click".into() };
+    let on_click = func(40, None, 3, &[]);
+    b.ev(1, 3, call(method("RBXScriptSignal", "Connect"), Some(click.clone()), vec![on_click.clone()], Some(vec![Value::Conn { vid: 41 }])));
+    b.ev(1, 3, EventKind::Connect { signal: click, how: ConnectHow::Connect, func: on_click.clone(), conn: Value::Conn { vid: 41 } });
+    let bind = inst("iref:be", "BindableEvent", vec![seg("BindableEvent", SegVia::NilParent, "BindableEvent")]);
+    let ev = Value::Signal { owner: Box::new(bind), event: "Event".into() };
+    let never = func(42, None, 5, &[]);
+    b.ev(1, 5, call(method("RBXScriptSignal", "Connect"), Some(ev.clone()), vec![never.clone()], Some(vec![Value::Conn { vid: 43 }])));
+    b.ev(1, 5, EventKind::Connect { signal: ev, how: ConnectHow::Connect, func: never, conn: Value::Conn { vid: 43 } });
+    // A third handler ran (simulated) but made no logged call.
+    let enter = Value::Signal { owner: Box::new(gui.clone()), event: "MouseEnter".into() };
+    let quiet = func(44, None, 7, &["x", "y"]);
+    b.ev(1, 7, call(method("RBXScriptSignal", "Connect"), Some(enter.clone()), vec![quiet.clone()], Some(vec![Value::Conn { vid: 45 }])));
+    b.ev(1, 7, EventKind::Connect { signal: enter, how: ConnectHow::Connect, func: quiet.clone(), conn: Value::Conn { vid: 45 } });
+    b.thread(2, 1, SpawnHow::Callback, on_click);
+    b.log.threads.last_mut().unwrap().simulated = Some("TextButton.MouseButton1Click()".into());
+    b.ev(2, 4, call(exec("writefile"), None, vec![s("click.txt"), s("x")], None));
+    b.thread(3, 1, SpawnHow::Callback, quiet);
+    b.log.threads.last_mut().unwrap().simulated = Some("TextButton.MouseEnter(120, 80)".into());
+    let out = render_ok(&b.log);
+    let t = &out.text;
+    let at_connect = t.find(":Connect(function()").expect("connect");
+    let marker = t.find("-- simulated by the env logger, not the script: after the script went idle it fired TextButton.MouseButton1Click()").expect(t);
+    let write = t.find("writefile(\"click.txt\"").expect(t);
+    assert!(at_connect < marker && marker < write, "the simulated run shows inside its handler:\n{t}");
+    assert!(t.contains("handler never ran"), "{t}");
+    assert!(t.contains("the handler ran once, with no logged calls"), "{t}");
+    assert!(!t.contains("no logged calls inside the handler"), "{t}");
+    assert!(t.contains("Simulated input (sandbox, not the script)") && t.contains("2 handler runs"), "{t}");
+}
+
+/// Item 7: a hookfunction replacement's calls show inside the replacement,
+/// on whatever thread the hooked function ran, one run per stretch; a hook
+/// that never ran says so.
+#[test]
+fn hook_bodies_show_inside_the_hook_from_any_thread() {
+    let mut b = B::new("hooks.lua");
+    let print_fn = Value::Func { vid: 3, kind: FuncKind::Builtin, name: Some("print".into()), line: -1, params: vec![], vararg: true };
+    let hook = Value::Func { vid: 4, kind: FuncKind::Script, name: None, line: 5, params: vec![], vararg: true };
+    b.ev(1, 5, call(exec("hookfunction"), None, vec![print_fn.clone(), hook.clone()], Some(vec![print_fn.clone()])));
+    // Run 1 on the root thread.
+    b.ev(1, 9, call(builtin("print"), None, vec![s("a")], Some(vec![])));
+    b.ev(1, 6, call(exec("writefile"), None, vec![s("hooked.txt"), s("a")], None)).caller.closure = Some(4);
+    b.ev(1, 10, call(builtin("warn"), None, vec![s("between")], None));
+    // Run 2 on a spawned thread.
+    let body = func(20, None, 12, &[]);
+    b.thread(2, 1, SpawnHow::TaskSpawn, body.clone());
+    b.ev(1, 12, EventKind::Spawn { how: SpawnHow::TaskSpawn, child: 2, func: body, delay_s: None, args: vec![] });
+    b.ev(2, 13, call(builtin("print"), None, vec![s("b")], Some(vec![])));
+    b.ev(2, 6, call(exec("setclipboard"), None, vec![s("from thread 2")], None)).caller.closure = Some(4);
+    // A hook nobody triggers.
+    let warn_fn = Value::Func { vid: 5, kind: FuncKind::Builtin, name: Some("warn".into()), line: -1, params: vec![], vararg: true };
+    b.ev(1, 20, call(exec("hookfunction"), None, vec![warn_fn.clone(), func(6, None, 20, &[])], Some(vec![warn_fn])));
+    let out = render_ok(&b.log);
+    let t = &out.text;
+    let hook_line = t.find("hookfunction(print, function(").expect(t);
+    let w = t.find("writefile(\"hooked.txt\"").expect(t);
+    let c = t.find("setclipboard(\"from thread 2\")").expect(t);
+    let between = t.find("warn(\"between\")").expect(t);
+    assert!(hook_line < w && w < c && c < between, "both runs are in the hook body, before the later top-level calls:\n{t}");
+    assert!(t.contains("-- run 2"), "{t}");
+    assert!(t.contains("the hook never ran while logged"), "{t}");
 }
