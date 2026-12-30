@@ -344,6 +344,7 @@ pub fn flag_label(flag: Flag) -> &'static str {
         Flag::FileRead => "file read",
         Flag::Env => "env",
         Flag::IpGrab => "IP grabber",
+        Flag::NetworkCap => "network cap hit",
         Flag::Error => "error",
     }
 }

@@ -377,6 +377,9 @@ pub fn pump(lua: &Lua) -> mlua::Result<usize> {
                 .ok_or_else(|| err("network completion has no value"))?,
             Err(error) => json!({"error":error}),
         };
+        if super::envlog::gate() {
+            super::envlog::net_received(&result);
+        }
         if super::envlog::active() {
             super::envlog::network_result(id, &result);
         }

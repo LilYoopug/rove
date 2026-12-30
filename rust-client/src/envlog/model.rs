@@ -415,6 +415,9 @@ pub enum Flag {
     FileRead,
     Env,
     IpGrab,
+    /// A sandbox run with real network hit its request-rate or volume cap
+    /// (env.rove.wtf's abuse guard): the request was refused, not sent.
+    NetworkCap,
     Error,
 }
 

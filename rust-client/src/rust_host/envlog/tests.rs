@@ -227,6 +227,38 @@ fn h14_sandbox_network_is_answered_and_never_sent() {
 }
 
 #[test]
+fn h14b_real_network_sandbox_is_capped_and_flagged() {
+    // env.rove.wtf: the network is real, so the guard caps it. Two a minute here: the third
+    // request is refused before it is sent, the script gets an error and the run is flagged.
+    let before = super::network_calls();
+    let mut s = session();
+    let (reply, log) = run_logged_with(
+        &mut s,
+        "for i = 1, 3 do task.spawn(function() pcall(function() return game:HttpGet('http://127.0.0.1:9/' .. i) end) end) end return 1",
+        json!({"allow_network": true, "net": {"per_minute": 2, "requests": 0, "bytes": 0}}),
+        8,
+        20,
+    );
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(super::network_calls() - before, 2, "two requests go out, the third is refused: {}", dump(&log));
+    assert_eq!(super::net_use().0, 2);
+    assert!(log.flags.iter().any(|f| f.flag == Flag::NetworkCap), "{:?}", log.flags);
+}
+
+#[test]
+fn h14c_run_limit_is_thirty_minutes() {
+    let mut s = session();
+    let id = "tlimit";
+    let reply = command(&mut s, json!({"op":"execute","source":"task.wait(5) return 1","timeout_ms":100,"resume_across_frames":true,
+        "envlog":{"run": id, "script_name": "t.lua", "mode": "sandbox", "idle_seconds": 600, "max_seconds": 1800}}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    let max = super::RUN.with(|r| r.borrow().as_ref().map(|x| x.max_seconds));
+    assert_eq!(max, Some(1800));
+    let lua = s.test_lua().expect("vm");
+    super::stop(lua, "stopped");
+}
+
+#[test]
 fn h15_sandbox_files_stay_in_the_scratch_workspace() {
     let mut s = session();
     // A file in the real workspace before the run.

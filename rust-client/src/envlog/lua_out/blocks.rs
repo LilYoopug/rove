@@ -2093,7 +2093,7 @@ pub fn is_loud(f: Flag) -> bool {
     use Flag::*;
     matches!(
         f,
-        Cookie | Secret | Webhook | Exfil | RemoteCode | IpGrab | FileWrite | FileDelete | Teleport | Kick | Hook | Tamper | Purchase
+        Cookie | Secret | Webhook | Exfil | RemoteCode | IpGrab | NetworkCap | FileWrite | FileDelete | Teleport | Kick | Hook | Tamper | Purchase
             | RemoteSpam | GuiInject | Persistence | Obfuscated | DisablesGameCode
     )
 }

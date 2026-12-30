@@ -67,6 +67,8 @@ thread_local! {
     /// must not reach the network, the clipboard or the real workspace).
     /// vm -> (allow_network, the real workspace, never put back).
     static LATCHED: RefCell<HashMap<usize, (bool, Option<super::source_helpers::WorkspaceOverlay>)>> = RefCell::new(HashMap::new());
+    /// The real-network guard's counters (sandbox runs with the network on).
+    static NET: RefCell<NetUse> = RefCell::new(NetUse::default());
     /// Some VM on this thread is latched (the sinks' second load).
     static LATCH_ANY: Cell<bool> = const { Cell::new(false) };
 }
@@ -99,6 +101,8 @@ pub struct Options {
     pub detail: String,
     pub env: serde_json::Map<String, Json>,
     pub caps: Caps,
+    /// The real-network guard of a sandbox run with `allow_network`.
+    pub net: NetCaps,
 }
 
 impl Default for Options {
@@ -114,8 +118,41 @@ impl Default for Options {
             detail: "api".into(),
             env: Default::default(),
             caps: Caps::default(),
+            net: NetCaps::default(),
         }
     }
+}
+
+/// Longest run (s): env.rove.wtf runs go up to 30 minutes (owner, 30 Dec).
+pub const MAX_RUN_SECONDS: u64 = 1800;
+
+/// The abuse guard of a sandbox run whose requests really go out (env.rove.wtf: anonymous
+/// visitors, the runner's address). Requests are HTTP calls, WebSocket connects and sends; bytes
+/// are request bodies, WebSocket messages sent and HTTP reply bodies. Past a cap the request is
+/// refused (the script gets an error, nothing is sent) and the run is flagged `network_cap`.
+/// 0 turns a cap off. It holds on the VM after the run too (a thread left behind).
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(default)]
+pub struct NetCaps {
+    pub per_minute: u32,
+    pub requests: u32,
+    pub bytes: u64,
+}
+
+impl Default for NetCaps {
+    fn default() -> Self {
+        Self { per_minute: 60, requests: 1000, bytes: 25 << 20 }
+    }
+}
+
+/// A sandbox VM's real-network use (the guard's counters).
+#[derive(Default)]
+struct NetUse {
+    caps: Option<NetCaps>,
+    window: VecDeque<Instant>,
+    requests: u64,
+    bytes: u64,
+    hit: Option<&'static str>,
 }
 
 #[derive(Clone, Debug, serde::Deserialize)]
@@ -397,7 +434,7 @@ fn start_inner(lua: &Lua, function: &Function, env: &Table, source: &str, opts: 
     let now = Instant::now();
     let mut run = Run {
         vm: vm_key(lua),
-        max_seconds: opts.max_seconds.clamp(5, 600),
+        max_seconds: opts.max_seconds.clamp(5, MAX_RUN_SECONDS),
         opts,
         builder,
         secrets,
@@ -444,6 +481,10 @@ fn start_inner(lua: &Lua, function: &Function, env: &Table, source: &str, opts: 
             entry.0 = entry.0 && allow;
         });
         LATCH_ANY.with(|a| a.set(true));
+        NET.with(|n| {
+            let mut n = n.borrow_mut();
+            *n = NetUse { caps: allow.then(|| run.opts.net.clone()), ..NetUse::default() };
+        });
     }
     SANDBOX.with(|s| s.set(sandbox));
     ALLOW_NETWORK.with(|s| s.set(run.opts.allow_network));
@@ -986,10 +1027,16 @@ pub(crate) fn network_start(lua: &Lua, request: &Json) -> Option<u64> {
         // answers with fake replies, unlogged.
         return match latch {
             Some(false) if operation != "decompile" => Some(fake_job(None, request, operation)),
+            Some(true) => net_guard(request, operation, None),
             _ => None,
         };
     }
     let sandboxed = latch == Some(false) && operation != "decompile";
+    if latch == Some(true) {
+        if let Some(refused) = net_guard(request, operation, Some(state)) {
+            return Some(refused);
+        }
+    }
     let socket = request.get("id").and_then(Json::as_u64);
     let url = match (operation, socket) {
         ("send" | "close", Some(id)) => SOCKET_URLS.with(|u| u.borrow().get(&id).cloned()).unwrap_or_default(),
@@ -1039,6 +1086,85 @@ pub(crate) fn network_start(lua: &Lua, request: &Json) -> Option<u64> {
         return None;
     }
     Some(fake_job(Some(state), request, operation))
+}
+
+/// The real-network guard (NetCaps): None lets the request go; Some(job) is a refusal the script
+/// gets as an error, nothing sent. `state`: the logged call, to annotate.
+fn net_guard(request: &Json, operation: &str, state: Option<*mut mlua::ffi::lua_State>) -> Option<u64> {
+    if !matches!(operation, "http" | "connect" | "send") {
+        return None;
+    }
+    let size = request.get("BodyBase64").and_then(Json::as_str).map(|b| b.len() as u64 * 3 / 4).unwrap_or(0)
+        + ["Message", "message", "Data", "data"].iter().find_map(|k| request.get(*k).and_then(Json::as_str)).map_or(0, |m| m.len() as u64);
+    let now = Instant::now();
+    let refused = NET.with(|n| {
+        let mut n = n.borrow_mut();
+        let caps = n.caps.clone()?;
+        while n.window.front().is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(60)) {
+            n.window.pop_front();
+        }
+        let why = if caps.requests > 0 && n.requests >= caps.requests as u64 {
+            Some(format!("env log: this run's network cap is reached ({} requests); nothing was sent", caps.requests))
+        } else if caps.bytes > 0 && n.bytes + size > caps.bytes {
+            Some(format!("env log: this run's network cap is reached ({} MB); nothing was sent", caps.bytes >> 20))
+        } else if caps.per_minute > 0 && n.window.len() >= caps.per_minute as usize {
+            Some(format!("env log: too many requests ({} a minute at most); nothing was sent", caps.per_minute))
+        } else {
+            None
+        };
+        if why.is_none() {
+            n.window.push_back(now);
+            n.requests += 1;
+            n.bytes += size;
+        } else if n.hit.is_none() {
+            n.hit = Some("network_cap");
+        }
+        why
+    })?;
+    if let Some(state) = state {
+        annotate(state, Annotation::Note(refused.clone()));
+        annotate(state, Annotation::Flag(Flag::NetworkCap));
+    } else {
+        // Not a logged call (a thread the script left behind): the run is still flagged.
+        RUN.with(|r| {
+            if let Ok(mut r) = r.try_borrow_mut() {
+                if let Some(run) = r.as_mut() {
+                    if run.flagged.insert(Flag::NetworkCap) {
+                        push(json!({"type":"flag","run":run.opts.run,"flag":Flag::NetworkCap,"seq":0,"label":crate::envlog::classify::flag_label(Flag::NetworkCap)}));
+                    }
+                }
+            }
+        });
+    }
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = FAKE_BIT | (1 << 41) | (NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & ((1 << 40) - 1));
+    FAKE_JOBS.with(|j| j.borrow_mut().insert(id, json!({"error": refused})));
+    Some(id)
+}
+
+/// A real network reply on a guarded VM: its body counts toward the byte cap.
+pub(crate) fn net_received(result: &Json) {
+    if !LATCH_ANY.with(Cell::get) {
+        return;
+    }
+    let size = result.get("BodyBase64").and_then(Json::as_str).map_or(0, |b| b.len() as u64 * 3 / 4);
+    if size > 0 {
+        NET.with(|n| {
+            let mut n = n.borrow_mut();
+            if n.caps.is_some() {
+                n.bytes += size;
+            }
+        });
+    }
+}
+
+/// Test seam: the guard's counters (requests, bytes).
+#[cfg(test)]
+pub(crate) fn net_use() -> (u64, u64) {
+    NET.with(|n| {
+        let n = n.borrow();
+        (n.requests, n.bytes)
+    })
 }
 
 /// The sandbox's fake answer to a network operation; `state`: the logged
@@ -1512,11 +1638,11 @@ pub(crate) fn live_request(lua: &Lua, verb: &str, args: &Json) -> Result<Json, S
             Ok(json!({"state":"ended"}))
         }
         "extend" => {
-            let seconds = args.get("seconds").and_then(Json::as_u64).unwrap_or(60).min(600);
+            let seconds = args.get("seconds").and_then(Json::as_u64).unwrap_or(60).min(MAX_RUN_SECONDS);
             RUN.with(|r| {
                 let mut r = r.borrow_mut();
                 let x = r.as_mut().filter(|x| x.opts.run == run).ok_or_else(missing)?;
-                x.max_seconds = (x.max_seconds + seconds).min(600);
+                x.max_seconds = (x.max_seconds + seconds).min(MAX_RUN_SECONDS);
                 Ok(json!({"max_seconds":x.max_seconds}))
             })
         }
