@@ -46,6 +46,7 @@ enum RoveEnvRecOp : uint8_t
     REC_BORN,          // vals: [function]         (tid: child; extra: parent tid; token: the parent's call; aux: how)
     REC_END,           // vals: values or [message] (aux: 0 returned, 1 errored, 2 killed)
     REC_DROPPED,       // a read the dedupe dropped (kept for indices)
+    REC_COUNT,         // no vals: calls of fold slot `aux` - 1 counted, not recorded; t_us: how many
 };
 
 enum RoveEnvResult : uint32_t
@@ -77,9 +78,57 @@ struct RoveEnvRec
     uint32_t depth;
     uint32_t val0;
     uint32_t nvals;
-    uint32_t extra; // REC_BORN: the parent's tid
+    uint32_t extra; // REC_BORN: the parent's tid; REC_CALL: its fold slot + 1 (0: none)
     uint64_t t_us;
 };
+
+// Classes of the function table (keyed by closure, method-name string or
+// proto): how a call to it is handled.
+enum RoveFnClass : uint8_t
+{
+    FN_METHOD = 1,     // a quiet namecall's method name: counted
+    FN_QUIET = 2,      // a quiet closure (math.floor, ...): counted, never recorded
+    FN_ROOT = 3,       // a loaded chunk's proto: calls into it are events
+    FN_FOLD_PLAIN = 4, // rawget / rawset / ...: folded past the budget (values checked)
+    FN_FOLD_PCALL = 5, // pcall / xpcall: folded past the budget when they run a script function
+};
+
+struct RoveFnEnt
+{
+    const void* key;
+    uint64_t n;
+    uint8_t cls;
+    bool dirty;
+};
+
+// Flat open-addressing table keyed by pointer (multiply-shift hash, no div).
+struct RoveFnTab
+{
+    RoveFnEnt* v = nullptr;
+    uint32_t bits = 0;
+    uint32_t used = 0;
+    std::vector<uint32_t> dirty; // entries with n > 0 since the last drain
+};
+
+// A fold slot: one call site (proto, pc) calling one callee. After
+// `fold_after` full records the calls there are only counted (REC_COUNT),
+// except the first of each flush window (a fresh sample).
+struct RoveFold
+{
+    const void* proto;
+    const void* callee;
+    uint32_t pc;
+    uint32_t full;
+    uint64_t n;
+    uint32_t window;
+    uint8_t cls;
+    bool veto;
+    bool dirty;
+};
+
+static const uint32_t kNone = UINT32_MAX;
+static const int kSaveArgs = 8; // a counted pcall keeps this many values for its record
+static const size_t kMaxFolds = 1u << 20;
 
 static const uint32_t kMaxVals = 32;          // per record
 static const size_t kMaxRecords = 1000000;    // per flush
@@ -98,6 +147,18 @@ struct RovePending
     uint8_t kind; // the request's RoveEnvRecOp
     uint64_t t0;
     const Instruction* at; // the instruction that made it
+    uint32_t fold;         // fold slot or kNone
+    uint32_t saved;        // index in RoveThread::saved or kNone
+    bool counted;          // a folded call with no record (yet): counted when it ends
+};
+
+// What a counted pcall was called with: its record if an event happens
+// inside it (materialize). Marked by rove_envlog_markpins.
+struct RoveSaved
+{
+    TValue callee;
+    TValue args[kSaveArgs];
+    int nargs;
 };
 
 struct RoveNamecall
@@ -114,6 +175,8 @@ struct RoveThread
 {
     uint32_t tid;
     std::vector<RovePending> pending;
+    std::vector<RoveSaved> saved;
+    uint32_t ncounted = 0; // counted pendings without a record
     RoveNamecall nc;
     bool has_nc;
     bool ended = false;
@@ -121,6 +184,11 @@ struct RoveThread
     // ran (its VM_INTERRUPT yielded: the scheduler's time slice): the
     // re-dispatch is the same call, not a second one.
     bool redo = false;
+    // The host preempted the thread at this CALL (its interrupt yields
+    // before the call runs): the resume dispatches it again, and the hook
+    // already counted or recorded it.
+    const Instruction* skip_pc = nullptr;
+    int skip_ci = -1;
 };
 
 struct RoveSeen
@@ -141,9 +209,18 @@ struct RoveEnvlog
     std::vector<TValue> vals;
     std::unordered_map<lua_State*, RoveThread> threads;
     std::unordered_map<const Proto*, uint32_t> chunk_of;
-    std::unordered_set<const void*> quiet;       // closures counted, not logged
     std::unordered_set<const void*> chunk_roots; // loaded chunk protos: calls into them are events
-    std::unordered_map<const void*, uint64_t> quiet_counts;
+    RoveFnTab fns;                               // quiet closures and methods (with counts), roots, foldable callees
+    std::vector<RoveFold> folds;                 // fold slots by id
+    uint32_t* fold_idx = nullptr;                // hash -> id + 1
+    uint32_t fold_bits = 0;
+    std::vector<uint32_t> fold_dirty;
+    uint32_t fold_after = 0;                     // full records per slot before folding (0: off)
+    uint32_t min_str = 0;                        // strings at least this long are never folded (a secret may be in them)
+    uint32_t window = 1;                         // flush window (rove_envlog_clear)
+    uint64_t last_us = 0;                        // the last clock read
+    RoveThread* cur = nullptr;                   // the thread rove_envlog_op runs for
+    lua_State* cur_L = nullptr;
     LuaTable* watched[16];
     int nwatched;
     LuaTable* quiet_mt[64]; // datatype metatables: their userdata are not tracked
@@ -166,7 +243,8 @@ extern "C" bool rove_envlog_ops[256] = {};
 
 static uint64_t now_us(RoveEnvlog* E)
 {
-    return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - E->t0).count());
+    E->last_us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - E->t0).count());
+    return E->last_us;
 }
 
 static inline RoveEnvlog* envlog_of(lua_State* L)
@@ -174,6 +252,184 @@ static inline RoveEnvlog* envlog_of(lua_State* L)
     RoveEnvlog* E = L->global->rovepins;
     return (E && E->active) ? E : nullptr;
 }
+
+static inline uint64_t hash_ptr(const void* p)
+{
+    return uint64_t(uintptr_t(p)) * 0x9E3779B97F4A7C15ull;
+}
+
+static inline __attribute__((always_inline)) RoveFnEnt* fn_find(RoveFnTab* T, const void* key)
+{
+    if (!T->v)
+        return nullptr;
+    uint32_t mask = (1u << T->bits) - 1;
+    for (uint32_t i = uint32_t(hash_ptr(key) >> (64 - T->bits));; i = (i + 1) & mask)
+    {
+        RoveFnEnt* e = &T->v[i];
+        if (e->key == key)
+            return e;
+        if (!e->key)
+            return nullptr;
+    }
+}
+
+static void fn_grow(RoveFnTab* T)
+{
+    uint32_t bits = T->bits ? T->bits + 1 : 10;
+    RoveFnEnt* nv = new RoveFnEnt[size_t(1) << bits]();
+    uint32_t mask = (1u << bits) - 1;
+    T->dirty.clear();
+    if (T->v)
+    {
+        for (size_t j = 0; j < (size_t(1) << T->bits); j++)
+        {
+            RoveFnEnt& e = T->v[j];
+            if (!e.key)
+                continue;
+            uint32_t i = uint32_t(hash_ptr(e.key) >> (64 - bits));
+            while (nv[i].key)
+                i = (i + 1) & mask;
+            nv[i] = e;
+            if (e.dirty)
+                T->dirty.push_back(i);
+        }
+        delete[] T->v;
+    }
+    T->v = nv;
+    T->bits = bits;
+}
+
+// The entry for `key`, made (class `cls`) if it has none.
+static RoveFnEnt* fn_get(RoveFnTab* T, const void* key, uint8_t cls)
+{
+    if (RoveFnEnt* e = fn_find(T, key))
+        return e;
+    if (!T->v || (T->used + 1) * 2 > (1u << T->bits))
+        fn_grow(T);
+    uint32_t mask = (1u << T->bits) - 1;
+    uint32_t i = uint32_t(hash_ptr(key) >> (64 - T->bits));
+    while (T->v[i].key)
+        i = (i + 1) & mask;
+    T->v[i].key = key;
+    T->v[i].cls = cls;
+    T->v[i].n = 0;
+    T->v[i].dirty = false;
+    T->used++;
+    return &T->v[i];
+}
+
+static inline __attribute__((always_inline)) void fn_count(RoveFnTab* T, RoveFnEnt* e)
+{
+    if (!e->dirty)
+    {
+        e->dirty = true;
+        T->dirty.push_back(uint32_t(e - T->v));
+    }
+    e->n++;
+}
+
+static void fn_free(RoveFnTab* T)
+{
+    delete[] T->v;
+    T->v = nullptr;
+    T->bits = 0;
+    T->used = 0;
+    T->dirty.clear();
+}
+
+static inline uint64_t fold_hash(const void* proto, uint32_t pc, const void* callee)
+{
+    return (uint64_t(uintptr_t(proto)) * 0x9E3779B97F4A7C15ull) ^ (uint64_t(pc) * 0xC2B2AE3D27D4EB4Full) ^ (uint64_t(uintptr_t(callee)) * 0x165667B19E3779F9ull);
+}
+
+static void fold_rehash(RoveEnvlog* E, uint32_t bits)
+{
+    delete[] E->fold_idx;
+    E->fold_idx = new uint32_t[size_t(1) << bits]();
+    E->fold_bits = bits;
+    uint32_t mask = (1u << bits) - 1;
+    for (size_t id = 0; id < E->folds.size(); id++)
+    {
+        const RoveFold& f = E->folds[id];
+        uint32_t i = uint32_t(fold_hash(f.proto, f.pc, f.callee) * 0x9E3779B97F4A7C15ull >> (64 - bits));
+        while (E->fold_idx[i])
+            i = (i + 1) & mask;
+        E->fold_idx[i] = uint32_t(id + 1);
+    }
+}
+
+// The fold slot of (proto, pc, callee), made if it has none (kNone past the cap).
+static uint32_t fold_slot(RoveEnvlog* E, const void* proto, uint32_t pc, const void* callee, uint8_t cls)
+{
+    if (!E->fold_idx)
+        fold_rehash(E, 12);
+    uint64_t h = fold_hash(proto, pc, callee) * 0x9E3779B97F4A7C15ull;
+    uint32_t mask = (1u << E->fold_bits) - 1;
+    uint32_t i = uint32_t(h >> (64 - E->fold_bits));
+    for (;; i = (i + 1) & mask)
+    {
+        uint32_t id = E->fold_idx[i];
+        if (!id)
+            break;
+        const RoveFold& f = E->folds[id - 1];
+        if (f.proto == proto && f.pc == pc && f.callee == callee)
+            return id - 1;
+    }
+    if (E->folds.size() >= kMaxFolds)
+        return kNone;
+    RoveFold f;
+    f.proto = proto;
+    f.callee = callee;
+    f.pc = pc;
+    f.full = 0;
+    f.n = 0;
+    f.window = 0;
+    f.cls = cls;
+    f.veto = false;
+    f.dirty = false;
+    E->folds.push_back(f);
+    uint32_t id = uint32_t(E->folds.size() - 1);
+    if ((E->folds.size()) * 2 > (size_t(1) << E->fold_bits))
+        fold_rehash(E, E->fold_bits + 1);
+    else
+        E->fold_idx[i] = id + 1;
+    return id;
+}
+
+static inline void fold_add(RoveEnvlog* E, uint32_t id, uint64_t n)
+{
+    RoveFold& f = E->folds[id];
+    f.n += n;
+    if (!f.dirty)
+    {
+        f.dirty = true;
+        E->fold_dirty.push_back(id);
+    }
+}
+
+// The counts since the last record: one REC_COUNT per slot, in place (the
+// Rust side adds them to the slot's Repeat before what comes next).
+static void emit_counts(RoveEnvlog* E)
+{
+    for (uint32_t id : E->fold_dirty)
+    {
+        RoveFold& f = E->folds[id];
+        f.dirty = false;
+        if (!f.n)
+            continue;
+        E->recs.emplace_back();
+        RoveEnvRec* r = &E->recs.back();
+        memset(r, 0, sizeof(*r));
+        r->op = REC_COUNT;
+        r->aux = id + 1; // as REC_CALL's extra
+        r->val0 = uint32_t(E->vals.size());
+        r->t_us = f.n;
+        f.n = 0;
+    }
+    E->fold_dirty.clear();
+}
+
+static void materialize(RoveEnvlog* E, lua_State* L, RoveThread* t);
 
 static void pin(RoveEnvlog* E, global_State* g, GCObject* o)
 {
@@ -212,6 +468,15 @@ static uint32_t push_val(RoveEnvlog* E, lua_State* L, const TValue* o)
 
 static RoveEnvRec* new_rec(RoveEnvlog* E, lua_State* L, uint8_t op, uint32_t tid, const Instruction* pc)
 {
+    if (op != REC_RESULT)
+    {
+        // What was only counted came before this record; a counted pcall
+        // this event runs inside gets its record first (its body holds it).
+        if (!E->fold_dirty.empty())
+            emit_counts(E);
+        if (E->cur && E->cur->ncounted && L == E->cur_L)
+            materialize(E, L, E->cur);
+    }
     if (E->recs.size() >= kMaxRecords)
     {
         E->overflow++;
@@ -251,7 +516,7 @@ static inline void add_val(RoveEnvlog* E, lua_State* L, RoveEnvRec* r, const TVa
     r->nvals++;
 }
 
-static bool is_watched(RoveEnvlog* E, const TValue* o)
+static inline bool is_watched(RoveEnvlog* E, const TValue* o)
 {
     if (!ttistable(o))
         return false;
@@ -264,7 +529,7 @@ static bool is_watched(RoveEnvlog* E, const TValue* o)
 
 // Instances, signals, connections, Enum items, Drawing objects, executor
 // userdata: every userdata but the datatypes (Vector3, CFrame, ...).
-static bool is_tracked_ud(RoveEnvlog* E, const TValue* o)
+static inline bool is_tracked_ud(RoveEnvlog* E, const TValue* o)
 {
     if (!ttisuserdata(o))
         return false;
@@ -275,10 +540,19 @@ static bool is_tracked_ud(RoveEnvlog* E, const TValue* o)
     return true;
 }
 
-static RoveThread* thread_of(RoveEnvlog* E, lua_State* L)
+static inline RoveThread* thread_of(RoveEnvlog* E, lua_State* L)
 {
-    auto it = E->threads.find(L);
-    return it == E->threads.end() ? nullptr : &it->second;
+    (void)E;
+    return static_cast<RoveThread*>(L->roveenvthread);
+}
+
+// The saved values of the pendings from `p` on go with them.
+static inline void drop_saved(RoveThread* t, const RovePending& p)
+{
+    if (p.saved != kNone && p.saved < t->saved.size())
+        t->saved.resize(p.saved);
+    if (p.counted && t->ncounted)
+        t->ncounted--;
 }
 
 static void set_pending_bit(lua_State* L, RoveThread* t)
@@ -308,6 +582,9 @@ static void push_pending(RoveEnvlog* E, lua_State* L, RoveThread* t, uint8_t kin
     p.cl = clvalue(L->ci->func);
     p.kind = kind;
     p.t0 = now_us(E);
+    p.fold = kNone;
+    p.saved = kNone;
+    p.counted = false;
     t->pending.push_back(p);
     L->rovecalls |= ROVE_THREAD_ENVPENDING;
     L->rovependingci = p.ci;
@@ -345,6 +622,15 @@ static bool dedupe_read(RoveEnvlog* E, const RovePending& p, const RoveEnvRec& r
 
 static void close_pending(RoveEnvlog* E, lua_State* L, RoveThread* t, const RovePending& p, uint32_t status, const Instruction* pc)
 {
+    drop_saved(t, p);
+    if (p.counted)
+    {
+        // A folded call that ended with no event inside it: one more call
+        // of its slot (a fast call's fallback is the call instead).
+        if (status != RES_DROP && p.fold != kNone)
+            fold_add(E, p.fold, 1);
+        return;
+    }
     bool read = p.kind == REC_GETGLOBAL || p.kind == REC_GETIMPORT || p.kind == REC_GETKEY;
     if (status == RES_OK && read && p.rec != UINT32_MAX && p.rec < E->recs.size())
     {
@@ -407,7 +693,10 @@ static void settle(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instruction
                 // record never happened.
                 t->pending.pop_back();
                 if (p.rec != UINT32_MAX && p.rec < E->recs.size())
+                {
+                    drop_saved(t, p);
                     E->recs[p.rec].op = REC_DROPPED;
+                }
                 else
                     close_pending(E, L, t, p, RES_DROP, pc);
                 break;
@@ -528,6 +817,161 @@ static void rec_namecall(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instr
     t->nc.through_hook = false;
 }
 
+// Whether a call past its slot's budget may be only counted: nothing in its
+// values can make it an event of its own (an env table, an Instance, a
+// string long enough to hold a secret, a thread). A pcall must run one of
+// the script's own functions (its body is logged by itself).
+static bool fold_args_ok(RoveEnvlog* E, uint8_t cls, const TValue* a, const TValue* top)
+{
+    if (cls == FN_FOLD_PCALL)
+    {
+        if (a >= top || !ttisfunction(a))
+            return false;
+        Closure* f = clvalue(a);
+        if (f->isC || !(f->l.p->execflags & PEF_ROVE_ENVLOG))
+            return false;
+        if (RoveFnEnt* e = fn_find(&E->fns, f->l.p); e && e->cls == FN_ROOT)
+            return false;
+        if (top - a > kSaveArgs)
+            return false;
+        a++;
+    }
+    else if (top - a > int(kMaxVals))
+        return false;
+    for (; a < top; a++)
+    {
+        switch (ttype(a))
+        {
+        case LUA_TNIL:
+        case LUA_TBOOLEAN:
+        case LUA_TNUMBER:
+        case LUA_TVECTOR:
+        case LUA_TLIGHTUSERDATA:
+        case LUA_TFUNCTION:
+        case LUA_TBUFFER:
+            break;
+        case LUA_TSTRING:
+            if (tsvalue(a)->len >= E->min_str)
+                return false;
+            break;
+        case LUA_TTABLE:
+            if (is_watched(E, a))
+                return false;
+            break;
+        case LUA_TUSERDATA:
+            if (is_tracked_ud(E, a))
+                return false;
+            break;
+        default:
+            return false;
+        }
+    }
+    return true;
+}
+
+// A foldable callee called at pc: counts it (true: nothing else to do) or
+// says which slot its full record belongs to (*slot, kNone for none).
+// `args` are the call's arguments (from the pcall target on), `expect` and
+// `ra`/`nresults` what a pending for it waits on.
+static bool fold_call(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instruction* pc, uint8_t cls, const TValue* callee, StkId args, StkId top,
+    const Instruction* expect, StkId ra, int nresults, uint32_t* slot)
+{
+    *slot = kNone;
+    if (!E->fold_after)
+        return false;
+    Closure* cl = clvalue(L->ci->func);
+    Proto* p = cl->l.p;
+    uint32_t id = fold_slot(E, p, uint32_t(pc - p->code), gcvalue(callee), cls);
+    if (id == kNone)
+        return false;
+    RoveFold& f = E->folds[id];
+    *slot = id;
+    if (f.veto)
+        return false;
+    // Over the per-flush buffer the call is counted rather than lost.
+    bool full_buf = E->recs.size() >= kMaxRecords;
+    if (!(full_buf || (f.full > E->fold_after && f.window == E->window)) || !fold_args_ok(E, cls, args, top))
+    {
+        f.full++;
+        f.window = E->window;
+        return false;
+    }
+    if (cls != FN_FOLD_PCALL)
+    {
+        fold_add(E, id, 1);
+        return true;
+    }
+    // A pcall: it waits for its end like a recorded one (what runs inside
+    // it is inside it), with no record unless an event happens there.
+    t->saved.emplace_back();
+    RoveSaved& sv = t->saved.back();
+    sv.callee = *callee;
+    sv.nargs = int(top - args);
+    for (int i = 0; i < sv.nargs; i++)
+        sv.args[i] = args[i];
+    t->pending.emplace_back();
+    RovePending& q = t->pending.back();
+    q.at = pc;
+    q.ci = int(L->ci - L->base_ci);
+    q.expect = expect;
+    q.ra = savestack(L, ra);
+    q.nres = nresults;
+    q.token = 0;
+    q.rec = UINT32_MAX;
+    q.cl = cl;
+    q.kind = REC_CALL;
+    q.t0 = E->last_us;
+    q.fold = id;
+    q.saved = uint32_t(t->saved.size() - 1);
+    q.counted = true;
+    t->ncounted++;
+    L->rovecalls |= ROVE_THREAD_ENVPENDING;
+    L->rovependingci = q.ci;
+    return true;
+}
+
+// An event inside counted pcalls: they get their records now (outermost
+// first), as if recorded when they were called.
+static void materialize(RoveEnvlog* E, lua_State* L, RoveThread* t)
+{
+    for (RovePending& p : t->pending)
+    {
+        if (!p.counted)
+            continue;
+        p.counted = false;
+        if (p.saved == kNone || p.saved >= t->saved.size())
+            continue;
+        const RoveSaved& sv = t->saved[p.saved];
+        E->recs.emplace_back();
+        RoveEnvRec* r = &E->recs.back();
+        memset(r, 0, sizeof(*r));
+        Closure* cl = const_cast<Closure*>(p.cl);
+        Proto* pr = cl->l.p;
+        r->op = REC_CALL;
+        r->tid = t->tid;
+        r->val0 = uint32_t(E->vals.size());
+        r->opcode = LUAU_INSN_OP(*p.at);
+        r->proto = pr;
+        r->closure = cl;
+        r->pc = uint32_t(p.at - pr->code);
+        r->line = luaG_getline(pr, int(r->pc));
+        r->depth = uint32_t(p.ci);
+        r->t_us = p.t0;
+        r->extra = p.fold == kNone ? 0 : p.fold + 1;
+        pin(E, L->global, obj2gco(cl));
+        add_val(E, L, r, &sv.callee);
+        TValue method;
+        setnilvalue(&method);
+        add_val(E, L, r, &method);
+        for (int i = 0; i < sv.nargs; i++)
+            add_val(E, L, r, &sv.args[i]);
+        r->token = ++E->next_token;
+        p.token = r->token;
+        p.rec = uint32_t(E->recs.size() - 1);
+    }
+    t->ncounted = 0;
+}
+
 static void rec_call(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instruction* pc, StkId base)
 {
     Instruction insn = pc[0];
@@ -539,9 +983,10 @@ static void rec_call(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instructi
     t->has_nc = false;
     if (namecall && t->nc.quiet)
     {
-        E->quiet_counts[t->nc.method]++;
+        fn_count(&E->fns, fn_get(&E->fns, t->nc.method, FN_METHOD));
         return;
     }
+    uint32_t slot = kNone;
     if (!namecall)
     {
         if (ttisfunction(ra))
@@ -549,19 +994,33 @@ static void rec_call(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instructi
             Closure* f = clvalue(ra);
             if (f->isC)
             {
-                if (E->quiet.count(f))
+                if (RoveFnEnt* e = fn_find(&E->fns, f))
                 {
-                    E->quiet_counts[f]++;
-                    return;
+                    if (e->cls == FN_QUIET)
+                    {
+                        fn_count(&E->fns, e);
+                        return;
+                    }
+                    if (e->cls == FN_FOLD_PLAIN || e->cls == FN_FOLD_PCALL)
+                    {
+                        StkId top = nparams < 0 ? L->top : ra + 1 + nparams;
+                        if (fold_call(E, L, t, pc, e->cls, ra, ra + 1, top, pc + 1, ra, nresults, &slot))
+                            return;
+                    }
                 }
             }
-            else if ((f->l.p->execflags & PEF_ROVE_ENVLOG) && !E->chunk_roots.count(f->l.p))
-                return; // the script's own function: not an event
+            else if (f->l.p->execflags & PEF_ROVE_ENVLOG)
+            {
+                RoveFnEnt* e = fn_find(&E->fns, f->l.p);
+                if (!e || e->cls != FN_ROOT)
+                    return; // the script's own function: not an event
+            }
         }
     }
     RoveEnvRec* r = new_rec(E, L, REC_CALL, t->tid, pc);
     if (!r)
         return;
+    r->extra = slot == kNone ? 0 : slot + 1;
     if (namecall)
     {
         r->flags |= REC_F_NAMECALL;
@@ -624,10 +1083,13 @@ static void rec_fastpcall(RoveEnvlog* E, lua_State* L, RoveThread* t, const Inst
     if (ttisfunction(target))
     {
         Closure* f = clvalue(target);
-        if (f->isC && E->quiet.count(f))
+        if (f->isC)
         {
-            E->quiet_counts[f]++;
-            return;
+            if (RoveFnEnt* e = fn_find(&E->fns, f); e && e->cls == FN_QUIET)
+            {
+                fn_count(&E->fns, e);
+                return;
+            }
         }
     }
     // The fallback's GETIMPORT holds pcall/xpcall as a resolved constant.
@@ -641,9 +1103,16 @@ static void rec_fastpcall(RoveEnvlog* E, lua_State* L, RoveThread* t, const Inst
     }
     if (ttisnil(&callee))
         setclvalue(L, &callee, pfid == 0 ? L->global->builtinPcall : L->global->builtinXpcall);
+    uint32_t slot = kNone;
+    if (RoveFnEnt* e = fn_find(&E->fns, gcvalue(&callee)); e && e->cls == FN_FOLD_PCALL)
+    {
+        if (fold_call(E, L, t, pc, e->cls, &callee, ra + 1, top, call + 1, ra, nresults, &slot))
+            return;
+    }
     RoveEnvRec* r = new_rec(E, L, REC_CALL, t->tid, pc);
     if (!r)
         return;
+    r->extra = slot == kNone ? 0 : slot + 1;
     add_val(E, L, r, &callee);
     TValue method;
     setnilvalue(&method);
@@ -743,19 +1212,20 @@ static void rec_iterate(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instru
     add_val(E, L, r, table);
 }
 
-extern "C" void rove_envlog_op(lua_State* L, const Instruction* pc)
+static void __attribute__((noinline)) envlog_op_slow(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instruction* pc)
 {
-    RoveEnvlog* E = envlog_of(L);
-    if (!E)
-        return;
-    RoveThread* t = thread_of(E, L);
-    if (!t)
-        return;
+    if (t->skip_pc && t->skip_pc != pc)
+        t->skip_pc = nullptr;
+    E->cur = t;
+    E->cur_L = L;
     if (L->rovecalls & ROVE_THREAD_ENVPENDING)
         settle(E, L, t, pc);
     LuauOpcode op = LuauOpcode(LUAU_INSN_OP(*pc));
     if (!rove_envlog_ops[op])
+    {
+        E->cur = nullptr;
         return;
+    }
     Closure* cl = clvalue(L->ci->func);
     Proto* p = cl->l.p;
     StkId base = L->base;
@@ -802,6 +1272,12 @@ extern "C" void rove_envlog_op(lua_State* L, const Instruction* pc)
         rec_namecall(E, L, t, pc, p, base, true);
         break;
     case LOP_CALL:
+        if (t->skip_pc == pc && t->skip_ci == int(L->ci - L->base_ci))
+        {
+            t->skip_pc = nullptr;
+            t->redo = false;
+            break;
+        }
         if (t->redo)
         {
             t->redo = false;
@@ -826,6 +1302,115 @@ extern "C" void rove_envlog_op(lua_State* L, const Instruction* pc)
         break;
     default:
         break;
+    }
+    E->cur = nullptr;
+}
+
+static inline Proto* cl_proto(lua_State* L)
+{
+    return clvalue(L->ci->func)->l.p;
+}
+
+// Whether a table access on `o` is no event (not an env table, not an
+// Instance or other tracked userdata): what rec_getkey / rec_setkey check first.
+static inline bool plain_target(RoveEnvlog* E, const TValue* o)
+{
+    if (ttistable(o))
+        return !is_watched(E, o);
+    if (ttisuserdata(o))
+        return !is_tracked_ud(E, o);
+    return true;
+}
+
+// The hook's common cases, without its frame: a table access on the
+// script's own tables, a call of a quiet builtin or of the script's own
+// function. Returns false when the full hook must look at the op.
+static inline bool envlog_op_fast(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instruction* pc)
+{
+    Instruction insn = *pc;
+    StkId base = L->base;
+    switch (LUAU_INSN_OP(insn))
+    {
+    case LOP_GETTABLEKS:
+    case LOP_GETTABLE:
+    case LOP_GETUDATAKS:
+    case LOP_SETTABLEKS:
+    case LOP_SETTABLE:
+    case LOP_SETUDATAKS:
+        return plain_target(E, base + LUAU_INSN_B(insn));
+    case LOP_NAMECALL:
+    {
+        if (t->redo || t->skip_pc)
+            return false;
+        rec_namecall(E, L, t, pc, cl_proto(L), base, false);
+        return true;
+    }
+    case LOP_CALL:
+    {
+        if (t->redo || t->skip_pc)
+            return false;
+        StkId ra = base + LUAU_INSN_A(insn);
+        if (t->has_nc)
+        {
+            // A quiet namecall (a string's or datatype's method): counted.
+            if (!t->nc.quiet || t->nc.ci != int(L->ci - L->base_ci) || t->nc.ra != savestack(L, ra))
+                return false;
+            t->has_nc = false;
+            fn_count(&E->fns, fn_get(&E->fns, t->nc.method, FN_METHOD));
+            return true;
+        }
+        if (!ttisfunction(ra))
+            return false;
+        Closure* f = clvalue(ra);
+        if (!f->isC)
+        {
+            if (!(f->l.p->execflags & PEF_ROVE_ENVLOG))
+                return false;
+            RoveFnEnt* e = fn_find(&E->fns, f->l.p);
+            return !e || e->cls != FN_ROOT; // the script's own function: not an event
+        }
+        RoveFnEnt* e = fn_find(&E->fns, f);
+        if (e && e->cls == FN_QUIET)
+        {
+            fn_count(&E->fns, e);
+            return true;
+        }
+        return false;
+    }
+    default:
+        return false;
+    }
+}
+
+extern "C" void rove_envlog_op(lua_State* L, const Instruction* pc)
+{
+    RoveEnvlog* E = L->global->rovepins;
+    RoveThread* t = static_cast<RoveThread*>(L->roveenvthread);
+    if (!E || !E->active || !t)
+        return;
+    // A frame the hook waits on (results to take) always goes the full way.
+    bool waits = (L->rovecalls & ROVE_THREAD_ENVPENDING) && int(L->ci - L->base_ci) <= L->rovependingci;
+    if (!waits && envlog_op_fast(E, L, t, pc))
+        return;
+    envlog_op_slow(E, L, t, pc);
+}
+
+// The host preempts L (rove_mark_preempted): if its interrupt yields at a
+// CALL of the script, the resume dispatches that CALL again.
+extern "C" void rove_envlog_preempted(lua_State* L)
+{
+    RoveEnvlog* E = L->global->rovepins;
+    RoveThread* t = static_cast<RoveThread*>(L->roveenvthread);
+    if (!E || !t || !(L->rovecalls & ROVE_THREAD_ENVLOG) || L->ci == L->base_ci || !ttisfunction(L->ci->func) || clvalue(L->ci->func)->isC)
+        return;
+    const Instruction* pc = L->ci->savedpc;
+    Proto* p = clvalue(L->ci->func)->l.p;
+    if (!pc || pc <= p->code || pc > p->code + p->sizecode)
+        return;
+    if (LUAU_INSN_OP(pc[-1]) == LOP_CALL)
+    {
+        t->skip_pc = pc - 1;
+        t->skip_ci = int(L->ci - L->base_ci);
     }
 }
 
@@ -869,7 +1454,11 @@ extern "C" void rove_envlog_end(lua_State* L)
         lua_State* T = entry.first;
         T->rovecalls &= ~ROVE_THREAD_ENVBITS;
         T->singlestep = false;
+        T->roveenvthread = nullptr;
     }
+    fn_free(&E->fns);
+    delete[] E->fold_idx;
+    E->fold_idx = nullptr;
     // Every marked proto is still alive (the root ones are held in `taint`,
     // the others hang off them): the marks go with the run.
     for (auto& entry : E->chunk_of)
@@ -907,7 +1496,10 @@ extern "C" int rove_envlog_mark(lua_State* L, int idx, uint32_t chunk, int root)
     // Held for the run, so rove_envlog_end can clear the marks again.
     E->taint.push_back(obj2gco(p));
     if (root)
+    {
         E->chunk_roots.insert(p);
+        fn_get(&E->fns, p, FN_ROOT)->cls = FN_ROOT;
+    }
     return 1;
 }
 
@@ -979,8 +1571,56 @@ extern "C" void rove_envlog_quiet_fn(lua_State* L, int idx)
     const TValue* o = luaA_toobject(L, idx);
     if (!E || !o || !ttisfunction(o))
         return;
-    E->quiet.insert(clvalue(o));
+    fn_get(&E->fns, clvalue(o), FN_QUIET)->cls = FN_QUIET;
     E->taint.push_back(gcvalue(o));
+}
+
+// A closure whose calls fold past the budget (class: 1 plain, 2 pcall/xpcall).
+extern "C" void rove_envlog_fold_fn(lua_State* L, int idx, int cls)
+{
+    RoveEnvlog* E = envlog_of(L);
+    const TValue* o = luaA_toobject(L, idx);
+    if (!E || !o || !ttisfunction(o) || !clvalue(o)->isC)
+        return;
+    RoveFnEnt* e = fn_get(&E->fns, clvalue(o), FN_FOLD_PLAIN);
+    if (e->cls == FN_QUIET || e->cls == FN_ROOT)
+        return;
+    e->cls = cls == 2 ? FN_FOLD_PCALL : FN_FOLD_PLAIN;
+    E->taint.push_back(gcvalue(o));
+}
+
+// Folding: `after` full records per slot before calls are only counted (0:
+// never), strings of `min_str` bytes or more are never folded.
+extern "C" void rove_envlog_fold_config(lua_State* L, uint32_t after, uint32_t min_str)
+{
+    RoveEnvlog* E = envlog_of(L);
+    if (!E)
+        return;
+    E->fold_after = after;
+    E->min_str = min_str;
+}
+
+// The Rust side kept a call of slot `id` as an event of its own: its calls
+// are never folded again.
+extern "C" void rove_envlog_fold_veto(lua_State* L, uint32_t id)
+{
+    RoveEnvlog* E = L->global->rovepins;
+    if (E && id < E->folds.size())
+        E->folds[id].veto = true;
+}
+
+// The run ends: every counted pcall still running gets its record (the log
+// shows what was running), the counts so far are emitted.
+extern "C" void rove_envlog_materialize_all(lua_State* L)
+{
+    RoveEnvlog* E = L->global->rovepins;
+    if (!E)
+        return;
+    if (!E->fold_dirty.empty())
+        emit_counts(E);
+    for (auto& entry : E->threads)
+        if (entry.second.ncounted)
+            materialize(E, entry.first, &entry.second);
 }
 
 // Hold a GC value for the whole run (taint pins, the run's roots).
@@ -1001,6 +1641,7 @@ static uint32_t register_thread(RoveEnvlog* E, lua_State* L1)
     RoveThread& t = E->threads[L1];
     if (t.tid == 0)
         t.tid = E->next_tid++;
+    L1->roveenvthread = &t;
     return t.tid;
 }
 
@@ -1021,7 +1662,7 @@ extern "C" uint32_t rove_envlog_adopt_fn(lua_State* parent, lua_State* child, ui
     RoveEnvlog* E = envlog_of(child);
     if (!E)
         return 0;
-    bool fresh = E->threads.find(child) == E->threads.end();
+    bool fresh = thread_of(E, child) == nullptr;
     uint32_t tid = register_thread(E, child);
     child->rovecalls |= ROVE_THREAD_ENVLOG;
     child->singlestep = true;
@@ -1151,6 +1792,7 @@ extern "C" void rove_envlog_freethread(global_State* g, lua_State* L1)
     if (!E)
         return;
     E->threads.erase(L1);
+    L1->roveenvthread = nullptr;
     if (!E->ided.empty() && E->ided.erase(L1))
         E->freed.push_back(L1);
 }
@@ -1207,6 +1849,8 @@ extern "C" void rove_envlog_drain(lua_State* L, RoveEnvDrain* out)
     memset(out, 0, sizeof(*out));
     if (!E)
         return;
+    if (!E->fold_dirty.empty())
+        emit_counts(E);
     out->recs = E->recs.data();
     out->nrecs = E->recs.size();
     out->vals = E->vals.data();
@@ -1222,8 +1866,18 @@ extern "C" void rove_envlog_quiet_counts(lua_State* L, void (*fn)(const void*, u
     RoveEnvlog* E = L->global->rovepins;
     if (!E)
         return;
-    for (auto& entry : E->quiet_counts)
-        fn(entry.first, entry.second, user);
+    RoveFnTab* T = &E->fns;
+    for (uint32_t i : T->dirty)
+    {
+        if (!T->v || i >= (1u << T->bits))
+            continue;
+        RoveFnEnt& e = T->v[i];
+        e.dirty = false;
+        if (e.n)
+            fn(e.key, e.n, user);
+        e.n = 0;
+    }
+    T->dirty.clear();
 }
 
 // Pushes vals[from, from + n) onto L's stack (raw copies; each GC value is
@@ -1275,7 +1929,7 @@ extern "C" void rove_envlog_clear(lua_State* L)
     E->recs.clear();
     E->vals.clear();
     E->pins.clear();
-    E->quiet_counts.clear();
+    E->window++;
     E->reads_dropped = 0;
     E->overflow = 0;
     E->unpinned = 0;
@@ -1298,9 +1952,19 @@ extern "C" void rove_envlog_markpins(global_State* g, void (*mark)(global_State*
     for (GCObject* o : E->taint)
         mark(g, o);
     for (auto& entry : E->threads)
+    {
         if (entry.second.has_nc)
             if (iscollectable(&entry.second.nc.self))
                 mark(g, gcvalue(&entry.second.nc.self));
+        for (const RoveSaved& sv : entry.second.saved)
+        {
+            if (iscollectable(&sv.callee))
+                mark(g, gcvalue(&sv.callee));
+            for (int i = 0; i < sv.nargs; i++)
+                if (iscollectable(&sv.args[i]))
+                    mark(g, gcvalue(&sv.args[i]));
+        }
+    }
 }
 
 // Test seam: bytes the VM has allocated (H18: the hook allocates nothing).

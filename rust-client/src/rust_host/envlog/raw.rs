@@ -15,6 +15,8 @@ pub const REC_RESULT: u8 = 9;
 pub const REC_BORN: u8 = 10;
 pub const REC_END: u8 = 11;
 pub const REC_DROPPED: u8 = 12;
+/// Calls of fold slot `aux` only counted (no record): `t_us` of them.
+pub const REC_COUNT: u8 = 13;
 
 pub const RES_OK: u32 = 0;
 pub const RES_ERRORED: u32 = 1;
@@ -120,6 +122,10 @@ unsafe extern "C-unwind" {
     pub fn rove_envlog_take_freed(state: *mut lua_State, f: unsafe extern "C" fn(*const c_void, *mut c_void), user: *mut c_void);
     pub fn rove_envlog_fn_proto(state: *mut lua_State, idx: c_int) -> *const c_void;
     pub fn rove_envlog_totalbytes(state: *mut lua_State) -> usize;
+    pub fn rove_envlog_fold_fn(state: *mut lua_State, idx: c_int, cls: c_int);
+    pub fn rove_envlog_fold_config(state: *mut lua_State, after: u32, min_str: u32);
+    pub fn rove_envlog_fold_veto(state: *mut lua_State, id: u32);
+    pub fn rove_envlog_materialize_all(state: *mut lua_State);
 }
 
 /// The thread bits (lstate.h).

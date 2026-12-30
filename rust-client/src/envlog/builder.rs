@@ -21,6 +21,7 @@ pub struct EnvLogBuilder {
     side: HashMap<(u64, String), Vec<u8>>,
     side_bytes: usize,
     bumps: HashMap<String, u64>,
+    bumps_dirty: bool,
     hook_runs: HashMap<(Vid, Option<String>), HookRunCount>,
     /// After the cut: (callee display, its loudest flag) -> count.
     after_cut: HashMap<(String, Option<Flag>), u64>,
@@ -104,6 +105,7 @@ impl EnvLogBuilder {
             side: HashMap::new(),
             side_bytes: 0,
             bumps: HashMap::new(),
+            bumps_dirty: false,
             hook_runs: HashMap::new(),
             after_cut: HashMap::new(),
             remote_times: HashMap::new(),
@@ -343,12 +345,41 @@ impl EnvLogBuilder {
     /// A counted, not logged, occurrence (quiet builtins, dropped repeats).
     pub fn bump(&mut self, key: &str, flag: Option<Flag>) {
         let _ = flag;
-        *self.bumps.entry(key.to_owned()).or_default() += 1;
-        self.log.counters.quiet = {
-            let mut v: Vec<(String, u64)> = self.bumps.iter().map(|(k, n)| (k.clone(), *n)).collect();
-            v.sort();
-            v
-        };
+        self.bump_n(key, 1);
+        self.bumps_done();
+    }
+
+    /// `n` more of `key`; `bumps_done` refreshes the log's list once after a batch.
+    pub fn bump_n(&mut self, key: &str, n: u64) {
+        if n == 0 {
+            return;
+        }
+        match self.bumps.get_mut(key) {
+            Some(c) => *c += n,
+            None => {
+                self.bumps.insert(key.to_owned(), n);
+            }
+        }
+        self.bumps_dirty = true;
+    }
+
+    pub fn bumps_done(&mut self) {
+        if !std::mem::take(&mut self.bumps_dirty) {
+            return;
+        }
+        let mut v: Vec<(String, u64)> = self.bumps.iter().map(|(k, n)| (k.clone(), *n)).collect();
+        v.sort();
+        self.log.counters.quiet = v;
+    }
+
+    /// The lines with the most folded calls (the summary's busiest lines).
+    pub fn busiest(&mut self, lines: Vec<(Site, u64)>) {
+        self.log.counters.repeats = lines;
+    }
+
+    /// What was still running when the run was cut short.
+    pub fn running_at_end(&mut self, what: Option<String>) {
+        self.log.counters.running_at_end = what;
     }
 
     /// Count dropped repeated reads.

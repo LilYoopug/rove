@@ -52,6 +52,18 @@ struct PendingEv {
     /// short strings) and were converted after all: its Repeat can show
     /// the last ones and tell a counted loop (`SetAttribute("Step", i)`).
     light_args: bool,
+    /// The VM's fold slot of this call + 1 (0: none).
+    fold: u32,
+}
+
+/// A VM fold slot (one call site and callee) as the log knows it: where its
+/// counted calls go.
+struct FoldMeta {
+    site_key: Site,
+    of: EventKind,
+    tid: u32,
+    caller: Caller,
+    t_us: u64,
 }
 
 #[derive(Default)]
@@ -77,6 +89,9 @@ struct RepeatAgg {
     first: Option<EventKind>,
     counted: bool,
     step: Option<(f64, Vec<usize>)>,
+    /// Some of its calls were only counted by the VM (no values).
+    vm_counted: bool,
+    note: Option<String>,
 }
 
 #[derive(Default)]
@@ -143,6 +158,15 @@ pub(crate) struct FlushState {
     /// hookfunction runs a copy of a Luau replacement: the copy's frames are
     /// the replacement's body.
     hook_protos: HashMap<usize, Vid>,
+    /// The VM's fold slots seen folded here, by slot id.
+    fold_meta: HashMap<u32, FoldMeta>,
+    /// Counts of slots with no folded event yet (their calls are all still
+    /// running): applied when one lands.
+    fold_stash: HashMap<u32, u64>,
+    /// Orders of this flush's events that came from a fold slot.
+    fold_orders: HashMap<u64, u32>,
+    /// Folded calls per line, for the summary.
+    line_totals: HashMap<(u32, i32), u64>,
 }
 
 impl FlushState {
@@ -325,11 +349,10 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
         let _ = lua.exec_raw::<()>((), |state| raw::rove_envlog_clear(state));
     }
     for (key, n) in quiet {
-        let name = run.names.get(&key).map(|n| n.name.clone()).unwrap_or_else(|| "method".into());
-        for _ in 0..n.min(1_000_000) {
-            run.builder.bump(&name, None);
-        }
+        let name = run.names.get(&key).map(|n| n.name.as_str()).unwrap_or("method");
+        run.builder.bump_n(name, n);
     }
+    run.builder.bumps_done();
     run.builder.reads(drain.reads_dropped);
     run.builder.raw_overflow(drain.overflow);
     run.builder.unpinned(drain.unpinned);
@@ -356,6 +379,8 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
         }
     }
     let mut done: Vec<(u64, Event)> = Vec::new();
+    // VM-counted calls of fold slots: (order, slot, n).
+    let mut counts: Vec<(u64, u32, u64)> = Vec::new();
     let unpinned_ty = |raw: &RawVal| raw.unpinned_tt().map(tt_name);
     let val = |conv: &mut Conv, run: &mut Run, i: usize| -> Value {
         if let Some(ty) = raws.get(i).and_then(unpinned_ty) {
@@ -397,7 +422,8 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
         conv.reset(run);
         conv.redacted = None;
         let order = run.flush.order + index as u64 + 1;
-        let new_pending = |kind: PendKind| PendingEv { order, token: r.token, tid: r.tid, caller: caller.clone(), site, t_us: r.t_us, kind, api: None, flags: Vec::new(), notes: Vec::new(), loads: Vec::new(), redacted: false, light: false, light_args: false };
+        let fold = if r.op == raw::REC_CALL { r.extra } else { 0 };
+        let new_pending = |kind: PendKind| PendingEv { order, token: r.token, tid: r.tid, caller: caller.clone(), site, t_us: r.t_us, kind, api: None, flags: Vec::new(), notes: Vec::new(), loads: Vec::new(), redacted: false, light: false, light_args: false, fold };
         match r.op {
             raw::REC_GETGLOBAL if n >= 1 => {
                 let name = values.get(v0).and_then(str_of).unwrap_or_default();
@@ -620,6 +646,9 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
                     done.push((order, event(r, caller.clone(), EventKind::Iterate { table, entries }, &conv)));
                 }
             }
+            raw::REC_COUNT => {
+                counts.push((order, r.aux, r.t_us));
+            }
             raw::REC_RESULT => {
                 if let Some(list) = run.flush.protected.get_mut(&r.tid) {
                     if let Some(at) = list.iter().rposition(|(token, ..)| *token == r.token) {
@@ -716,12 +745,46 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
     }
     drop(conv);
     drop(world_guard);
-    done.sort_by_key(|(o, _)| *o);
+    if !done.is_sorted_by_key(|(o, _)| *o) {
+        done.sort_by_key(|(o, _)| *o);
+    }
+    let budget = run.builder.caps().site_budget as u64;
+    let mut ci = 0usize;
     for (o, ev) in done {
+        while ci < counts.len() && counts[ci].0 < o {
+            fold_count(run, counts[ci].1, counts[ci].2);
+            ci += 1;
+        }
         let light = !run.flush.light.is_empty() && run.flush.light.remove(&o);
-        submit_inner(run, ev, light);
+        let slot = if run.flush.fold_orders.is_empty() { None } else { run.flush.fold_orders.remove(&o) };
+        let Some(slot) = slot else {
+            submit_inner(run, ev, light, false);
+            continue;
+        };
+        let flagged = !ev.flags.is_empty();
+        let sample = (!run.flush.fold_meta.contains_key(&slot)).then(|| (ev.kind.clone(), ev.caller.clone(), ev.tid, ev.t_us));
+        let (site_key, folded) = submit_inner(run, ev, light, false);
+        let over = run.flush.site_counts.get(&site_key).is_some_and(|n| *n > budget);
+        if flagged || (!folded && over) {
+            // Kept on its own past the budget (a flag): the VM must not
+            // count its calls without the log seeing them.
+            unsafe {
+                let _ = lua.exec_raw::<()>((), |state| raw::rove_envlog_fold_veto(state, slot - 1));
+            }
+        } else if folded {
+            if let Some((of, caller, tid, t_us)) = sample {
+                run.flush.fold_meta.insert(slot, FoldMeta { site_key, of, tid, caller, t_us });
+                if let Some(n) = run.flush.fold_stash.remove(&slot) {
+                    fold_count(run, slot, n);
+                }
+            }
+        }
+    }
+    for &(_, slot, n) in &counts[ci..] {
+        fold_count(run, slot, n);
     }
     run.flush.light.clear();
+    run.flush.fold_orders.clear();
     if run.last_progress.elapsed().as_millis() >= 500 {
         run.last_progress = Instant::now();
         let log = run.builder.snapshot();
@@ -1145,9 +1208,21 @@ fn finish_pending(conv: &mut Conv, run: &mut Run, p: PendingEv, status: u32, res
                     }
                 }
             }
+            let order = p.order;
+            let children = run.flush.born.remove(&p.token).unwrap_or_default();
+            let how = spawn_how(&call_name);
+            let more = !p.loads.is_empty() || (how.is_some() && !children.is_empty()) || call_name == "coroutine.resume";
+            if p.fold != 0 && run.flush.fold_meta.len() < 1_000_000 {
+                run.flush.fold_orders.insert(order, p.fold);
+            }
+            if !more && call_name != "coroutine.yield" {
+                // The common case: one event, moved (no copies).
+                let kind = EventKind::Call { callee, self_, args, ret: ok.then_some(values), api };
+                done.push((order, mk(kind, flags, note, if ok { None } else { errored.or(Some("error".into())) })));
+                return;
+            }
             let kind = EventKind::Call { callee, self_, args: args.clone(), ret: ok.then(|| values.clone()), api };
             let mut ev = mk(kind, flags, note, if ok { None } else { errored.or(Some("error".into())) });
-            let order = p.order;
             done.push((order, ev.clone()));
             for mut load in p.loads {
                 if let EventKind::Load { origin, sha256, .. } = &mut load {
@@ -1160,8 +1235,6 @@ fn finish_pending(conv: &mut Conv, run: &mut Run, p: PendingEv, status: u32, res
                 done.push((order, ev.clone()));
             }
             // Spawns: the threads born during this call.
-            let children = run.flush.born.remove(&p.token).unwrap_or_default();
-            let how = spawn_how(&call_name);
             if let Some(how) = how {
                 for (child, _) in children {
                     if let Some(info) = run.flush.threads.get_mut(&child) {
@@ -1276,10 +1349,13 @@ fn event_bytes(ev: &Event) -> usize {
 
 /// Volume control (§3.3.5), then the builder.
 fn submit(run: &mut Run, ev: Event) {
-    submit_inner(run, ev, false)
+    submit_inner(run, ev, false, false);
 }
 
-fn submit_inner(run: &mut Run, ev: Event, light: bool) {
+/// Returns the event's site key and whether it was folded into a Repeat.
+/// `keep`: kept on its own whatever the budget (a call still running when
+/// the log ended).
+fn submit_inner(run: &mut Run, ev: Event, light: bool, keep: bool) -> (Site, bool) {
     // Kept one by one: what changes things outside the script (files,
     // requests, clipboard, hooks, teleports, purchases), code loads,
     // errors and thread changes. Remote calls, input and settings are
@@ -1288,7 +1364,8 @@ fn submit_inner(run: &mut Run, ev: Event, light: bool) {
         &ev.kind,
         EventKind::Call { api: Some(ApiDetail::Http { .. } | ApiDetail::File { .. } | ApiDetail::Clipboard { .. } | ApiDetail::Hook { .. } | ApiDetail::Teleport { .. } | ApiDetail::Purchase { .. }), .. }
     );
-    let exempt = ev.flags.iter().any(|f| *f <= Flag::Clipboard)
+    let exempt = keep
+        || ev.flags.iter().any(|f| *f <= Flag::Clipboard)
         || api_exempt
         || matches!(&ev.kind, EventKind::Error { .. } | EventKind::Load { .. } | EventKind::ThreadEnd { .. } | EventKind::Spawn { .. })
         || ev.caller.line < 0;
@@ -1382,7 +1459,7 @@ fn submit_inner(run: &mut Run, ev: Event, light: bool) {
         agg.caller = ev.caller;
         agg.t_us = ev.t_us;
         run.flush.agg_order += 1;
-        return;
+        return (site_key, true);
     }
     // What was folded before this event happened before it: it lands here.
     // A site that keeps landing them (the one kept call of a hot loop, a
@@ -1423,6 +1500,63 @@ fn submit_inner(run: &mut Run, ev: Event, light: bool) {
             super::push(json!({"type":"flag","run":log.run,"flag":flag,"seq":seq,"label":classify::flag_label(flag)}));
         }
     }
+    (site_key, false)
+}
+
+/// `n` calls of VM fold slot `slot` were only counted: they join the
+/// slot's Repeat, here (in their place among the events).
+fn fold_count(run: &mut Run, slot: u32, n: u64) {
+    if n == 0 {
+        return;
+    }
+    let Some(meta) = run.flush.fold_meta.get(&slot) else {
+        *run.flush.fold_stash.entry(slot).or_default() += n;
+        return;
+    };
+    let site_key = meta.site_key;
+    *run.flush.site_counts.entry(site_key).or_default() += n;
+    let (last_seq, order) = (run.flush.last_seq, run.flush.agg_order);
+    let sample = run.flush.samples.get(&site_key);
+    let agg = run.flush.repeats.entry(site_key).or_default();
+    if agg.n == 0 {
+        agg.started = order;
+        agg.first_seq = last_seq;
+    }
+    agg.n += n;
+    agg.single = None;
+    agg.counted = false;
+    agg.first = None;
+    agg.vm_counted = true;
+    if agg.of.is_none() {
+        agg.of = Some(sample.cloned().unwrap_or_else(|| meta.of.clone()));
+        agg.light = false;
+    }
+    agg.tid = meta.tid;
+    agg.caller = meta.caller.clone();
+    agg.t_us = meta.t_us;
+    run.flush.agg_order += 1;
+}
+
+fn thousands(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn callee_label(c: &Callee) -> String {
+    match c {
+        Callee::Executor { name, .. } | Callee::Builtin { name } => name.clone(),
+        Callee::Method { class, method, .. } => format!("{class}:{method}"),
+        Callee::GameFunc { name, .. } => name.clone().unwrap_or_else(|| "game function".into()),
+        Callee::ScriptFunc { name, .. } => name.clone().unwrap_or_else(|| "script function".into()),
+        Callee::Unknown { .. } => "function".into(),
+    }
 }
 
 /// How many times one site's kept events may land the open aggregates.
@@ -1437,6 +1571,9 @@ fn land_repeats(run: &mut Run) {
     repeats.sort_by_key(|(s, a)| (a.started, *s));
     for (site, agg) in repeats {
         let Some(of) = agg.of else { continue };
+        if run.flush.line_totals.len() < 100_000 || run.flush.line_totals.contains_key(&(site.chunk, site.line)) {
+            *run.flush.line_totals.entry((site.chunk, site.line)).or_default() += agg.n;
+        }
         if !agg.light && run.flush.samples.len() < 10_000 {
             run.flush.samples.insert(site, of.clone());
         }
@@ -1461,7 +1598,7 @@ fn land_repeats(run: &mut Run) {
         let first = agg.first.filter(|_| agg.counted && agg.n >= 2).map(Box::new);
         let kind = EventKind::Repeat { site, of: Box::new(of), n: agg.n, first_seq: agg.first_seq, last_seq: run.flush.last_seq, first };
         run.flush.events += 1;
-        let seq = run.builder.push(Event { seq: 0, t_us: agg.t_us, tid: agg.tid, cat: Category::Other, caller: agg.caller, kind, flags, note: None, waited_us: None, errored: None });
+        let seq = run.builder.push(Event { seq: 0, t_us: agg.t_us, tid: agg.tid, cat: Category::Other, caller: agg.caller, kind, flags, note: agg.note, waited_us: None, errored: None });
         run.flush.last_seq = seq;
     }
 }
@@ -1546,21 +1683,65 @@ fn is_remote_call(kind: &EventKind) -> bool {
         if matches!(class.as_str(), "RemoteEvent" | "UnreliableRemoteEvent" | "RemoteFunction") && matches!(method.as_str(), "FireServer" | "InvokeServer"))
 }
 
-/// Run end: what is still pending closes `never returned`, repeats land.
-pub(crate) fn finish(run: &mut Run) {
+/// Run end: what is still pending closes `still running`, repeats land. A
+/// run cut short (time limit, stop) says which loop was still going.
+pub(crate) fn finish(lua: &Lua, run: &mut Run, reason: &str) {
+    // Counts of slots that never landed a folded event (their every call
+    // was still running): counted, with no site to show them at.
+    let _ = lua;
+    for (_, n) in std::mem::take(&mut run.flush.fold_stash) {
+        run.builder.bump_n("calls past a line's budget (not shown)", n);
+    }
+    run.builder.bumps_done();
+    let cut_short = !matches!(reason, "finished" | "idle" | "error");
     let pending: Vec<(u32, PendingEv)> = run.flush.pending.drain().collect();
     let mut events: Vec<(u64, Event)> = Vec::new();
     for (_, p) in pending {
         if let PendKind::Call { callee, self_, args, .. } = p.kind {
-            let note = Some(if p.notes.is_empty() { "still waiting when the log ended".to_owned() } else { format!("{}; still waiting when the log ended", p.notes.join("; ")) });
+            let what = if cut_short { format!("still running when the log ended ({reason})") } else { "still waiting when the log ended".to_owned() };
+            let note = Some(if p.notes.is_empty() { what } else { format!("{}; {what}", p.notes.join("; ")) });
             events.push((p.order, Event { seq: 0, t_us: p.t_us, tid: p.tid, cat: Category::Other, caller: p.caller, kind: EventKind::Call { callee, self_, args, ret: None, api: p.api }, flags: p.flags, note, waited_us: None, errored: None }));
         }
     }
     events.sort_by_key(|(o, _)| *o);
+    // The loops still going: their Repeats say so, with the count so far.
+    let mut running: Vec<(u64, String)> = Vec::new();
+    if cut_short {
+        let alive = run.flush.alive.clone();
+        for (site, agg) in run.flush.repeats.iter_mut() {
+            if agg.n == 0 || agg.of.is_none() || !alive.contains(&agg.tid) {
+                continue;
+            }
+            agg.note = Some(format!("still running when the log ended ({reason}), count so far"));
+            let what = match agg.of.as_ref() {
+                Some(EventKind::Call { callee, .. }) => callee_label(callee),
+                Some(k) => k.tag().to_owned(),
+                None => String::new(),
+            };
+            running.push((agg.n, format!("L{} {what} x{}", site.line, thousands(agg.n))));
+        }
+        // The calls that never returned (outermost first).
+        for (_, e) in &events {
+            if let EventKind::Call { callee, .. } = &e.kind {
+                if running.len() < 64 {
+                    running.push((0, format!("L{} {} (never returned)", e.caller.line, callee_label(callee))));
+                }
+            }
+        }
+    }
+    running.sort_by(|a, b| b.0.cmp(&a.0));
+    if !running.is_empty() {
+        let list: Vec<String> = running.into_iter().take(6).map(|(_, s)| s).collect();
+        run.builder.running_at_end(Some(format!("{} ({reason})", list.join(", "))));
+    }
     for (_, e) in events {
-        submit(run, e);
+        submit_inner(run, e, false, true);
     }
     land_repeats(run);
+    let mut lines: Vec<(Site, u64)> = run.flush.line_totals.iter().map(|((chunk, line), n)| (Site { chunk: *chunk, line: *line, pc: 0 }, *n)).collect();
+    lines.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    lines.truncate(10);
+    run.builder.busiest(lines);
     for tid in run.flush.alive.drain().collect::<Vec<_>>() {
         run.builder.thread_end(tid, ThreadResult::StillRunning);
     }

@@ -526,6 +526,10 @@ pub struct Counters {
     pub hook_runs: Vec<HookRunCount>,
     pub raw_overflow: u64,
     pub unpinned: u64,
+    /// The run was cut short (time limit, stop) while these still ran: the
+    /// busiest open loops and the calls that never returned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_at_end: Option<String>,
 }
 
 /// The run's caps (the `envlog.caps` start option, §3.8 and §8).

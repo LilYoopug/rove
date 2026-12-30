@@ -410,6 +410,10 @@ struct lua_State
     // call the hook waits on while ROVE_THREAD_ENVPENDING is set; frames
     // deeper than it (the callee) do not step through the hook.
     int rovependingci;
+
+    // Rove env logger: this thread's entry in the run's thread set (NULL
+    // when it has none), so the per-op hook finds it without a lookup.
+    void* roveenvthread;
 };
 // clang-format on
 
