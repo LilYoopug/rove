@@ -361,6 +361,56 @@ e("s30-simulated-callbacks", "surface", "callbacks",
                 "-- L33 handler never ran", "Simulated input (sandbox, not the script)"],
   lua_not_contains=["no logged calls inside the handler"])
 
+# ---------------------------------------------------------------- owner's LT_ test (30 Dec, graded 81/100)
+# tools/lt/build.sh makes s60-s66 from tools/lt/lt-plain.luau and the VM programs. The owner's own
+# script is obfuscated; these mirror its findings. Every LT_ tag a step prints must be printed and in
+# the .lua; LT_49's handler is never fired and must say so.
+LT_RAN = ["LT_%02d" % i for i in range(1, 46) if i not in (40, 43)]
+LT_HANDLERS = ['\tprint("LT_08 click b1")', '\tprint("LT_10 activated b2"', '\tprint("LT_11 enter b3"', '\tprint("LT_13 focuslost enter")',
+               '\tprint("LT_14 key E began")', '\tprint("LT_15 key Q ended")', '\tprint("LT_16 playeradded"', '\tprint("LT_17 characteradded"',
+               '\tprint("LT_18 touched"', '\tprint("LT_19 onclientevent"', '\tprint("LT_20 triggered"', '\tprint("LT_24 rightclick from spawned")',
+               '\tprint("LT_25 once click b2")']
+LT_COMMON = dict(flags=["hook", "metatable"], event_kinds=["connect"],
+                 output_contains=LT_RAN, output_not_contains=["LT_49"],
+                 lua_contains=LT_HANDLERS + ["simulated by the env logger", "handler never ran", 'print("LT_29 inside hook"', 'print("LT_45 end")'],
+                 lua_regex=[r'^pcall\(function\([^\n]*LT_43 boom"\n(\t[^\n]*\n)*?\terror\("LT_43 boom"\)',
+                            r'^local old; old = hookmetamethod\(game, "__namecall", function\([^\n]*\n(\t[^\n]*\n)*?\tprint\("LT_29 inside hook"',
+                            r'^local screenGui = Instance\.new\("ScreenGui"\)', r'^local frame = Instance\.new\("Frame"\)',
+                            r'^local conn = \w+:Connect\(', r'^conn:Disconnect\(\)', r'^print\("LT_45 end"\)'],
+                 lua_not_regex=[r'^\t+local old\w*; old\w* = hookmetamethod', r'^\t+print\("LT_45 end"\)'],
+                 lua_not_contains=["(nil --[[ RBXScriptSignal", "R.LT_"])
+e("s60-lt-plain", "surface", "callbacks",
+  "Owner's LT_ test, plain Luau (control: passes on a334046d7). Handlers of every simulated kind (click, Activated, MouseEnter, FocusLost, InputBegan/Ended per key with a gameProcessed check, PlayerAdded, CharacterAdded, Touched, OnClientEvent, Triggered, one connected from task.spawn, a :Once), a Heartbeat connection disconnected later, __namecall/__index hooks (LT_29 prints inside the namecall hook), pcall/xpcall errors (LT_40, LT_43), a BindableEvent never fired (LT_49: 'handler never ran').",
+  **LT_COMMON)
+e("s61-lt-fnval-oneline", "surface", "callbacks",
+  "s60 on one line with every method called through its value (sig.Connect(sig, f), game.GetService(game, x)), as Luraph's VM calls them. On a334046d7 the Connect is logged as a plain call of the C function Connect (flush.rs takes only Callee::Method for Connect events), so the signal never enters run.flush.connected: no simulated input (LT_08, LT_10, LT_11, LT_13-LT_20, LT_24, LT_25 never print) and no 'handler never ran'.",
+  **LT_COMMON)
+e("s62-lt-vm", "hostile", "obfuscation",
+  "s60 compiled to a Luraph-shaped register VM (tools/lt/mkvm.py): one line, XOR-encoded constants, globals from getfenv(0), methods through their values, every script function a closure of ONE wrapper proto. On a334046d7 besides s61's misses, flush.rs hook_protos maps that shared proto to the latest hook replacement, so every closure first seen after hookmetamethod (the pcall'd functions, task bodies) is that hook: the __index hook's body holds Transparency='abc', FireClient, error('LT_40'), error('LT_43'), and the pcalls are empty (owner: R.handler_124 holds LT_43; LT_43 outside its pcall).",
+  **dict(LT_COMMON, lua_regex=LT_COMMON["lua_regex"] + [r'^local screenGui_2 = Instance\.new\("ScreenGui", hui\)', r'^\t+conn_2:Disconnect\(\)'],
+         output_contains=LT_RAN + ["LT_46 gui2", "LT_47 heartbeat2 self-disconnect", "LT_48 fullname after both hooks"]))
+e("s63-lt-vm-hooks", "hostile", "obfuscation",
+  "VM (tools/lt/prog_hooks.py): __namecall then __index hookmetamethod (same wrapper proto) back to back, a namecall that prints LT_29 inside the namecall hook, pcall(error LT_43), task.spawn (LT_50), then a ScreenGui named LT_06 + Frame and a Heartbeat connection used after a wait and disconnected. On a334046d7 the script's own main closure (also that proto, first seen running after the hook call) is aliased to the hook: the rest of the script nests inside the __namecall hook body as 'run 2/3/…', the __index hook call lands inside it, LT_29 and LT_43 sit in the __index hook, the pcall is empty, the spawned body is empty, and the Heartbeat Connect reads (nil --[[ RBXScriptSignal ]]).",
+  flags=["hook", "metatable"],
+  output_contains=["LT_01", "LT_29 inside namecall hook", "LT_30", "LT_44", "LT_50 spawned", "LT_12 heartbeat", "LT_39 gui read LT_06 Frame", "LT_42 disconnected false", "LT_45 end"],
+  lua_contains=['print("LT_50 spawned")', 'print("LT_12 heartbeat")'],
+  lua_regex=[r'^pcall\(function\([^\n]*LT_43 boom"\n(\t[^\n]*\n)*?\terror\("LT_43 boom"\)',
+             r'^local old; old = hookmetamethod\(game, "__namecall", function\([^\n]*\n(\t[^\n]*\n)*?\tprint\("LT_29 inside namecall hook"',
+             r'^local old_2; old_2 = hookmetamethod\(game, "__index"', r'^task\.spawn\(function\([^\n]*\n\tprint\("LT_50 spawned"\)',
+             r'^local screenGui = Instance\.new\("ScreenGui"\)', r'^local frame = Instance\.new\("Frame"\)',
+             r'^local conn = \w+:Connect\(', r'^conn:Disconnect\(\)', r'^print\("LT_45 end"\)'],
+  lua_not_regex=[r'^\t+local old\w*; old\w* = hookmetamethod', r'^\t+print\("LT_45 end"\)', r'^\t+\terror\("LT_43 boom"\)'],
+  lua_not_contains=["(nil --[[ RBXScriptSignal", "R.LT_"])
+e("s64-lt-idle-stop-off", "surface", "callbacks",
+  "s60 with idle_seconds 0 (env.rove.wtf's 'Stop when idle' switch off). On a334046d7 check_limits (rust_host/envlog/mod.rs) only simulates inside the idle-end branch, which idle_seconds 0 skips: the run hits its time limit with no handler fired.",
+  **dict(LT_COMMON, idle_seconds=0, max_seconds=20, end_reasons=["time_limit"]))
+e("s65-lt-busy-loop", "surface", "callbacks",
+  "s60 plus a task.spawn loop that writes an attribute every 0.5 s (a farm/ESP loop): last_event never gets idle_seconds old, so on a334046d7 the idle branch (and the simulation in it) never runs before the time limit.",
+  **dict(LT_COMMON, max_seconds=20, end_reasons=["time_limit", "idle"]))
+e("s66-lt-root-loop", "surface", "callbacks",
+  "s60 whose main thread ends in while true do task.wait(1) end: root_done stays false, so on a334046d7 the run never goes idle and never simulates.",
+  **dict(LT_COMMON, max_seconds=20, end_reasons=["time_limit", "idle"]))
+
 doc = {
   "schema": 1,
   "about": "Env logger corpus expectations (C3). Keys: tools/corpus_driver.py ENTRY_KEYS. Lists are 'must include' unless *_absent/_not_; a callee/lua string with '|' / '||' accepts any alternative. Callee names: executor/builtin canonical name or alias as used; Roblox methods as 'Class:Method' or ':Method'.",

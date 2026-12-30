@@ -50,7 +50,8 @@ ENTRY_KEYS = set("""kind group notes flags flags_absent flags_exact categories c
 callees_absent event_kinds lua_contains lua_not_contains json_contains json_not_contains
 leak_with_seam min_events max_events end_reasons cut compare_plain probes slow fake_http
 max_seconds idle_seconds detail plain_errors_ok plain_expect_error skip_plain lua_compiles
-spawns_min threads_min chunks_min json_max_bytes lua_max_bytes callees_not_errored""".split())
+spawns_min threads_min chunks_min json_max_bytes lua_max_bytes callees_not_errored
+lua_regex lua_not_regex output_contains output_not_contains""".split())
 
 TEST_COOKIE = ("_|WARNING:-DO-NOT-SHARE-THIS.--Sharing-this-will-allow-someone-to-log-in-as-you-and-"
                "to-steal-your-ROBUX-and-items.|_ROVECORPUSFAKECOOKIE0123456789ABCDEF0123456789ABCDEF"
@@ -525,6 +526,22 @@ def check_envlog(entry, res, args, global_forbidden):
     for s in entry.get("lua_not_contains", []):
         if s in lua:
             fails.append(".lua contains %r" % s)
+    # Structure checks (where a statement lands, its indent): re.M, so ^ is a line start.
+    for rx in entry.get("lua_regex", []):
+        if not re.search(rx, lua, re.M):
+            fails.append(".lua does not match %r" % rx)
+    for rx in entry.get("lua_not_regex", []):
+        m = re.search(rx, lua, re.M)
+        if m:
+            fails.append(".lua matches %r: %r" % (rx, m.group(0)[:120]))
+    # What the script printed (the runtime output, not the log): each a whole line's start.
+    out_lines = (res.get("output") or "").splitlines()
+    for s in entry.get("output_contains", []):
+        if not any(l.startswith(s) for l in out_lines):
+            fails.append("output lacks a line starting %r" % s)
+    for s in entry.get("output_not_contains", []):
+        if any(l.startswith(s) for l in out_lines):
+            fails.append("output has a line starting %r" % s)
     js = res.get("json_raw") or ""
     for s in entry.get("json_contains", []):
         if s not in js:

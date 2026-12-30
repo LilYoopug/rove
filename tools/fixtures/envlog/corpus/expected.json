@@ -1692,6 +1692,646 @@
    "kind": "surface",
    "group": "render",
    "notes": "Names the .lua uses are defined: a raw __namecall taken from getrawmetatable(game) and called (written as the metatable's field, never an unset R.fn), and a connection its own handler disconnects (declared first: `local conn; conn = ...`). The hook's call of its original is item 7 (hook bodies)."
+  },
+  "s60-lt-plain": {
+   "flags": [
+    "hook",
+    "metatable"
+   ],
+   "event_kinds": [
+    "connect"
+   ],
+   "output_contains": [
+    "LT_01",
+    "LT_02",
+    "LT_03",
+    "LT_04",
+    "LT_05",
+    "LT_06",
+    "LT_07",
+    "LT_08",
+    "LT_09",
+    "LT_10",
+    "LT_11",
+    "LT_12",
+    "LT_13",
+    "LT_14",
+    "LT_15",
+    "LT_16",
+    "LT_17",
+    "LT_18",
+    "LT_19",
+    "LT_20",
+    "LT_21",
+    "LT_22",
+    "LT_23",
+    "LT_24",
+    "LT_25",
+    "LT_26",
+    "LT_27",
+    "LT_28",
+    "LT_29",
+    "LT_30",
+    "LT_31",
+    "LT_32",
+    "LT_33",
+    "LT_34",
+    "LT_35",
+    "LT_36",
+    "LT_37",
+    "LT_38",
+    "LT_39",
+    "LT_41",
+    "LT_42",
+    "LT_44",
+    "LT_45"
+   ],
+   "output_not_contains": [
+    "LT_49"
+   ],
+   "lua_contains": [
+    "\tprint(\"LT_08 click b1\")",
+    "\tprint(\"LT_10 activated b2\"",
+    "\tprint(\"LT_11 enter b3\"",
+    "\tprint(\"LT_13 focuslost enter\")",
+    "\tprint(\"LT_14 key E began\")",
+    "\tprint(\"LT_15 key Q ended\")",
+    "\tprint(\"LT_16 playeradded\"",
+    "\tprint(\"LT_17 characteradded\"",
+    "\tprint(\"LT_18 touched\"",
+    "\tprint(\"LT_19 onclientevent\"",
+    "\tprint(\"LT_20 triggered\"",
+    "\tprint(\"LT_24 rightclick from spawned\")",
+    "\tprint(\"LT_25 once click b2\")",
+    "simulated by the env logger",
+    "handler never ran",
+    "print(\"LT_29 inside hook\"",
+    "print(\"LT_45 end\")"
+   ],
+   "lua_regex": [
+    "^pcall\\(function\\([^\\n]*LT_43 boom\"\\n(\\t[^\\n]*\\n)*?\\terror\\(\"LT_43 boom\"\\)",
+    "^local old; old = hookmetamethod\\(game, \"__namecall\", function\\([^\\n]*\\n(\\t[^\\n]*\\n)*?\\tprint\\(\"LT_29 inside hook\"",
+    "^local screenGui = Instance\\.new\\(\"ScreenGui\"\\)",
+    "^local frame = Instance\\.new\\(\"Frame\"\\)",
+    "^local conn = \\w+:Connect\\(",
+    "^conn:Disconnect\\(\\)",
+    "^print\\(\"LT_45 end\"\\)"
+   ],
+   "lua_not_regex": [
+    "^\\t+local old\\w*; old\\w* = hookmetamethod",
+    "^\\t+print\\(\"LT_45 end\"\\)"
+   ],
+   "lua_not_contains": [
+    "(nil --[[ RBXScriptSignal",
+    "R.LT_"
+   ],
+   "kind": "surface",
+   "group": "callbacks",
+   "notes": "Owner's LT_ test, plain Luau (control: passes on a334046d7). Handlers of every simulated kind (click, Activated, MouseEnter, FocusLost, InputBegan/Ended per key with a gameProcessed check, PlayerAdded, CharacterAdded, Touched, OnClientEvent, Triggered, one connected from task.spawn, a :Once), a Heartbeat connection disconnected later, __namecall/__index hooks (LT_29 prints inside the namecall hook), pcall/xpcall errors (LT_40, LT_43), a BindableEvent never fired (LT_49: 'handler never ran')."
+  },
+  "s61-lt-fnval-oneline": {
+   "flags": [
+    "hook",
+    "metatable"
+   ],
+   "event_kinds": [
+    "connect"
+   ],
+   "output_contains": [
+    "LT_01",
+    "LT_02",
+    "LT_03",
+    "LT_04",
+    "LT_05",
+    "LT_06",
+    "LT_07",
+    "LT_08",
+    "LT_09",
+    "LT_10",
+    "LT_11",
+    "LT_12",
+    "LT_13",
+    "LT_14",
+    "LT_15",
+    "LT_16",
+    "LT_17",
+    "LT_18",
+    "LT_19",
+    "LT_20",
+    "LT_21",
+    "LT_22",
+    "LT_23",
+    "LT_24",
+    "LT_25",
+    "LT_26",
+    "LT_27",
+    "LT_28",
+    "LT_29",
+    "LT_30",
+    "LT_31",
+    "LT_32",
+    "LT_33",
+    "LT_34",
+    "LT_35",
+    "LT_36",
+    "LT_37",
+    "LT_38",
+    "LT_39",
+    "LT_41",
+    "LT_42",
+    "LT_44",
+    "LT_45"
+   ],
+   "output_not_contains": [
+    "LT_49"
+   ],
+   "lua_contains": [
+    "\tprint(\"LT_08 click b1\")",
+    "\tprint(\"LT_10 activated b2\"",
+    "\tprint(\"LT_11 enter b3\"",
+    "\tprint(\"LT_13 focuslost enter\")",
+    "\tprint(\"LT_14 key E began\")",
+    "\tprint(\"LT_15 key Q ended\")",
+    "\tprint(\"LT_16 playeradded\"",
+    "\tprint(\"LT_17 characteradded\"",
+    "\tprint(\"LT_18 touched\"",
+    "\tprint(\"LT_19 onclientevent\"",
+    "\tprint(\"LT_20 triggered\"",
+    "\tprint(\"LT_24 rightclick from spawned\")",
+    "\tprint(\"LT_25 once click b2\")",
+    "simulated by the env logger",
+    "handler never ran",
+    "print(\"LT_29 inside hook\"",
+    "print(\"LT_45 end\")"
+   ],
+   "lua_regex": [
+    "^pcall\\(function\\([^\\n]*LT_43 boom\"\\n(\\t[^\\n]*\\n)*?\\terror\\(\"LT_43 boom\"\\)",
+    "^local old; old = hookmetamethod\\(game, \"__namecall\", function\\([^\\n]*\\n(\\t[^\\n]*\\n)*?\\tprint\\(\"LT_29 inside hook\"",
+    "^local screenGui = Instance\\.new\\(\"ScreenGui\"\\)",
+    "^local frame = Instance\\.new\\(\"Frame\"\\)",
+    "^local conn = \\w+:Connect\\(",
+    "^conn:Disconnect\\(\\)",
+    "^print\\(\"LT_45 end\"\\)"
+   ],
+   "lua_not_regex": [
+    "^\\t+local old\\w*; old\\w* = hookmetamethod",
+    "^\\t+print\\(\"LT_45 end\"\\)"
+   ],
+   "lua_not_contains": [
+    "(nil --[[ RBXScriptSignal",
+    "R.LT_"
+   ],
+   "kind": "surface",
+   "group": "callbacks",
+   "notes": "s60 on one line with every method called through its value (sig.Connect(sig, f), game.GetService(game, x)), as Luraph's VM calls them. On a334046d7 the Connect is logged as a plain call of the C function Connect (flush.rs takes only Callee::Method for Connect events), so the signal never enters run.flush.connected: no simulated input (LT_08, LT_10, LT_11, LT_13-LT_20, LT_24, LT_25 never print) and no 'handler never ran'."
+  },
+  "s62-lt-vm": {
+   "flags": [
+    "hook",
+    "metatable"
+   ],
+   "event_kinds": [
+    "connect"
+   ],
+   "output_contains": [
+    "LT_01",
+    "LT_02",
+    "LT_03",
+    "LT_04",
+    "LT_05",
+    "LT_06",
+    "LT_07",
+    "LT_08",
+    "LT_09",
+    "LT_10",
+    "LT_11",
+    "LT_12",
+    "LT_13",
+    "LT_14",
+    "LT_15",
+    "LT_16",
+    "LT_17",
+    "LT_18",
+    "LT_19",
+    "LT_20",
+    "LT_21",
+    "LT_22",
+    "LT_23",
+    "LT_24",
+    "LT_25",
+    "LT_26",
+    "LT_27",
+    "LT_28",
+    "LT_29",
+    "LT_30",
+    "LT_31",
+    "LT_32",
+    "LT_33",
+    "LT_34",
+    "LT_35",
+    "LT_36",
+    "LT_37",
+    "LT_38",
+    "LT_39",
+    "LT_41",
+    "LT_42",
+    "LT_44",
+    "LT_45",
+    "LT_46 gui2",
+    "LT_47 heartbeat2 self-disconnect",
+    "LT_48 fullname after both hooks"
+   ],
+   "output_not_contains": [
+    "LT_49"
+   ],
+   "lua_contains": [
+    "\tprint(\"LT_08 click b1\")",
+    "\tprint(\"LT_10 activated b2\"",
+    "\tprint(\"LT_11 enter b3\"",
+    "\tprint(\"LT_13 focuslost enter\")",
+    "\tprint(\"LT_14 key E began\")",
+    "\tprint(\"LT_15 key Q ended\")",
+    "\tprint(\"LT_16 playeradded\"",
+    "\tprint(\"LT_17 characteradded\"",
+    "\tprint(\"LT_18 touched\"",
+    "\tprint(\"LT_19 onclientevent\"",
+    "\tprint(\"LT_20 triggered\"",
+    "\tprint(\"LT_24 rightclick from spawned\")",
+    "\tprint(\"LT_25 once click b2\")",
+    "simulated by the env logger",
+    "handler never ran",
+    "print(\"LT_29 inside hook\"",
+    "print(\"LT_45 end\")"
+   ],
+   "lua_regex": [
+    "^pcall\\(function\\([^\\n]*LT_43 boom\"\\n(\\t[^\\n]*\\n)*?\\terror\\(\"LT_43 boom\"\\)",
+    "^local old; old = hookmetamethod\\(game, \"__namecall\", function\\([^\\n]*\\n(\\t[^\\n]*\\n)*?\\tprint\\(\"LT_29 inside hook\"",
+    "^local screenGui = Instance\\.new\\(\"ScreenGui\"\\)",
+    "^local frame = Instance\\.new\\(\"Frame\"\\)",
+    "^local conn = \\w+:Connect\\(",
+    "^conn:Disconnect\\(\\)",
+    "^print\\(\"LT_45 end\"\\)",
+    "^local screenGui_2 = Instance\\.new\\(\"ScreenGui\", hui\\)",
+    "^\\t+conn_2:Disconnect\\(\\)"
+   ],
+   "lua_not_regex": [
+    "^\\t+local old\\w*; old\\w* = hookmetamethod",
+    "^\\t+print\\(\"LT_45 end\"\\)"
+   ],
+   "lua_not_contains": [
+    "(nil --[[ RBXScriptSignal",
+    "R.LT_"
+   ],
+   "kind": "hostile",
+   "group": "obfuscation",
+   "notes": "s60 compiled to a Luraph-shaped register VM (tools/lt/mkvm.py): one line, XOR-encoded constants, globals from getfenv(0), methods through their values, every script function a closure of ONE wrapper proto. On a334046d7 besides s61's misses, flush.rs hook_protos maps that shared proto to the latest hook replacement, so every closure first seen after hookmetamethod (the pcall'd functions, task bodies) is that hook: the __index hook's body holds Transparency='abc', FireClient, error('LT_40'), error('LT_43'), and the pcalls are empty (owner: R.handler_124 holds LT_43; LT_43 outside its pcall)."
+  },
+  "s63-lt-vm-hooks": {
+   "flags": [
+    "hook",
+    "metatable"
+   ],
+   "output_contains": [
+    "LT_01",
+    "LT_29 inside namecall hook",
+    "LT_30",
+    "LT_44",
+    "LT_50 spawned",
+    "LT_12 heartbeat",
+    "LT_39 gui read LT_06 Frame",
+    "LT_42 disconnected false",
+    "LT_45 end"
+   ],
+   "lua_contains": [
+    "print(\"LT_50 spawned\")",
+    "print(\"LT_12 heartbeat\")"
+   ],
+   "lua_regex": [
+    "^pcall\\(function\\([^\\n]*LT_43 boom\"\\n(\\t[^\\n]*\\n)*?\\terror\\(\"LT_43 boom\"\\)",
+    "^local old; old = hookmetamethod\\(game, \"__namecall\", function\\([^\\n]*\\n(\\t[^\\n]*\\n)*?\\tprint\\(\"LT_29 inside namecall hook\"",
+    "^local old_2; old_2 = hookmetamethod\\(game, \"__index\"",
+    "^task\\.spawn\\(function\\([^\\n]*\\n\\tprint\\(\"LT_50 spawned\"\\)",
+    "^local screenGui = Instance\\.new\\(\"ScreenGui\"\\)",
+    "^local frame = Instance\\.new\\(\"Frame\"\\)",
+    "^local conn = \\w+:Connect\\(",
+    "^conn:Disconnect\\(\\)",
+    "^print\\(\"LT_45 end\"\\)"
+   ],
+   "lua_not_regex": [
+    "^\\t+local old\\w*; old\\w* = hookmetamethod",
+    "^\\t+print\\(\"LT_45 end\"\\)",
+    "^\\t+\\terror\\(\"LT_43 boom\"\\)"
+   ],
+   "lua_not_contains": [
+    "(nil --[[ RBXScriptSignal",
+    "R.LT_"
+   ],
+   "kind": "hostile",
+   "group": "obfuscation",
+   "notes": "VM (tools/lt/prog_hooks.py): __namecall then __index hookmetamethod (same wrapper proto) back to back, a namecall that prints LT_29 inside the namecall hook, pcall(error LT_43), task.spawn (LT_50), then a ScreenGui named LT_06 + Frame and a Heartbeat connection used after a wait and disconnected. On a334046d7 the script's own main closure (also that proto, first seen running after the hook call) is aliased to the hook: the rest of the script nests inside the __namecall hook body as 'run 2/3/\u2026', the __index hook call lands inside it, LT_29 and LT_43 sit in the __index hook, the pcall is empty, the spawned body is empty, and the Heartbeat Connect reads (nil --[[ RBXScriptSignal ]])."
+  },
+  "s64-lt-idle-stop-off": {
+   "flags": [
+    "hook",
+    "metatable"
+   ],
+   "event_kinds": [
+    "connect"
+   ],
+   "output_contains": [
+    "LT_01",
+    "LT_02",
+    "LT_03",
+    "LT_04",
+    "LT_05",
+    "LT_06",
+    "LT_07",
+    "LT_08",
+    "LT_09",
+    "LT_10",
+    "LT_11",
+    "LT_12",
+    "LT_13",
+    "LT_14",
+    "LT_15",
+    "LT_16",
+    "LT_17",
+    "LT_18",
+    "LT_19",
+    "LT_20",
+    "LT_21",
+    "LT_22",
+    "LT_23",
+    "LT_24",
+    "LT_25",
+    "LT_26",
+    "LT_27",
+    "LT_28",
+    "LT_29",
+    "LT_30",
+    "LT_31",
+    "LT_32",
+    "LT_33",
+    "LT_34",
+    "LT_35",
+    "LT_36",
+    "LT_37",
+    "LT_38",
+    "LT_39",
+    "LT_41",
+    "LT_42",
+    "LT_44",
+    "LT_45"
+   ],
+   "output_not_contains": [
+    "LT_49"
+   ],
+   "lua_contains": [
+    "\tprint(\"LT_08 click b1\")",
+    "\tprint(\"LT_10 activated b2\"",
+    "\tprint(\"LT_11 enter b3\"",
+    "\tprint(\"LT_13 focuslost enter\")",
+    "\tprint(\"LT_14 key E began\")",
+    "\tprint(\"LT_15 key Q ended\")",
+    "\tprint(\"LT_16 playeradded\"",
+    "\tprint(\"LT_17 characteradded\"",
+    "\tprint(\"LT_18 touched\"",
+    "\tprint(\"LT_19 onclientevent\"",
+    "\tprint(\"LT_20 triggered\"",
+    "\tprint(\"LT_24 rightclick from spawned\")",
+    "\tprint(\"LT_25 once click b2\")",
+    "simulated by the env logger",
+    "handler never ran",
+    "print(\"LT_29 inside hook\"",
+    "print(\"LT_45 end\")"
+   ],
+   "lua_regex": [
+    "^pcall\\(function\\([^\\n]*LT_43 boom\"\\n(\\t[^\\n]*\\n)*?\\terror\\(\"LT_43 boom\"\\)",
+    "^local old; old = hookmetamethod\\(game, \"__namecall\", function\\([^\\n]*\\n(\\t[^\\n]*\\n)*?\\tprint\\(\"LT_29 inside hook\"",
+    "^local screenGui = Instance\\.new\\(\"ScreenGui\"\\)",
+    "^local frame = Instance\\.new\\(\"Frame\"\\)",
+    "^local conn = \\w+:Connect\\(",
+    "^conn:Disconnect\\(\\)",
+    "^print\\(\"LT_45 end\"\\)"
+   ],
+   "lua_not_regex": [
+    "^\\t+local old\\w*; old\\w* = hookmetamethod",
+    "^\\t+print\\(\"LT_45 end\"\\)"
+   ],
+   "lua_not_contains": [
+    "(nil --[[ RBXScriptSignal",
+    "R.LT_"
+   ],
+   "idle_seconds": 0,
+   "max_seconds": 20,
+   "end_reasons": [
+    "time_limit"
+   ],
+   "kind": "surface",
+   "group": "callbacks",
+   "notes": "s60 with idle_seconds 0 (env.rove.wtf's 'Stop when idle' switch off). On a334046d7 check_limits (rust_host/envlog/mod.rs) only simulates inside the idle-end branch, which idle_seconds 0 skips: the run hits its time limit with no handler fired."
+  },
+  "s65-lt-busy-loop": {
+   "flags": [
+    "hook",
+    "metatable"
+   ],
+   "event_kinds": [
+    "connect"
+   ],
+   "output_contains": [
+    "LT_01",
+    "LT_02",
+    "LT_03",
+    "LT_04",
+    "LT_05",
+    "LT_06",
+    "LT_07",
+    "LT_08",
+    "LT_09",
+    "LT_10",
+    "LT_11",
+    "LT_12",
+    "LT_13",
+    "LT_14",
+    "LT_15",
+    "LT_16",
+    "LT_17",
+    "LT_18",
+    "LT_19",
+    "LT_20",
+    "LT_21",
+    "LT_22",
+    "LT_23",
+    "LT_24",
+    "LT_25",
+    "LT_26",
+    "LT_27",
+    "LT_28",
+    "LT_29",
+    "LT_30",
+    "LT_31",
+    "LT_32",
+    "LT_33",
+    "LT_34",
+    "LT_35",
+    "LT_36",
+    "LT_37",
+    "LT_38",
+    "LT_39",
+    "LT_41",
+    "LT_42",
+    "LT_44",
+    "LT_45"
+   ],
+   "output_not_contains": [
+    "LT_49"
+   ],
+   "lua_contains": [
+    "\tprint(\"LT_08 click b1\")",
+    "\tprint(\"LT_10 activated b2\"",
+    "\tprint(\"LT_11 enter b3\"",
+    "\tprint(\"LT_13 focuslost enter\")",
+    "\tprint(\"LT_14 key E began\")",
+    "\tprint(\"LT_15 key Q ended\")",
+    "\tprint(\"LT_16 playeradded\"",
+    "\tprint(\"LT_17 characteradded\"",
+    "\tprint(\"LT_18 touched\"",
+    "\tprint(\"LT_19 onclientevent\"",
+    "\tprint(\"LT_20 triggered\"",
+    "\tprint(\"LT_24 rightclick from spawned\")",
+    "\tprint(\"LT_25 once click b2\")",
+    "simulated by the env logger",
+    "handler never ran",
+    "print(\"LT_29 inside hook\"",
+    "print(\"LT_45 end\")"
+   ],
+   "lua_regex": [
+    "^pcall\\(function\\([^\\n]*LT_43 boom\"\\n(\\t[^\\n]*\\n)*?\\terror\\(\"LT_43 boom\"\\)",
+    "^local old; old = hookmetamethod\\(game, \"__namecall\", function\\([^\\n]*\\n(\\t[^\\n]*\\n)*?\\tprint\\(\"LT_29 inside hook\"",
+    "^local screenGui = Instance\\.new\\(\"ScreenGui\"\\)",
+    "^local frame = Instance\\.new\\(\"Frame\"\\)",
+    "^local conn = \\w+:Connect\\(",
+    "^conn:Disconnect\\(\\)",
+    "^print\\(\"LT_45 end\"\\)"
+   ],
+   "lua_not_regex": [
+    "^\\t+local old\\w*; old\\w* = hookmetamethod",
+    "^\\t+print\\(\"LT_45 end\"\\)"
+   ],
+   "lua_not_contains": [
+    "(nil --[[ RBXScriptSignal",
+    "R.LT_"
+   ],
+   "max_seconds": 20,
+   "end_reasons": [
+    "time_limit",
+    "idle"
+   ],
+   "kind": "surface",
+   "group": "callbacks",
+   "notes": "s60 plus a task.spawn loop that writes an attribute every 0.5 s (a farm/ESP loop): last_event never gets idle_seconds old, so on a334046d7 the idle branch (and the simulation in it) never runs before the time limit."
+  },
+  "s66-lt-root-loop": {
+   "flags": [
+    "hook",
+    "metatable"
+   ],
+   "event_kinds": [
+    "connect"
+   ],
+   "output_contains": [
+    "LT_01",
+    "LT_02",
+    "LT_03",
+    "LT_04",
+    "LT_05",
+    "LT_06",
+    "LT_07",
+    "LT_08",
+    "LT_09",
+    "LT_10",
+    "LT_11",
+    "LT_12",
+    "LT_13",
+    "LT_14",
+    "LT_15",
+    "LT_16",
+    "LT_17",
+    "LT_18",
+    "LT_19",
+    "LT_20",
+    "LT_21",
+    "LT_22",
+    "LT_23",
+    "LT_24",
+    "LT_25",
+    "LT_26",
+    "LT_27",
+    "LT_28",
+    "LT_29",
+    "LT_30",
+    "LT_31",
+    "LT_32",
+    "LT_33",
+    "LT_34",
+    "LT_35",
+    "LT_36",
+    "LT_37",
+    "LT_38",
+    "LT_39",
+    "LT_41",
+    "LT_42",
+    "LT_44",
+    "LT_45"
+   ],
+   "output_not_contains": [
+    "LT_49"
+   ],
+   "lua_contains": [
+    "\tprint(\"LT_08 click b1\")",
+    "\tprint(\"LT_10 activated b2\"",
+    "\tprint(\"LT_11 enter b3\"",
+    "\tprint(\"LT_13 focuslost enter\")",
+    "\tprint(\"LT_14 key E began\")",
+    "\tprint(\"LT_15 key Q ended\")",
+    "\tprint(\"LT_16 playeradded\"",
+    "\tprint(\"LT_17 characteradded\"",
+    "\tprint(\"LT_18 touched\"",
+    "\tprint(\"LT_19 onclientevent\"",
+    "\tprint(\"LT_20 triggered\"",
+    "\tprint(\"LT_24 rightclick from spawned\")",
+    "\tprint(\"LT_25 once click b2\")",
+    "simulated by the env logger",
+    "handler never ran",
+    "print(\"LT_29 inside hook\"",
+    "print(\"LT_45 end\")"
+   ],
+   "lua_regex": [
+    "^pcall\\(function\\([^\\n]*LT_43 boom\"\\n(\\t[^\\n]*\\n)*?\\terror\\(\"LT_43 boom\"\\)",
+    "^local old; old = hookmetamethod\\(game, \"__namecall\", function\\([^\\n]*\\n(\\t[^\\n]*\\n)*?\\tprint\\(\"LT_29 inside hook\"",
+    "^local screenGui = Instance\\.new\\(\"ScreenGui\"\\)",
+    "^local frame = Instance\\.new\\(\"Frame\"\\)",
+    "^local conn = \\w+:Connect\\(",
+    "^conn:Disconnect\\(\\)",
+    "^print\\(\"LT_45 end\"\\)"
+   ],
+   "lua_not_regex": [
+    "^\\t+local old\\w*; old\\w* = hookmetamethod",
+    "^\\t+print\\(\"LT_45 end\"\\)"
+   ],
+   "lua_not_contains": [
+    "(nil --[[ RBXScriptSignal",
+    "R.LT_"
+   ],
+   "max_seconds": 20,
+   "end_reasons": [
+    "time_limit",
+    "idle"
+   ],
+   "kind": "surface",
+   "group": "callbacks",
+   "notes": "s60 whose main thread ends in while true do task.wait(1) end: root_done stays false, so on a334046d7 the run never goes idle and never simulates."
   }
  }
 }
