@@ -1258,8 +1258,7 @@ impl<'a> Renderer<'a> {
     /// `game:GetService("Players")`.
     fn method_by_value<'v>(&self, callee: &'v Callee, args: &[Value]) -> Option<&'v str> {
         let Callee::Builtin { name } = callee else { return None };
-        let receiver = matches!(args.first(), Some(Value::Instance { .. } | Value::Signal { .. } | Value::Userdata { .. }));
-        (receiver && is_ident(name) && !self.known_global(name)).then_some(name.as_str())
+        (method_receiver(args.first(), name) && is_ident(name) && !self.known_global(name)).then_some(name.as_str())
     }
 
     /// `pcall(game.GetService, game, "X")`: a method's function value handed
@@ -1272,7 +1271,7 @@ impl<'a> Renderer<'a> {
             _ => return None,
         };
         let Some(Value::Func { kind: FuncKind::C | FuncKind::Builtin, name: Some(m), .. }) = args.first() else { return None };
-        if !is_ident(m) || self.known_global(m) || !matches!(args.get(recv_at), Some(Value::Instance { .. } | Value::Signal { .. } | Value::Userdata { .. })) {
+        if !is_ident(m) || self.known_global(m) || !method_receiver(args.get(recv_at), m) {
             return None;
         }
         let m = m.clone();
@@ -2540,3 +2539,16 @@ fn ty_is_signal(v: &Value) -> bool {
 pub fn global_path(n: &str) -> bool {
     !n.is_empty() && n.len() <= 80 && n.split('.').all(literal::is_ident)
 }
+
+/// Whether `v` can be the object of a method named `name`: an instance,
+/// signal, connection or userdata; or a datatype value (CFrame:Lerp,
+/// Vector3:Dot) when the name is a method's (PascalCase), not a
+/// constructor's (`Path2DControlPoint.new(udim2)` is no method call).
+fn method_receiver(v: Option<&Value>, name: &str) -> bool {
+    match v {
+        Some(Value::Instance { .. } | Value::Signal { .. } | Value::Userdata { .. } | Value::Conn { .. }) => true,
+        Some(Value::Dt { .. }) => name.starts_with(|c: char| c.is_ascii_uppercase()) && name != "Angles",
+        _ => false,
+    }
+}
+

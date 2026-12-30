@@ -1388,3 +1388,20 @@ fn a_function_pcalled_three_times_is_three_runs() {
     assert_eq!(t.matches("error(\"deep\")").count(), 1, "{t}");
     assert!(t.contains("(ran 2 more times with the same calls)"), "{t}");
 }
+
+/// Item 8 (merge review): datatype methods called through their function
+/// value (an obfuscator's VM: Lerp(cf, cf2, 0.5)) read as method calls; a
+/// constructor handed a datatype (Path2DControlPoint.new(udim2)) does not.
+#[test]
+fn datatype_methods_called_through_their_value_read_as_method_calls() {
+    let mut b = B::new("dt.lua");
+    let cf = Value::Dt { ty: "CFrame".into(), nums: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], text: None, parts: vec![] };
+    let u = Value::Dt { ty: "UDim2".into(), nums: vec![0.5, 1.0, 0.5, 2.0], text: None, parts: vec![] };
+    b.ev(1, 2, call(builtin("Lerp"), None, vec![cf.clone(), cf.clone(), n(0.5)], None));
+    b.ev(1, 3, call(builtin("new"), None, vec![u], None));
+    let out = render_ok(&b.log);
+    let t = &out.text;
+    assert!(t.contains(":Lerp(CFrame.new("), "{t}");
+    assert!(!t.contains("C function Lerp"), "{t}");
+    assert!(t.contains("C function new"), "{t}");
+}
