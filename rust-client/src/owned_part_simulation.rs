@@ -3485,6 +3485,27 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn a_server_made_mesh_part_without_custom_physics_weighs_its_material() {
+        // A cast bobber: a MeshPart a server script made, whose creation
+        // carries only the fields it changed (no CustomPhysicalProperties).
+        let store = created(json!([
+            {"id":"ws","class_name":"Workspace","received_creation_complete":true,"properties":{}},
+            {"id":"svc","class_name":"MaterialService","properties":{}},
+            {"id":"1:7","class_name":"MeshPart","parent":"ws","received_creation_complete":true,"properties":{
+                "Material":512,"size":{"$vector3":[0.5,0.5,0.5]},"InitialSize":{"$vector3":[0.5,0.5,0.5]}}},
+            {"id":"1:8","class_name":"MeshPart","parent":"ws","properties":{"Material":512}}
+        ]));
+        let view = store.view();
+        {
+            let scene = Scene::build(&view,&HashMap::new());
+            let mass = scene.body_mass(&view,"1:7",[0.5;3]).unwrap();
+            assert!((mass-0.35*0.125).abs()<1e-6,"{mass}"); // Wood: 0.35
+            // Without a complete creation the default is not known.
+            assert!(scene.body_mass(&view,"1:8",[0.5;3]).is_err());
+        }
+    }
+
+    #[test]
     fn owned_box_mass_tracks_density_and_size_revisions() {
         let mut store = created(json!([
             {"id":"p","class_name":"Part","received_creation_complete":true,"properties":{
