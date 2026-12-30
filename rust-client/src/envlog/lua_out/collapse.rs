@@ -5,30 +5,478 @@
 use super::blocks::Stmt;
 use crate::envlog::model::{EventKind, Value};
 
-/// A simple statement waiting to see whether the next one repeats it.
-pub struct Pending {
+/// One simple statement (no binding, no body) waiting to see whether the
+/// next ones repeat it.
+#[derive(Clone, Debug)]
+pub struct Item {
     pub code: String,
+    /// The comment as it would be shown alone.
     pub comment: String,
     pub seq: u64,
-    pub n: u64,
-    /// The statements differ in one integer literal that steps by a fixed
-    /// amount: (byte range of it in `code`, first, step, last).
-    pub step: Option<(std::ops::Range<usize>, i64, i64, i64)>,
 }
 
-/// Integer literals of `code` outside strings and names: (range, value).
-fn int_literals(code: &str) -> Vec<(std::ops::Range<usize>, i64)> {
+/// Lines to write for one statement: (text, extra indent, seq of the line).
+#[derive(Debug, Default)]
+pub struct Emit {
+    pub lines: Vec<(String, usize, Option<u64>)>,
+    pub seq: u64,
+}
+
+/// The longest loop body that folds (statements per turn).
+const MAX_PERIOD: usize = 4;
+
+/// An integer literal of a statement that may be a loop's counter.
+#[derive(Clone, Debug, PartialEq)]
+struct Slot {
+    range: std::ops::Range<usize>,
+    v: i64,
+    /// Inside a string literal: (its opening quote's index, its closing quote's index).
+    in_str: Option<(usize, usize)>,
+}
+
+/// A statement split at its integer literals, and the comment without its
+/// measured wait (`waited 16 ms` differs run to run; it does not stop a fold).
+#[derive(Clone, Debug)]
+struct Tmpl {
+    item: Item,
+    segs: Vec<String>,
+    slots: Vec<Slot>,
+    base: String,
+    /// Where the wait was in `comment`: (byte index in `base`, separator).
+    wait_at: Option<(usize, &'static str)>,
+    waited: Option<u64>,
+}
+
+impl Tmpl {
+    fn new(item: Item) -> Self {
+        let slots = slots_of(&item.code);
+        let mut segs = Vec::with_capacity(slots.len() + 1);
+        let mut at = 0;
+        for s in &slots {
+            segs.push(item.code[at..s.range.start].to_string());
+            at = s.range.end;
+        }
+        segs.push(item.code[at..].to_string());
+        let (base, wait_at, waited) = split_waited(&item.comment);
+        Tmpl { item, segs, slots, base, wait_at, waited }
+    }
+
+    /// Per slot, how far `next` is from `self`; None if they are not the
+    /// same statement.
+    fn diff(&self, next: &Tmpl) -> Option<Vec<i64>> {
+        if self.segs != next.segs || self.base != next.base || self.slots.len() != next.slots.len() {
+            return None;
+        }
+        Some(self.slots.iter().zip(&next.slots).map(|(a, b)| b.v - a.v).collect())
+    }
+}
+
+/// The step shared by every slot that moves (0: identical), and which move.
+fn common_step(diffs: &[Vec<i64>]) -> Option<(i64, Vec<Vec<bool>>)> {
+    let mut step = 0;
+    for d in diffs.iter().flatten() {
+        if *d != 0 {
+            if step != 0 && step != *d {
+                return None;
+            }
+            step = *d;
+        }
+    }
+    Some((step, diffs.iter().map(|d| d.iter().map(|x| *x != 0).collect()).collect()))
+}
+
+#[derive(Debug)]
+struct Loop {
+    /// The first turn.
+    body: Vec<Tmpl>,
+    moving: Vec<Vec<bool>>,
+    step: i64,
+    /// Complete turns.
+    n: u64,
+    /// The matched statements of the next turn.
+    part: Vec<Tmpl>,
+    /// The second turn, as it was (shown as is if the loop stops there).
+    second: Vec<Tmpl>,
+    /// Per statement of the body: the shortest and longest wait.
+    waits: Vec<Option<(u64, u64)>>,
+}
+
+impl Loop {
+    fn accepts(&self, t: &Tmpl) -> bool {
+        let j = self.part.len();
+        let b = &self.body[j];
+        let Some(d) = b.diff(t) else { return false };
+        let turn = self.n as i64;
+        d.iter().zip(&self.moving[j]).all(|(d, m)| if *m { self.step.checked_mul(turn) == Some(*d) } else { *d == 0 })
+            && t.slots.iter().all(|s| s.in_str.is_none() || s.v.abs() < 100_000_000_000_000)
+    }
+
+    fn note_wait(&mut self, j: usize, w: Option<u64>) {
+        if let Some(w) = w {
+            let e = self.waits[j].get_or_insert((w, w));
+            e.0 = e.0.min(w);
+            e.1 = e.1.max(w);
+        }
+    }
+}
+
+/// Folds runs of simple statements into `for` loops, one block at a time:
+/// the same statement again and again (`for _ = 1, N do … end`), one whose
+/// numbers count (`for i = 1, 300 do part:SetAttribute("Step", i) end`, the
+/// digits of a string too: `"P" .. i`), and short runs of up to
+/// `MAX_PERIOD` statements that repeat together (`part.Name = "P" .. i;
+/// task.wait(0.1)`). A measured wait never stops a fold: the loop shows the
+/// shortest and longest.
+#[derive(Debug, Default)]
+pub struct Fold {
+    buf: Vec<Tmpl>,
+    lp: Option<Loop>,
+}
+
+impl Fold {
+    pub fn is_empty(&self) -> bool {
+        self.buf.is_empty() && self.lp.is_none()
+    }
+
+    pub fn push(&mut self, item: Item, out: &mut Vec<Emit>) {
+        self.push_t(Tmpl::new(item), out);
+    }
+
+    fn push_t(&mut self, t: Tmpl, out: &mut Vec<Emit>) {
+        if let Some(lp) = self.lp.as_mut() {
+            if lp.accepts(&t) {
+                let j = lp.part.len();
+                lp.note_wait(j, t.waited);
+                lp.part.push(t);
+                if lp.part.len() == lp.body.len() {
+                    lp.part.clear();
+                    lp.n += 1;
+                    lp.second.clear();
+                }
+                return;
+            }
+            let lp = self.lp.take().unwrap();
+            let rest = emit_loop(lp, out);
+            for r in rest {
+                self.push_t(r, out);
+            }
+            self.push_t(t, out);
+            return;
+        }
+        self.buf.push(t);
+        // The shortest run that repeats twice at the end of the buffer.
+        let len = self.buf.len();
+        for k in 1..=MAX_PERIOD.min(len / 2) {
+            let (a, b) = (&self.buf[len - 2 * k..len - k], &self.buf[len - k..]);
+            let Some(diffs) = a.iter().zip(b).map(|(x, y)| x.diff(y)).collect::<Option<Vec<_>>>() else { continue };
+            let Some((step, moving)) = common_step(&diffs) else { continue };
+            let strings_ok = b.iter().all(|t| t.slots.iter().all(|s| s.in_str.is_none() || s.v.abs() < 100_000_000_000_000));
+            if !strings_ok || (k > 1 && step == 0 && a.iter().zip(a.iter().skip(1)).all(|(x, y)| x.diff(y).is_some_and(|d| d.iter().all(|v| *v == 0)))) {
+                continue;
+            }
+            let mut tail: Vec<Tmpl> = self.buf.drain(len - 2 * k..).collect();
+            for t in std::mem::take(&mut self.buf) {
+                out.push(flat(t));
+            }
+            let second: Vec<Tmpl> = tail.split_off(k);
+            let mut lp = Loop { body: tail, moving, step, n: 2, part: Vec::new(), second: Vec::new(), waits: vec![None; k] };
+            for j in 0..k {
+                let w = lp.body[j].waited;
+                lp.note_wait(j, w);
+                lp.note_wait(j, second[j].waited);
+            }
+            lp.second = second;
+            self.lp = Some(lp);
+            return;
+        }
+        if self.buf.len() > 2 * MAX_PERIOD {
+            let t = self.buf.remove(0);
+            out.push(flat(t));
+        }
+    }
+
+    /// A counted run that arrives as one (a Repeat whose first and last
+    /// turns are known): it joins the loop it continues, else it starts one.
+    /// false: the two are not one counted loop (nothing was done).
+    pub fn push_run(&mut self, first: Item, last: Item, n: u64, out: &mut Vec<Emit>) -> bool {
+        if n < 2 {
+            return false;
+        }
+        let (f, l) = (Tmpl::new(first), Tmpl::new(last));
+        let Some(d) = f.diff(&l) else { return false };
+        let Some((total, moving)) = common_step(&[d]) else { return false };
+        if total % (n as i64 - 1) != 0 {
+            return false;
+        }
+        let step = total / (n as i64 - 1);
+        if !l.slots.iter().all(|s| s.in_str.is_none() || s.v.abs() < 100_000_000_000_000) {
+            return false;
+        }
+        // Continues the loop before it: same statement, same step, next value.
+        if let Some(lp) = self.lp.as_mut() {
+            if lp.body.len() == 1 && lp.part.is_empty() && lp.accepts(&f) && lp.step == step && lp.moving[0] == moving[0] {
+                lp.note_wait(0, f.waited);
+                lp.note_wait(0, l.waited);
+                lp.n += n;
+                return true;
+            }
+        }
+        // Or the statement just before it, the loop's first turn.
+        if self.lp.is_none() {
+            if let Some(prev) = self.buf.last() {
+                if let Some(pd) = prev.diff(&f) {
+                    if pd.iter().zip(&moving[0]).all(|(d, m)| if *m { *d == step } else { *d == 0 }) {
+                        let prev = self.buf.pop().unwrap();
+                        for t in std::mem::take(&mut self.buf) {
+                            out.push(flat(t));
+                        }
+                        let mut lp = Loop { body: vec![prev], moving: moving.clone(), step, n: 1 + n, part: Vec::new(), second: Vec::new(), waits: vec![None] };
+                        let w = lp.body[0].waited;
+                        lp.note_wait(0, w);
+                        lp.note_wait(0, f.waited);
+                        lp.note_wait(0, l.waited);
+                        self.lp = Some(lp);
+                        return true;
+                    }
+                }
+            }
+        }
+        self.finish(out);
+        let mut lp = Loop { body: vec![f], moving, step, n, part: Vec::new(), second: Vec::new(), waits: vec![None] };
+        let w = lp.body[0].waited;
+        lp.note_wait(0, w);
+        lp.note_wait(0, l.waited);
+        self.lp = Some(lp);
+        true
+    }
+
+    /// Writes out everything still waiting.
+    pub fn finish(&mut self, out: &mut Vec<Emit>) {
+        if let Some(lp) = self.lp.take() {
+            for t in emit_loop(lp, out) {
+                out.push(flat(t));
+            }
+        }
+        for t in std::mem::take(&mut self.buf) {
+            out.push(flat(t));
+        }
+    }
+}
+
+fn flat(t: Tmpl) -> Emit {
+    let comment = super::literal::comment_text(&t.item.comment, 400);
+    let text = if comment.is_empty() { t.item.code } else { format!("{} -- {comment}", t.item.code) };
+    Emit { lines: vec![(text, 0, Some(t.item.seq))], seq: t.item.seq }
+}
+
+/// Writes the loop; returns the statements of its unfinished turn.
+fn emit_loop(lp: Loop, out: &mut Vec<Emit>) -> Vec<Tmpl> {
+    let k = lp.body.len();
+    if lp.n < 2 || (k > 1 && lp.n == 2) {
+        // Two turns of a longer body read better as they are.
+        let mut lp = lp;
+        for t in lp.body.drain(..).chain(lp.second.drain(..)) {
+            out.push(flat(t));
+        }
+        return lp.part;
+    }
+    let codes: Vec<&str> = lp.body.iter().map(|t| t.item.code.as_str()).collect();
+    let (var, header) = if lp.step == 0 {
+        ("_".to_string(), format!("for _ = 1, {}", lp.n))
+    } else {
+        let var = ["i", "_i", "_step", "_turn"].into_iter().find(|v| !codes.iter().any(|c| has_name(c, v))).unwrap_or("_turn").to_string();
+        let first = lp.body.iter().zip(&lp.moving).find_map(|(t, m)| t.slots.iter().zip(m).find(|(_, m)| **m).map(|(s, _)| s.v)).unwrap_or(1);
+        let last = first + lp.step * (lp.n as i64 - 1);
+        let range = if lp.step == 1 { format!("{first}, {last}") } else { format!("{first}, {last}, {}", lp.step) };
+        (var.clone(), format!("for {var} = {range}"))
+    };
+    let base = lp.body.iter().zip(&lp.moving).find_map(|(t, m)| t.slots.iter().zip(m).find(|(_, m)| **m).map(|(s, _)| s.v)).unwrap_or(1);
+    let bodies: Vec<(String, String, u64)> = lp
+        .body
+        .iter()
+        .enumerate()
+        .map(|(j, t)| (counted_code(t, &lp.moving[j], &var, base), loop_comment(t, lp.waits[j]), t.item.seq))
+        .collect();
+    let seq = lp.body[0].item.seq;
+    if k == 1 {
+        let (code, comment, _) = &bodies[0];
+        let text = if comment.is_empty() {
+            format!("{header} do {code} end -- x{}", lp.n)
+        } else {
+            format!("{header} do {code} end -- x{}, {comment}", lp.n)
+        };
+        out.push(Emit { lines: vec![(text, 0, Some(seq))], seq });
+    } else {
+        let mut lines = vec![(format!("{header} do -- x{}", lp.n), 0, Some(seq))];
+        for (code, comment, s) in bodies {
+            let text = if comment.is_empty() { code } else { format!("{code} -- {comment}") };
+            lines.push((text, 1, Some(s)));
+        }
+        lines.push(("end".to_string(), 0, None));
+        out.push(Emit { lines, seq });
+    }
+    lp.part
+}
+
+/// The statement with its moving numbers written as the loop variable.
+fn counted_code(t: &Tmpl, moving: &[bool], var: &str, base: i64) -> String {
+    let code = &t.item.code;
+    let mut out = String::new();
+    let mut at = 0;
+    for (s, m) in t.slots.iter().zip(moving) {
+        if !*m {
+            continue;
+        }
+        let off = s.v - base;
+        let e = match off {
+            0 => var.to_string(),
+            o if o > 0 => format!("{var} + {o}"),
+            o => format!("{var} - {}", -o),
+        };
+        match s.in_str {
+            None => {
+                out.push_str(&code[at..s.range.start]);
+                if off == 0 { out.push_str(&e) } else { out.push_str(&format!("({e})")) }
+                at = s.range.end;
+            }
+            Some((open, close)) => {
+                let q = &code[open..open + 1];
+                out.push_str(&code[at..open]);
+                let pre = &code[open + 1..s.range.start];
+                let post = &code[s.range.end..close];
+                let mut parts = Vec::new();
+                if !pre.is_empty() {
+                    parts.push(format!("{q}{pre}{q}"));
+                }
+                parts.push(if pre.is_empty() && post.is_empty() { format!("tostring({e})") } else if off == 0 { e.clone() } else { format!("({e})") });
+                if !post.is_empty() {
+                    parts.push(format!("{q}{post}{q}"));
+                }
+                out.push_str(&parts.join(" .. "));
+                at = close + 1;
+            }
+        }
+    }
+    out.push_str(&code[at..]);
+    out
+}
+
+/// The comment of a loop's statement, its wait shown as the range seen.
+fn loop_comment(t: &Tmpl, waits: Option<(u64, u64)>) -> String {
+    let text = match waits {
+        None => return super::literal::comment_text(&t.item.comment, 400),
+        Some((a, b)) if a == b => format!("waited {}", super::literal::human_us(a)),
+        Some((a, b)) => {
+            let (ha, hb) = (super::literal::human_us(a), super::literal::human_us(b));
+            match (ha.rsplit_once(' '), hb.rsplit_once(' ')) {
+                (Some((na, ua)), Some((nb, ub))) if ua == ub => format!("waited {na}-{nb} {ua}"),
+                _ => format!("waited {ha}-{hb}"),
+            }
+        }
+    };
+    let c = match t.wait_at {
+        Some((at, sep)) => {
+            let mut c = t.base.clone();
+            let ins = if at == 0 && sep.is_empty() && !c.is_empty() { format!("{text}; ") } else { format!("{sep}{text}") };
+            c.insert_str(at, &ins);
+            c
+        }
+        None if t.base.is_empty() => text,
+        None => format!("{}; {text}", t.base),
+    };
+    super::literal::comment_text(&c, 400)
+}
+
+/// The comment without its `waited <n> <unit>` (the only measured part):
+/// (rest, where it was and the separator before it, the wait in µs).
+fn split_waited(c: &str) -> (String, Option<(usize, &'static str)>, Option<u64>) {
+    let mut from = 0;
+    while let Some(k) = c[from..].find("waited ") {
+        let i = from + k;
+        from = i + 1;
+        let (start, sep): (usize, &'static str) = if c[..i].ends_with("; ") {
+            (i - 2, "; ")
+        } else if c[..i].ends_with(' ') {
+            (i - 1, " ")
+        } else if i == 0 {
+            (0, "")
+        } else {
+            continue;
+        };
+        let rest = &c[i + 7..];
+        let num_len = rest.bytes().take_while(|b| b.is_ascii_digit() || *b == b'.').count();
+        if num_len == 0 {
+            continue;
+        }
+        let Ok(v) = rest[..num_len].parse::<f64>() else { continue };
+        let after = &rest[num_len..];
+        let (mult, ulen) = if after.starts_with(" ms") {
+            (1e3, 3)
+        } else if after.starts_with(" µs") {
+            (1.0, " µs".len())
+        } else if after.starts_with(" s") {
+            (1e6, 2)
+        } else {
+            continue;
+        };
+        let end = i + 7 + num_len + ulen;
+        let tail = &c[end..];
+        if !(tail.is_empty() || tail.starts_with(';')) {
+            continue;
+        }
+        let mut base = String::with_capacity(c.len());
+        base.push_str(&c[..start]);
+        // "waited 3 ms; note": the separator after it goes with it.
+        let tail = if sep.is_empty() { tail.strip_prefix("; ").unwrap_or(tail) } else { tail };
+        base.push_str(tail);
+        return (base, Some((start, sep)), Some((v * mult).round() as u64));
+    }
+    (c.to_string(), None, None)
+}
+
+/// A string with one run of digits (no leading zero, under 10^14):
+/// (text before, its value, text after).
+pub fn digit_run(s: &str) -> Option<(&str, i64, &str)> {
+    let b = s.as_bytes();
+    let start = b.iter().position(u8::is_ascii_digit)?;
+    let end = b[start..].iter().position(|c| !c.is_ascii_digit()).map_or(b.len(), |e| start + e);
+    if b[end..].iter().any(u8::is_ascii_digit) || (b[start] == b'0' && end - start > 1) || end - start > 14 {
+        return None;
+    }
+    Some((&s[..start], s[start..end].parse().ok()?, &s[end..]))
+}
+
+/// Integer literals of `code` (outside strings and names), and the digits
+/// of plain string literals that hold one run of them: the values a loop
+/// can count with.
+fn slots_of(code: &str) -> Vec<Slot> {
     let b = code.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
     while i < b.len() {
         let c = b[i];
         if c == b'"' || c == b'\'' {
+            let open = i;
             i += 1;
+            let mut plain = true;
             while i < b.len() && b[i] != c {
-                i += if b[i] == b'\\' { 2 } else { 1 };
+                if b[i] == b'\\' {
+                    plain = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
             }
+            let close = i;
             i += 1;
+            if plain && close < b.len() {
+                let body = &code[open + 1..close];
+                if let Some((pre, v, _)) = digit_run(body) {
+                    let start = open + 1 + pre.len();
+                    let len = v.to_string().len();
+                    out.push(Slot { range: start..start + len, v, in_str: Some((open, close)) });
+                }
+            }
         } else if c == b'[' && i + 1 < b.len() && (b[i + 1] == b'[' || b[i + 1] == b'=') {
             // A long string or comment: skip to its end.
             let mut j = i + 1;
@@ -53,8 +501,8 @@ fn int_literals(code: &str) -> Vec<(std::ops::Range<usize>, i64)> {
                 i += 1;
             }
             if let Ok(v) = code[start..i].parse::<i64>() {
-                if v.abs() < 1 << 40 {
-                    out.push((start..i, v));
+                if v.abs() < 1 << 40 && !(i - start > 1 && code[start..i].starts_with('0')) {
+                    out.push(Slot { range: start..i, v, in_str: None });
                 }
             }
         } else {
@@ -62,68 +510,6 @@ fn int_literals(code: &str) -> Vec<(std::ops::Range<usize>, i64)> {
         }
     }
     out
-}
-
-/// Whether `next` continues `p` as a counted loop (one integer literal
-/// stepping by a fixed amount, everything else equal). Updates `p`.
-pub fn extend_step(p: &mut Pending, next: &str, next_comment: &str) -> bool {
-    if p.comment != next_comment || p.code.len().abs_diff(next.len()) > 20 {
-        return false;
-    }
-    let a = int_literals(&p.code);
-    let b = int_literals(next);
-    if a.len() != b.len() || a.is_empty() {
-        return false;
-    }
-    // The one literal that differs, with the text around it equal.
-    let mut diff = None;
-    for (k, ((ra, va), (rb, vb))) in a.iter().zip(b.iter()).enumerate() {
-        if va != vb {
-            if diff.is_some() {
-                return false;
-            }
-            diff = Some((k, ra.clone(), *va, rb.clone(), *vb));
-        }
-    }
-    let Some((_, ra, va, rb, vb)) = diff else { return false };
-    if p.code[..ra.start] != next[..rb.start] || p.code[ra.end..] != next[rb.end..] {
-        return false;
-    }
-    match &mut p.step {
-        None if p.n == 1 && vb != va => {
-            p.step = Some((ra, va, vb - va, vb));
-        }
-        Some((r, _, step, last)) if *r == ra && vb == *last + *step => {
-            *last = vb;
-        }
-        _ => return false,
-    }
-    // `code` keeps the first statement's text; only the range matters.
-    p.n += 1;
-    true
-}
-
-pub fn pending_text(p: Pending) -> (String, u64) {
-    let comment = super::literal::comment_text(&p.comment, 400);
-    if let Some((r, first, step, last)) = &p.step {
-        let var = if !has_name(&p.code, "i") { "i" } else if !has_name(&p.code, "_i") { "_i" } else { "_step" };
-        let body = format!("{}{var}{}", &p.code[..r.start], &p.code[r.end..]);
-        let range = if *step == 1 { format!("{first}, {last}") } else { format!("{first}, {last}, {step}") };
-        let text = if comment.is_empty() {
-            format!("for {var} = {range} do {body} end -- x{}", p.n)
-        } else {
-            format!("for {var} = {range} do {body} end -- x{}, {comment}", p.n)
-        };
-        return (text, p.seq);
-    }
-    let text = if p.n <= 1 {
-        if comment.is_empty() { p.code } else { format!("{} -- {comment}", p.code) }
-    } else if comment.is_empty() {
-        format!("for _ = 1, {} do {} end -- x{}", p.n, p.code, p.n)
-    } else {
-        format!("for _ = 1, {} do {} end -- x{}, {comment}", p.n, p.code, p.n)
-    };
-    (text, p.seq)
 }
 
 /// Whether `code` uses the name `n` (outside strings).

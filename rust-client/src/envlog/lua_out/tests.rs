@@ -52,7 +52,7 @@ impl B {
             t_us: self.seq * 1000,
             tid,
             cat: Category::Other,
-            caller: Caller { chunk: 0, line, func: None, linedefined: 0, closure: None },
+            caller: Caller { chunk: 0, line, func: None, linedefined: 0, closure: None, within: None },
             kind,
             flags: vec![],
             note: None,
@@ -418,6 +418,7 @@ pub fn example_spam_cut() -> EnvLog {
         n: 5000,
         first_seq: 1,
         last_seq: 5000,
+        first: None,
     })
     .flags = vec![Flag::RemoteSpam, Flag::Remote];
     let line = Value::Userdata { vid: 80, ty: "Line".into() };
@@ -428,6 +429,7 @@ pub fn example_spam_cut() -> EnvLog {
         n: 3600,
         first_seq: 3,
         last_seq: 99_000,
+        first: None,
     });
     for k in 0..3 {
         b.ev(1, 9, call(builtin("print"), None, vec![s("tick")], None));
@@ -442,7 +444,7 @@ pub fn example_spam_cut() -> EnvLog {
         t_us: 80_000_000,
         tid: 1,
         cat: Category::Files,
-        caller: Caller { chunk: 0, line: 12, func: None, linedefined: 0, closure: None },
+        caller: Caller { chunk: 0, line: 12, func: None, linedefined: 0, closure: None, within: None },
         kind: call(exec("writefile"), None, vec![s("log.txt"), s("clicked 9000 times")], None),
         flags: vec![Flag::FileWrite],
         note: None,
@@ -775,9 +777,9 @@ fn r9_repeat_and_sentinels() {
     let mut b = B::new("repeat.lua");
     let rs = svc("ReplicatedStorage");
     let r = child(&rs, "iref:r", "R", "RemoteEvent", SegVia::Index);
-    b.ev(1, 2, EventKind::Repeat { site: Site { chunk: 0, line: 2, pc: 1 }, of: Box::new(call(method("RemoteEvent", "FireServer"), Some(r.clone()), vec![n(1.0)], None)), n: 37, first_seq: 1, last_seq: 40 });
-    b.ev(1, 3, EventKind::Repeat { site: Site { chunk: 0, line: 3, pc: 1 }, of: Box::new(call(method("RemoteEvent", "FireServer"), Some(r.clone()), vec![table(3, vec![], vec![])], None)), n: 12, first_seq: 1, last_seq: 40 });
-    b.ev(1, 4, EventKind::Repeat { site: Site { chunk: 0, line: 4, pc: 1 }, of: Box::new(EventKind::GlobalRead { name: "myFlag".into(), value: Value::Nil }), n: 9, first_seq: 1, last_seq: 40 });
+    b.ev(1, 2, EventKind::Repeat { site: Site { chunk: 0, line: 2, pc: 1 }, of: Box::new(call(method("RemoteEvent", "FireServer"), Some(r.clone()), vec![n(1.0)], None)), n: 37, first_seq: 1, last_seq: 40, first: None });
+    b.ev(1, 3, EventKind::Repeat { site: Site { chunk: 0, line: 3, pc: 1 }, of: Box::new(call(method("RemoteEvent", "FireServer"), Some(r.clone()), vec![table(3, vec![], vec![])], None)), n: 12, first_seq: 1, last_seq: 40, first: None });
+    b.ev(1, 4, EventKind::Repeat { site: Site { chunk: 0, line: 4, pc: 1 }, of: Box::new(EventKind::GlobalRead { name: "myFlag".into(), value: Value::Nil }), n: 9, first_seq: 1, last_seq: 40, first: None });
     b.ev(1, 5, call(builtin("print"), None, vec![Value::Budget, Value::Unpinned { ty: "table".into() }, Value::Code { size: 2048, sha256: "aa".into(), origin: CodeOrigin::Built }, Value::Body { size: 5, sha256: "bb".into(), url: None }], None));
     let out = render_ok(&b.log);
     let t = &out.text;
@@ -928,7 +930,7 @@ fn rkind(r: &mut Rng, tids: u32, depth: u32) -> EventKind {
             1 => EventKind::ThreadEnd { result: ThreadResult::Errored { message: rstr(r) } },
             _ => EventKind::HookRun { hook: 1, method: Some(rstr(r)), from_game: 1, from_script: 2, passed_through: 3 },
         },
-        _ if depth < 2 => EventKind::Repeat { site: Site { chunk: 0, line: 1, pc: 1 }, of: Box::new(rkind(r, tids, depth + 1)), n: r.below(100) + 2, first_seq: 1, last_seq: 9 },
+        _ if depth < 2 => EventKind::Repeat { site: Site { chunk: 0, line: 1, pc: 1 }, of: Box::new(rkind(r, tids, depth + 1)), n: r.below(100) + 2, first_seq: 1, last_seq: 9, first: None },
         _ => EventKind::Yield { values: vec![] },
     }
 }
@@ -1112,4 +1114,130 @@ fn a_script_global_named_r_does_not_clash() {
     assert!(out.text.contains("getfenv()[\"R\"] = 5"), "{}", out.text);
     assert!(out.text.contains("getgenv()[\"R.go\"]()"), "{}", out.text);
     assert!(out.text.contains("local R = {}") && out.text.contains("R.Notify()"));
+}
+
+// ------------------------------------------------ readability (30 Dec 2026)
+
+fn game_v() -> Value {
+    inst("iref:game", "DataModel", vec![])
+}
+
+fn cfunc(vid: Vid, name: &str) -> Value {
+    Value::Func { vid, kind: FuncKind::C, name: Some(name.into()), line: -1, params: vec![], vararg: false }
+}
+
+/// Item 8: a method called through its function value (`gs(game, "Players")`,
+/// what an obfuscator's VM does for every call) is written as a method call.
+#[test]
+fn method_called_through_its_value_reads_as_a_method_call() {
+    let mut b = B::new("methods.lua");
+    let players = svc("Players");
+    b.ev(1, 2, call(builtin("GetService"), None, vec![game_v(), s("Players")], Some(vec![players.clone()])));
+    b.ev(1, 4, call(builtin("FindFirstChild"), None, vec![svc("Workspace"), s("Nope")], Some(vec![Value::Nil])));
+    b.ev(1, 6, call(builtin("pcall"), None, vec![cfunc(9, "GetService"), game_v(), s("Lighting")], Some(vec![Value::Bool { v: true }])));
+    b.ev(1, 7, call(builtin("xpcall"), None, vec![cfunc(9, "GetService"), Value::Func { vid: 10, kind: FuncKind::Builtin, name: Some("warn".into()), line: -1, params: vec![], vararg: false }, game_v(), s("Nope")], None));
+    let out = render_ok(&b.log);
+    let t = &out.text;
+    assert!(t.contains("game:GetService(\"Players\")"), "{t}");
+    assert!(t.contains("game:GetService(\"Workspace\"):FindFirstChild(\"Nope\")"), "{t}");
+    assert!(t.contains("pcall(game.GetService, game, \"Lighting\")"), "{t}");
+    assert!(t.contains("xpcall(game.GetService, warn, game, \"Nope\")"), "{t}");
+    assert!(!t.contains("C function"), "{t}");
+}
+
+fn set_attr(part: &Value, v: f64) -> EventKind {
+    call(method("Part", "SetAttribute"), Some(part.clone()), vec![s("Step"), n(v)], None)
+}
+
+/// Item 9: a counted loop past the site budget (a Repeat that knows its first
+/// and last turns) continues the loop of the turns before it.
+#[test]
+fn counted_loop_over_the_site_budget_is_one_loop() {
+    let mut b = B::new("loops.lua");
+    let part = inst("iref:p", "Part", vec![seg("Part", SegVia::NilParent, "Part")]);
+    for i in 1..=256 {
+        b.ev(1, 2, set_attr(&part, i as f64));
+    }
+    b.ev(1, 2, EventKind::Repeat { site: Site { chunk: 0, line: 2, pc: 1 }, of: Box::new(set_attr(&part, 300.0)), n: 44, first_seq: 0, last_seq: 0, first: Some(Box::new(set_attr(&part, 257.0))) });
+    b.ev(1, 3, call(builtin("print"), None, vec![s("after")], None));
+    let out = render_ok(&b.log);
+    let t = &out.text;
+    assert!(t.contains("for i = 1, 300 do "), "{t}");
+    assert!(t.contains(":SetAttribute(\"Step\", i) end -- x300, L2"), "{t}");
+    assert!(!t.contains("257"), "{t}");
+    let lp = t.find("for i = 1, 300").unwrap();
+    assert!(t.find("print(\"after\")").unwrap() > lp, "{t}");
+}
+
+/// Item 9: waits that differ by a few ms still fold; a loop body of a few
+/// statements folds as a whole; the digits in a string count too.
+#[test]
+fn loops_fold_through_wait_jitter_and_multi_statement_bodies() {
+    let mut b = B::new("loops2.lua");
+    let part = inst("iref:p", "Part", vec![seg("Part", SegVia::NilParent, "Part")]);
+    for (i, w) in [14u64, 16, 19, 15, 16].iter().enumerate() {
+        b.ev(1, 2, call(builtin("task.wait"), None, vec![n(0.01)], Some(vec![n(0.016)]))).waited_us = Some(w * 1000 + i as u64);
+    }
+    for i in 1..=40 {
+        b.ev(1, 3, EventKind::NewIndex { target: part.clone(), key: "Name".into(), value: s(&format!("P{i}")), old: None });
+        b.ev(1, 3, call(builtin("task.wait"), None, vec![n(0.01)], None)).waited_us = Some(14_000 + (i % 5) * 1000);
+    }
+    for i in 1..=3 {
+        b.ev(1, 4, call(builtin("print"), None, vec![s("tick"), n(i as f64)], None));
+    }
+    let out = render_ok(&b.log);
+    let t = &out.text;
+    assert!(t.contains("for _ = 1, 5 do task.wait(0.01) end -- x5, L2 --> 0.016; waited 14-19 ms"), "{t}");
+    assert!(t.contains("for i = 1, 40 do -- x40\n"), "{t}");
+    assert!(t.contains(".Name = \"P\" .. i -- L3 Part\n"), "{t}");
+    assert!(t.contains("\ttask.wait(0.01) -- L3 waited 14-18 ms\nend"), "{t}");
+    assert!(t.contains("for i = 1, 3 do print(\"tick\", i) end -- x3, L4"), "{t}");
+}
+
+/// Two turns of a longer body stay as they are; a loop that stops half way
+/// shows the half turn after it.
+#[test]
+fn short_and_broken_multi_statement_runs_stay_exact() {
+    let mut b = B::new("loops3.lua");
+    for _ in 0..2 {
+        b.ev(1, 1, call(builtin("print"), None, vec![s("a")], None));
+        b.ev(1, 1, call(builtin("warn"), None, vec![s("b")], None));
+    }
+    b.ev(1, 2, call(builtin("print"), None, vec![s("x")], None));
+    for _ in 0..3 {
+        b.ev(1, 3, call(builtin("print"), None, vec![s("c")], None));
+        b.ev(1, 3, call(builtin("warn"), None, vec![s("d")], None));
+    }
+    b.ev(1, 3, call(builtin("print"), None, vec![s("c")], None));
+    b.ev(1, 4, call(builtin("print"), None, vec![s("end")], None));
+    let out = render_ok(&b.log);
+    let t = &out.text;
+    assert_eq!(t.matches("print(\"a\") -- L1").count(), 2, "{t}");
+    assert!(t.contains("for _ = 1, 3 do -- x3\n\tprint(\"c\") -- L3\n\twarn(\"d\") -- L3\nend\nprint(\"c\") -- L3\nprint(\"end\")"), "{t}");
+}
+
+/// Item 10: what a pcall'd function did in the functions it called, and in a
+/// metamethod it set off, shows inside the pcall: replaying the log keeps
+/// the error caught.
+#[test]
+fn errors_stay_inside_their_pcall() {
+    let mut b = B::new("pcalls.lua");
+    let mid = func(20, Some("mid"), 2, &[]);
+    b.ev(1, 3, call(builtin("pcall"), None, vec![mid.clone()], Some(vec![Value::Bool { v: false }, s("LocalScript:1: deep")])));
+    let inner_part = inst("iref:p", "Part", vec![seg("Part", SegVia::NilParent, "Part")]);
+    let e = b.ev(1, 1, call(builtin("Instance.new"), None, vec![s("Part")], Some(vec![inner_part.clone()])));
+    e.caller.closure = Some(21);
+    e.caller.within = Some(20);
+    let e = b.ev(1, 1, call(builtin("error"), None, vec![s("deep")], None));
+    e.caller.closure = Some(21);
+    e.caller.within = Some(20);
+    e.errored = Some("error".into());
+    b.ev(1, 3, call(builtin("print"), None, vec![Value::Bool { v: false }, s("LocalScript:1: deep")], None));
+    let out = render_ok(&b.log);
+    let t = &out.text;
+    let open = t.find("pcall(function()").unwrap_or_else(|| panic!("{t}"));
+    let err = t.find("error(\"deep\")").unwrap();
+    let close = t[open..].find("\nend)").map(|k| open + k).unwrap_or_else(|| panic!("{t}"));
+    assert!(open < err && err < close, "{t}");
+    assert!(t.find("print(false").unwrap() > close, "{t}");
 }

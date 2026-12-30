@@ -6013,7 +6013,7 @@ fn server_only_methods_fail_with_robloxs_client_message() {
         local part = Instance.new("Part", workspace)
         assert(message(function() return part:GetNetworkOwner() end):find("Network Ownership API can only be called from the Server.", 1, true))
         assert(message(function() part:SetNetworkOwner(nil) end):find("Network Ownership API", 1, true))
-        local remote = Instance.new("RemoteEvent")
+        local remote = Instance.new("RemoteEvent", workspace)
         assert(message(function() remote:FireAllClients() end):find("FireAllClients can only be called from the server", 1, true))
         local http = game:GetService("HttpService")
         assert(message(function() return http:GetAsync("https://example.com") end):find("Http requests can only be executed by game server", 1, true))
@@ -6023,6 +6023,70 @@ fn server_only_methods_fail_with_robloxs_client_message() {
         assert(message(function() return memory:GetSortedMap("x") end):find("MemoryStoreService must be called from a Server.", 1, true))
         -- Methods Rove implements are left alone.
         assert(typeof(http:GenerateGUID(false)) == "string")
+    "#).exec().unwrap();
+}
+
+// The remotes' server-only methods answer as a real 0.751 client does (read on
+// one 30 Dec 2026, oracle2.lua): the error only for a remote in the DataModel,
+// FireClient's argument read first, InvokeClient always "Argument 1 missing or nil".
+#[test]
+fn remote_server_only_methods_follow_the_real_client() {
+    let snapshot = json!({"version":1,"sequence":1,"local_player":"player",
+        "services":{"Workspace":"ws","Players":"players","ReplicatedStorage":"rs"},
+    "nodes":[
+        {"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{}},
+        {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{}},
+        {"id":"rs","class_name":"ReplicatedStorage","name":"ReplicatedStorage","parent":"game","properties":{}},
+        {"id":"players","class_name":"Players","name":"Players","parent":"game","properties":{}},
+        {"id":"player","class_name":"Player","name":"Tester","parent":"players",
+            "received_creation_complete":true,"properties":{}}
+    ]});
+    let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = Lua::new();
+    let sched = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &sched).unwrap();
+    super::install_bindings(&lua, &world).unwrap();
+    lua.load(r#"
+        local function c(f)
+            local ok, err = pcall(f)
+            return ok and "ok" or tostring(err)
+        end
+        local lp = game:GetService("Players").LocalPlayer
+        assert(lp, "the fixture has a LocalPlayer")
+        local RS = game:GetService("ReplicatedStorage")
+        local function new(cls, parent) local x = Instance.new(cls) x.Parent = parent return x end
+        local SERVER_FC, SERVER_FAC = "FireClient can only be called from the server", "FireAllClients can only be called from the server"
+        local MISSING = "Argument 1 missing or nil"
+        local cases = {
+            {"A1", function() new("UnreliableRemoteEvent"):FireAllClients(1) end, "ok"},
+            {"A2", function() return new("RemoteFunction"):InvokeClient(lp) end, MISSING},
+            {"A3", function() return new("RemoteFunction"):InvokeClient() end, MISSING},
+            {"A4", function() new("RemoteEvent", RS):FireAllClients() end, SERVER_FAC},
+            {"A5", function() new("UnreliableRemoteEvent", RS):FireClient(lp) end, SERVER_FC},
+            {"A6", function() new("UnreliableRemoteEvent", RS):FireAllClients() end, SERVER_FAC},
+            {"A7", function() return new("RemoteFunction", RS):InvokeClient(lp) end, MISSING},
+            {"A8", function() new("UnreliableRemoteEvent"):FireClient() end, MISSING},
+            {"A9", function() new("RemoteEvent"):FireClient(5) end, "Unable to cast value to Object"},
+            {"A10", function() new("RemoteEvent", RS):FireClient(nil) end, SERVER_FC},
+            {"F1", function() new("RemoteEvent"):FireClient(lp) end, "ok"},
+            {"F1b", function() new("RemoteEvent"):FireClient(nil) end, "ok"},
+            {"F1c", function() new("RemoteEvent"):FireClient() end, MISSING},
+            {"F2", function() new("RemoteEvent", workspace):FireClient(lp) end, SERVER_FC},
+            {"F4", function() new("RemoteEvent"):FireAllClients() end, "ok"},
+            {"F5", function() new("UnreliableRemoteEvent"):FireClient(lp) end, "ok"},
+        }
+        local folder = new("Folder")
+        local inFolder = new("RemoteEvent", folder)
+        table.insert(cases, {"A11", function() inFolder:FireClient(lp) end, "ok"})
+        table.insert(cases, {"A12", function() inFolder:FireAllClients() end, "ok"})
+        local gone = new("RemoteEvent", RS)
+        gone:Destroy()
+        table.insert(cases, {"A13", function() gone:FireClient(lp) end, "ok"})
+        table.insert(cases, {"A14", function() gone:FireAllClients() end, "ok"})
+        for _, case in cases do
+            local got = c(case[2])
+            assert(got == case[3] or got:find(case[3], 1, true), case[1] .. ": got " .. got .. ", want " .. case[3])
+        end
     "#).exec().unwrap();
 }
 

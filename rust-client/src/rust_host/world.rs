@@ -14252,10 +14252,6 @@ const SERVER_ONLY_METHODS: &[(&str, &[&str], &str)] = &[
     ("MarketplaceService", &["GetUsersPriceLevelsAsync"], "MarketplaceService:GetUsersPriceLevelsAsync() can only be called on the server"),
     ("MarketplaceService", &["GetUserSubscriptionDetailsAsync"], "MarketplaceService:GetUserSubscriptionDetailsAsync() can only be called on the server"),
     ("MarketplaceService", &["GetUserSubscriptionPaymentHistoryAsync"], "MarketplaceService:GetUserSubscriptionPaymentHistoryAsync() can only be called on the server"),
-    ("RemoteEvent", &["FireAllClients"], "FireAllClients can only be called from the server"),
-    ("UnreliableRemoteEvent", &["FireAllClients"], "FireAllClients can only be called from the server"),
-    ("UnreliableRemoteEvent", &["FireClient"], "FireClient can only be called from the server"),
-    ("RemoteFunction", &["InvokeClient"], "InvokeClient can only be called from the server"),
     ("DataStoreService", &["GetDataStore", "GetGlobalDataStore", "GetOrderedDataStore", "GetRequestBudgetForRequestType", "ListDataStoresAsync"],
         "DataStore can't be accessed from client"),
     ("MessagingService", &["PublishAsync", "SubscribeAsync"], "MessagingService can only be executed by game server"),
@@ -14286,15 +14282,38 @@ fn register_server_only_methods(ctx: &WorldRef) {
             Err(mlua::Error::runtime("ConfigService can only be accessed by the game server"))
         });
     }
-    // A real 0.751 client's FireClient on a RemoteEvent outside the DataModel
-    // returns nothing and raises nothing (read on a real 0.751 client, 23 Dec
-    // 2026: Instance.new("RemoteEvent"):FireClient(LocalPlayer)). Nothing is
-    // sent either way; one in the DataModel keeps the server-only error.
-    register_method_if_missing(ctx, "RemoteEvent", "FireClient", |_, ctx, id, _| {
-        if in_data_model(&ctx.borrow(), id) {
-            return Err(mlua::Error::RuntimeError("FireClient can only be called from the server".into()));
-        }
-        Ok(MultiValue::new())
+    // The remotes' server-only methods, as a real 0.751 client answers them
+    // (read 23 and 30 Dec 2026, RemoteEvent / UnreliableRemoteEvent /
+    // RemoteFunction made by the script). FireClient reads its player first:
+    // no argument is "Argument 1 missing or nil", one that is not nil or an
+    // Instance "Unable to cast value to Object" (an explicit nil passes).
+    // Then FireClient and FireAllClients raise the server-only error only for
+    // a remote in the DataModel; outside it (nil-parented, in a nil-parented
+    // folder, destroyed) they return nothing. Nothing is sent either way.
+    // InvokeClient raises "Argument 1 missing or nil" wherever the remote is,
+    // even with LocalPlayer passed.
+    for class in ["RemoteEvent", "UnreliableRemoteEvent"] {
+        register_method_if_missing(ctx, class, "FireClient", |_, ctx, id, args| {
+            match args.front() {
+                None => return Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into())),
+                Some(Value::Nil) => {}
+                Some(value) if instance_id(value).is_some() => {}
+                Some(_) => return Err(mlua::Error::RuntimeError("Unable to cast value to Object".into())),
+            }
+            if in_data_model(&ctx.borrow(), id) {
+                return Err(mlua::Error::RuntimeError("FireClient can only be called from the server".into()));
+            }
+            Ok(MultiValue::new())
+        });
+        register_method_if_missing(ctx, class, "FireAllClients", |_, ctx, id, _| {
+            if in_data_model(&ctx.borrow(), id) {
+                return Err(mlua::Error::RuntimeError("FireAllClients can only be called from the server".into()));
+            }
+            Ok(MultiValue::new())
+        });
+    }
+    register_method_if_missing(ctx, "RemoteFunction", "InvokeClient", |_, _, _, _| {
+        Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into()))
     });
     // The network ownership API checks Workspace first: a part away from it,
     // destroyed ones included, gets that message. CanSetNetworkOwnership
