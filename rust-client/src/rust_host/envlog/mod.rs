@@ -1795,7 +1795,22 @@ fn summary(log: &EnvLog) -> Json {
         "requests": requests,
         "duration_us": log.duration_us,
         "cut": log.cut,
-        "repeats_top": log.counters.repeats.iter().take(10).collect::<Vec<_>>(),
+        // The page reads {site, n, display?, seq?}: seq is the latest Repeat
+        // on that line (busiest lines are per line, pc 0) (the row it jumps to), display what it repeated.
+        "repeats_top": log.counters.repeats.iter().take(10).map(|(site, n)| {
+            let rep = log.events.iter().chain(log.tail.iter()).rev().find(|e| matches!(&e.kind, EventKind::Repeat { site: s, .. } if s.chunk == site.chunk && s.line == site.line));
+            let display = rep.and_then(|e| match &e.kind {
+                EventKind::Repeat { of, .. } => serde_json::to_value(of.as_ref()).ok().and_then(|v| {
+                    let c = v.get("callee")?;
+                    c.get("name").or_else(|| c.get("method")).and_then(|x| x.as_str()).map(str::to_owned)
+                }),
+                _ => None,
+            });
+            let mut o = json!({"site": site, "n": n});
+            if let Some(e) = rep { o["seq"] = json!(e.seq); }
+            if let Some(d) = display { o["display"] = json!(d); }
+            o
+        }).collect::<Vec<_>>(),
     })
 }
 

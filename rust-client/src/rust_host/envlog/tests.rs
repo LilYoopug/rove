@@ -554,3 +554,21 @@ fn a_run_cut_short_mid_loop_says_what_was_still_running() {
     let lua = crate::envlog::lua_out::render(&log, &Default::default()).text;
     assert!(lua.contains("Still running when the log ended"), "{lua}");
 }
+
+#[test]
+fn summary_busiest_lines_have_the_shape_the_page_reads() {
+    // env.rove.wtf's Summary reads repeats_top[i].site.line / .n / .seq; a
+    // [site, n] pair there blanked the page.
+    let mut s = session();
+    let src = "local F = {pcall, rawset} local t = {} local function h(i) F[2](t, 1, i) end for i = 1, 3000 do F[1](h, i) end return 1";
+    let (_, log) = run_logged_with(&mut s, src, json!({}), 5, 0);
+    let lua = s.test_lua().unwrap();
+    let summary = super::live_request(lua, "summary", &json!({"run": log.run})).unwrap();
+    let top = summary["repeats_top"].as_array().expect("repeats_top");
+    assert!(!top.is_empty(), "{summary}");
+    for r in top {
+        assert!(r["site"]["line"].as_i64().is_some(), "{r}");
+        assert!(r["n"].as_u64().is_some_and(|n| n > 0), "{r}");
+        assert!(r["seq"].as_u64().is_some(), "{r}");
+    }
+}
