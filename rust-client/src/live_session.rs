@@ -4658,7 +4658,15 @@ fn worker(
             // into an update per tick, so the VM waited on this thread and the
             // client fell seconds behind the server. Ticks that keep their
             // cadence are unaffected; the prediction steps by elapsed time.
-            next_physics = physics_next_due(next_physics, Instant::now(), spent, held.is_some() || !incoming.is_empty());
+            // Messages the VM cannot take yet (its mailbox is full) wait for
+            // the VM, not for this thread: holding the next tick back for
+            // them only idled this thread and halved the physics rate (Fisch,
+            // 30 Dec 2026: a 125 ms tick was followed by 125 ms of waiting on
+            // a full VM mailbox, so a handed-over bobber was stepped and sent
+            // 4 times a second where a real client sends it 13 times).
+            let vm_full = world.engine.as_ref().is_some_and(|engine| engine.update_would_wait());
+            next_physics = physics_next_due(next_physics, Instant::now(), spent,
+                (held.is_some() || !incoming.is_empty()) && !vm_full);
         }
         let next = match held.take() {
             Some(message) => Ok(message),
