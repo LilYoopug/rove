@@ -1,0 +1,10 @@
+HEADER exec=Rove place=606849621
+L rbxassetid://16652900272 st0=Success ld0=false ldAtParent=false first=2f/0.015s tl=1.262 heldTwinAtParent=true afterHoldersGone atParent=true then 0f/0.000s
+L rbxassetid://4752401149 st0=None ld0=false ldAtParent=false first=21f/0.350s tl=0.284 heldTwinAtParent=true afterHoldersGone atParent=true then 0f/0.000s
+L rbxassetid://2140554034 st0=Success ld0=false ldAtParent=false first=1f/0.016s tl=1.535 heldTwinAtParent=true afterHoldersGone atParent=true then 0f/0.000s
+L rbxassetid://9058616635 st0=Success ld0=false ldAtParent=true first=0f/0.000s tl=5.418 heldTwinAtParent=true afterHoldersGone atParent=true then 0f/0.000s
+L rbxassetid://1988476846 st0=Success ld0=false ldAtParent=false first=1f/0.016s tl=0.677 heldTwinAtParent=true afterHoldersGone atParent=true then 0f/0.000s
+L rbxassetid://690572276 st0=Success ld0=false ldAtParent=false first=1f/0.016s tl=0.549 heldTwinAtParent=true afterHoldersGone atParent=true then 0f/0.000s
+G0 D=200/200 Ds=200 U=200 Us=200 S=200 Ss=200
+G1 cycles=3 secs=3.3 D=0/200 Ds=0 U=200 Us=200 S=0 Ss=0
+DONE
