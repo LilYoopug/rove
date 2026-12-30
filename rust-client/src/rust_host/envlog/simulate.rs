@@ -2,7 +2,11 @@
 //! user or game input (a button click, a key, a player joining, a touch, a
 //! remote from the server) never run in the sandbox. When the script goes
 //! idle, the logger fires each signal the script connected to once with fake
-//! input, then once more per key the handlers turned out to check. Bounded by
+//! input, then once more per key the handlers turned out to check. A run that
+//! never goes idle ("Stop when idle" off, a loop that keeps logging, a main
+//! thread that never ends) gets the same rounds `BUSY_AFTER` in, and goes on.
+//! Connections made through the method's value (`sig.Connect(sig, f)`, an
+//! obfuscator's VM) count like `sig:Connect(f)`. Bounded by
 //! rounds, fires and time; every handler run it causes is marked as
 //! simulated in the log (`ThreadInfo::simulated`), never as the script's.
 //!
@@ -24,6 +28,14 @@ const MAX_FIRES: usize = 64;
 pub(crate) const MAX_SIM_TIME: Duration = Duration::from_secs(15);
 /// The quiet time that ends a round (and the run after the last one).
 pub(crate) const ROUND_QUIET: Duration = Duration::from_millis(1500);
+/// A run that never goes idle (Stop when idle off, a loop that keeps
+/// logging, a main thread that never ends) still gets simulated input: this
+/// long after it started, once no new handler was connected for
+/// `CONNECTS_QUIET`. The run then goes on as before (it is not ended).
+pub(crate) const BUSY_AFTER: Duration = Duration::from_secs(5);
+pub(crate) const CONNECTS_QUIET: Duration = Duration::from_secs(2);
+/// Between rounds of a run that is not idle.
+pub(crate) const BUSY_ROUND_GAP: Duration = Duration::from_secs(3);
 
 thread_local! {
     /// What is being fired right now: the handler threads born meanwhile are
@@ -42,6 +54,16 @@ pub(crate) struct SimState {
     signals_done: HashSet<(String, String)>,
     /// Nothing left to fire.
     pub exhausted: bool,
+    /// The first round came from the idle end (the run ends after the
+    /// simulation); otherwise from a run that is not idle (it goes on).
+    pub from_idle: bool,
+    /// When the last round fired.
+    pub last_round: Option<Instant>,
+    /// `connected.len()` when the last round was planned, and when that
+    /// count last changed (handlers connected later get a round of their own).
+    pub planned_for: usize,
+    pub connected_len: usize,
+    pub connected_at: Option<Instant>,
 }
 
 /// One planned fire.
@@ -65,7 +87,30 @@ enum Arg {
 /// Whether the run should fire (another round of) simulated input now
 /// instead of ending idle.
 pub(crate) fn wanted(run: &Run) -> bool {
-    run.opts.mode != "client" && !run.sim.exhausted && run.sim.round < MAX_ROUNDS && run.sim.fires < MAX_FIRES && !run.flush.connected.is_empty()
+    let more = !run.sim.exhausted || run.flush.connected.len() > run.sim.planned_for;
+    run.opts.mode != "client" && more && run.sim.round < MAX_ROUNDS && run.sim.fires < MAX_FIRES && !run.flush.connected.is_empty()
+}
+
+/// Whether a run that is not idle should fire (another round of) simulated
+/// input now (see `BUSY_AFTER`).
+pub(crate) fn wanted_busy(run: &Run, now: Instant) -> bool {
+    if run.sim.from_idle || !wanted(run) {
+        return false;
+    }
+    let connects_quiet = run.sim.connected_at.is_none_or(|t| now.duration_since(t) >= CONNECTS_QUIET);
+    match run.sim.last_round {
+        None => now.duration_since(run.started) >= BUSY_AFTER && connects_quiet,
+        Some(t) => now.duration_since(t) >= BUSY_ROUND_GAP && connects_quiet,
+    }
+}
+
+/// Notes when the script connected another handler (`wanted_busy` waits for
+/// a quiet spell first).
+pub(crate) fn note_connects(run: &mut Run, now: Instant) {
+    if run.flush.connected.len() != run.sim.connected_len {
+        run.sim.connected_len = run.flush.connected.len();
+        run.sim.connected_at = Some(now);
+    }
 }
 
 fn input_signal(event: &str) -> bool {
@@ -133,7 +178,8 @@ pub(crate) fn round(lua: &Lua) -> bool {
         let run = r.as_mut()?;
         run.sim.round += 1;
         run.sim.started.get_or_insert_with(Instant::now);
-        let first = run.sim.round == 1;
+        run.sim.planned_for = run.flush.connected.len();
+        run.sim.last_round = Some(Instant::now());
         let new_keys: Vec<String> = run.flush.input_enums.iter().filter(|k| !run.sim.keys_done.contains(*k)).cloned().collect();
         let mut fires = Vec::new();
         let mut seen: HashSet<(String, String)> = HashSet::new();
@@ -150,7 +196,9 @@ pub(crate) fn round(lua: &Lua) -> bool {
                 let state = if event == "InputBegan" { "Begin" } else { "End" };
                 let processed = class == "UserInputService";
                 let mut presses: Vec<(String, String)> = Vec::new();
-                if first {
+                // A signal not pressed before (round 1, or connected since)
+                // gets the neutral press and every key read so far.
+                if run.sim.signals_done.insert((id.clone(), event.clone())) {
                     // A neutral press first: the handler's own checks name the keys.
                     presses.push(("Keyboard".into(), "Unknown".into()));
                     presses.extend(run.flush.input_enums.iter().filter_map(|k| key_input(k)));
@@ -165,7 +213,7 @@ pub(crate) fn round(lua: &Lua) -> bool {
                     }
                     fires.push(Fire { signal: signal.clone(), label: what.clone(), args });
                 }
-            } else if first && run.sim.signals_done.insert((id, event)) {
+            } else if run.sim.signals_done.insert((id, event)) {
                 fires.push(Fire { signal: signal.clone(), label: what, args });
             }
         }

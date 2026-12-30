@@ -335,7 +335,7 @@ fn footer(log: &EnvLog) -> Vec<String> {
             list.push(format!("{more} more"));
         }
         f.push(format!(
-            "Simulated input (sandbox, not the script): after the script went idle the logger fired its handlers with fake input, {} handler run{}: {}",
+            "Simulated input (sandbox, not the script): the logger fired the script's handlers with fake input (once the script went idle, or 5 s in if it never did), {} handler run{}: {}",
             simulated.len(),
             if simulated.len() == 1 { "" } else { "s" },
             list.join("; ")

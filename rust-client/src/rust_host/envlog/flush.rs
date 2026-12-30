@@ -139,10 +139,6 @@ pub(crate) struct FlushState {
     /// `Enum.KeyCode.*` / `Enum.UserInputType.*` items the script read (the
     /// keys its input handlers check).
     pub input_enums: std::collections::BTreeSet<String>,
-    /// Prototypes of the script's hook replacements -> the replacement's vid.
-    /// hookfunction runs a copy of a Luau replacement: the copy's frames are
-    /// the replacement's body.
-    hook_protos: HashMap<usize, Vid>,
 }
 
 impl FlushState {
@@ -289,17 +285,12 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
             run.flush.closure_chunk.insert(r.closure as usize, chunk);
         }
     }
-    // Caller identities while every caller closure is still pinned. The ones
-    // first seen here may still turn out to be a hook replacement's copy
-    // (its hookfunction call is in this same flush): see `closure` below.
-    let mut fresh: HashSet<usize> = HashSet::new();
+    // Caller identities while every caller closure is still pinned. A hook
+    // replacement's copy first seen here gets the replacement's vid when its
+    // hookfunction result is read (`hook_copy_alias`), before it runs.
     for r in &recs {
         if !r.closure.is_null() {
-            let ptr = r.closure as usize;
-            if !run.vids.contains_key(&ptr) {
-                fresh.insert(ptr);
-            }
-            vid_of(lua, run, ptr);
+            vid_of(lua, run, r.closure as usize);
         }
     }
     // The values, as mlua values (refs keep them alive past the pins).
@@ -373,22 +364,7 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
             line: r.line,
             func,
             linedefined,
-            closure: (!r.closure.is_null()).then(|| {
-                // A hook replacement's copy (first seen running) is the replacement.
-                let ptr = r.closure as usize;
-                let new_here = !run.vids.contains_key(&ptr) || fresh.contains(&ptr);
-                match (new_here, run.flush.hook_protos.get(&(r.proto as usize)).copied()) {
-                    (true, Some(alias)) => {
-                        fresh.remove(&ptr);
-                        if run.vids.len() < 1_000_000 {
-                            run.vids.insert(ptr, alias);
-                            track(lua, ptr);
-                        }
-                        alias
-                    }
-                    _ => vid_of(lua, run, ptr),
-                }
-            }),
+            closure: (!r.closure.is_null()).then(|| vid_of(lua, run, r.closure as usize)),
             within: run.flush.protected.get(&r.tid).and_then(|l| l.last()).filter(|(token, depth, _)| *token != r.token && r.depth > *depth).map(|(_, _, vid)| *vid),
         };
         let site = Site { chunk, line: r.line, pc: r.pc };
@@ -539,7 +515,22 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
                     }
                     (Callee::Method { class, method: method.clone().unwrap_or_default(), through_hook: r.flags & raw::F_THROUGH_HOOK != 0 || run.flush.namecall_hooked }, self_v)
                 } else {
-                    (callee_of(&mut conv, run, callee_v, named.as_ref(), used), None)
+                    let c = callee_of(&mut conv, run, callee_v, named.as_ref(), used);
+                    // `sig.Connect(sig, f)` (an obfuscator's VM calls every
+                    // method through its function value): the same connection
+                    // as `sig:Connect(f)`, so it becomes a Connect event and
+                    // its signal gets simulated input.
+                    match connect_by_value(&c, &args) {
+                        Some(m) => {
+                            let self_v = args.remove(0);
+                            let class = match &self_v {
+                                Value::Userdata { ty, .. } => ty.clone(),
+                                _ => "RBXScriptSignal".into(),
+                            };
+                            (Callee::Method { class, method: m, through_hook: false }, Some(self_v))
+                        }
+                        None => (c, None),
+                    }
                 };
                 if let Callee::Executor { name, .. } | Callee::Builtin { name } = &callee {
                     if super::hidden_name(name) {
@@ -548,6 +539,7 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
                 }
                 let name = match &callee {
                     Callee::Executor { name, .. } | Callee::Builtin { name } => Some(name.clone()),
+                    Callee::Method { method: m, .. } => Some(m.clone()),
                     _ => method.clone(),
                 };
                 // pcall(f, …) / xpcall(f, h, …) running a script function:
@@ -564,19 +556,6 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
                     && matches!(raw_args.get(1), Some(LValue::String(m)) if m.as_bytes() == b"__namecall".as_slice())
                 {
                     run.flush.namecall_hooked = true;
-                }
-                // A hook replacement: its copy's frames are its body (by prototype).
-                if name.as_deref().is_some_and(|n| matches!(super::canonical(n), "hookfunction" | "hookmetamethod")) && run.flush.hook_protos.len() < 4096 {
-                    for (i, a) in raw_args.iter().enumerate().skip(1) {
-                        let LValue::Function(f) = a else { continue };
-                        let mut proto: *const std::ffi::c_void = std::ptr::null();
-                        unsafe {
-                            let _ = conv.lua.exec_raw::<()>((f.clone(),), |s| proto = raw::rove_envlog_fn_proto(s, -1));
-                        }
-                        if let (false, Some(Value::Func { vid, .. })) = (proto.is_null(), args.get(i)) {
-                            run.flush.hook_protos.insert(proto as usize, *vid);
-                        }
-                    }
                 }
                 let env_flags = raw_env_flags(&mut conv, run, name.as_deref(), &raw_args, |c, run, i| val_of(c, run, &raw_args, i));
                 let mut p = new_pending(PendKind::Call { callee, callee_ptr, self_, args, raw_args, name });
@@ -776,6 +755,43 @@ fn event(r: &Rec, caller: Caller, kind: EventKind, conv: &Conv) -> Event {
         flags.push(Flag::Secret);
     }
     Event { seq: 0, t_us: r.t_us, tid: r.tid, cat: Category::Other, caller, kind, flags, note: None, waited_us: None, errored: None }
+}
+
+/// Points the copy of a hook's replacement (see `rove_vm_hook_copy`) at the
+/// replacement's vid, so the copy's frames are the hook's body.
+fn hook_copy_alias(lua: &Lua, run: &mut Run, call_name: &str, raw_args: &[LValue], args: &[Value]) {
+    let metamethod = super::canonical(call_name) == "hookmetamethod";
+    let (target, at) = if metamethod { (raw_args.first(), 2) } else { (raw_args.first(), 1) };
+    let Some(target) = target.cloned() else { return };
+    let Some(Value::Func { vid, kind: FuncKind::Script | FuncKind::LoadedChunk { .. }, .. }) = args.get(at) else { return };
+    let name = match (metamethod, raw_args.get(1)) {
+        (false, _) => None,
+        (true, Some(LValue::String(m))) => match std::ffi::CString::new(m.as_bytes().to_vec()) {
+            Ok(c) => Some(c),
+            Err(_) => return,
+        },
+        (true, _) => return,
+    };
+    let mut copy: *const std::ffi::c_void = std::ptr::null();
+    unsafe {
+        let _ = lua.exec_raw::<()>((target,), |s| copy = raw::rove_vm_hook_copy(s, -1, name.as_ref().map_or(std::ptr::null(), |c| c.as_ptr())));
+    }
+    if !copy.is_null() && run.vids.len() < 1_000_000 {
+        run.vids.insert(copy as usize, *vid);
+        track(lua, copy as usize);
+    }
+}
+
+/// The method a call through a function value is (`sig.Connect(sig, f)`):
+/// Connect / Once / ConnectParallel handed a signal as its first argument.
+fn connect_by_value(callee: &Callee, args: &[Value]) -> Option<String> {
+    let Callee::Builtin { name } = callee else { return None };
+    let m = match name.rsplit(['.', ':']).next().unwrap_or(name) {
+        m @ ("Connect" | "connect" | "Once" | "ConnectParallel") => m,
+        _ => return None,
+    };
+    let signal = matches!(args.first(), Some(Value::Signal { .. })) || matches!(args.first(), Some(Value::Userdata { ty, .. }) if ty == "RBXScriptSignal");
+    signal.then(|| m.to_string())
 }
 
 fn callee_of(conv: &mut Conv, run: &mut Run, v: &LValue, named: Option<&super::Name>, used: Option<String>) -> Callee {
@@ -1123,6 +1139,14 @@ fn finish_pending(conv: &mut Conv, run: &mut Run, p: PendingEv, status: u32, res
                         let _ = conv.lua.exec_raw::<()>((t.clone(),), |s| raw::rove_envlog_watch(s, -1));
                     }
                 }
+            }
+            // A hook replacement that runs as a copy (hookfunction of a Lua
+            // replacement; hookmetamethod of a Lua metamethod): the copy's
+            // frames are the replacement's body. Matched by the copy's own
+            // address, never by prototype: in an obfuscator's VM every
+            // script function shares one prototype.
+            if ok && matches!(super::canonical(&call_name), "hookfunction" | "hookmetamethod") {
+                hook_copy_alias(conv.lua, run, &call_name, &raw_args, &args);
             }
             // hookfunction(f, hook) returns the original: it keeps f's name
             // (task.spawn, not the legacy `spawn` its C name reads as).

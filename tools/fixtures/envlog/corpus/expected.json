@@ -1490,7 +1490,7 @@
     "identifyexecutor"
    ],
    "lua_contains": [
-    "-- simulated by the env logger, not the script: after the script went idle it fired TextButton.MouseButton1Click()",
+    "-- simulated by the env logger, not the script: it fired TextButton.MouseButton1Click()",
     "\twritefile(\"click.txt\", \"clicked\")",
     "TextBox.FocusLost(true",
     "\twritefile(\"key-f.txt\", \"F\")",

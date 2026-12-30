@@ -381,3 +381,101 @@ fn one_line_vm_keeps_a_print_after_thousands_of_other_calls() {
     let lua = crate::envlog::lua_out::render(&log, &Default::default()).text;
     assert!(lua.contains("print(\"hi from vm\")"), "{lua}");
 }
+
+/// The handler's print ran (as simulated input or the script's own).
+fn printed(log: &EnvLog, text: &str) -> bool {
+    calls(log, "print").iter().any(|e| match &e.kind {
+        EventKind::Call { args, .. } => args.iter().any(|a| matches!(a, Value::Str { s, .. } if s == text)),
+        _ => false,
+    })
+}
+
+/// A button whose MouseButton1Click is connected through the function value
+/// (`sig.Connect(sig, f)`, as Luraph's VM calls every method).
+const FNVALUE_CLICK: &str = "local b = Instance.new('TextButton') local sig = b.MouseButton1Click local c = sig.Connect c(sig, function() print('clicked') end) ";
+
+#[test]
+fn connect_through_its_function_value_is_a_connect_event() {
+    let (reply, log) = run_logged("local e = Instance.new('BindableEvent') local s = e.Event local once = s.Once s.Connect(s, function() end) once(s, function() end) return 1");
+    assert_eq!(reply["ok"], true, "{reply}");
+    let hows: Vec<ConnectHow> = log.events.iter().filter_map(|e| match &e.kind {
+        EventKind::Connect { how, .. } => Some(how.clone()),
+        _ => None,
+    }).collect();
+    assert_eq!(hows, vec![ConnectHow::Connect, ConnectHow::Once], "{}", dump(&log));
+    let lua = crate::envlog::lua_out::render(&log, &Default::default()).text;
+    assert!(lua.contains("handler never ran"), "{lua}");
+}
+
+#[test]
+fn simulated_input_reaches_a_handler_connected_through_its_value() {
+    let mut s = session();
+    let (_, log) = run_logged_with(&mut s, &format!("{FNVALUE_CLICK} return 1"), json!({"idle_seconds": 1}), 40, 100);
+    assert!(printed(&log, "clicked"), "{}", dump(&log));
+    assert!(log.threads.iter().any(|t| t.simulated.is_some()), "{:?}", log.threads);
+}
+
+#[test]
+fn simulated_input_without_stop_when_idle() {
+    // idle_seconds 0: env.rove.wtf's "Stop when idle" off. The run never
+    // ends idle, but the handlers still get simulated input.
+    let mut s = session();
+    let (_, log) = run_logged_with(&mut s, &format!("{FNVALUE_CLICK} return 1"), json!({"idle_seconds": 0}), 90, 100);
+    assert!(printed(&log, "clicked"), "{}", dump(&log));
+}
+
+#[test]
+fn simulated_input_while_a_loop_keeps_logging_and_the_main_thread_never_ends() {
+    let mut s = session();
+    let src = format!("{FNVALUE_CLICK} task.spawn(function() while true do b:SetAttribute('T', os.clock()) task.wait(0.2) end end) while true do task.wait(0.5) end");
+    let (_, log) = run_logged_with(&mut s, &src, json!({"idle_seconds": 2}), 90, 100);
+    assert!(printed(&log, "clicked"), "{}", dump(&log));
+    // The run went on after the simulation (not ended by it).
+    assert!(log.events.iter().filter(|e| matches!(&e.kind, EventKind::Call { callee: Callee::Method { method, .. }, .. } if method == "SetAttribute")).count() > 0);
+}
+
+/// Every closure of one proto (an obfuscator's VM wrapper): the hook
+/// replacement is one of them; the functions made after it are not the hook.
+#[test]
+fn hookmetamethod_replacement_sharing_a_proto_owns_only_its_own_frames() {
+    let src = "local function mk(tag) return function(self, ...) if tag == 'hook' then if getnamecallmethod() == 'GetFullName' then print('in hook') end return OLD(self, ...) end print(tag) end end \
+               OLD = hookmetamethod(game, '__namecall', mk('hook')) \
+               local later = mk('later') pcall(later) local w = game:GetService('Workspace') w:GetFullName() return 1";
+    let (reply, log) = run_logged(src);
+    assert_eq!(reply["ok"], true, "{reply}");
+    let hook_vid = log.events.iter().find_map(|e| match &e.kind {
+        EventKind::Call { callee: Callee::Executor { name, .. }, args, .. } if name == "hookmetamethod" => match args.get(2) {
+            Some(Value::Func { vid, .. }) => Some(*vid),
+            _ => None,
+        },
+        _ => None,
+    }).expect("hookmetamethod call");
+    let by = |text: &str| calls(&log, "print").into_iter().find(|e| matches!(&e.kind, EventKind::Call { args, .. } if args.iter().any(|a| matches!(a, Value::Str { s, .. } if s == text)))).map(|e| e.caller.closure);
+    assert_eq!(by("in hook"), Some(Some(hook_vid)), "{}", dump(&log));
+    let later = by("later").expect("later printed");
+    assert_ne!(later, Some(hook_vid), "{}", dump(&log));
+    // The script's main chunk is not the hook either.
+    assert!(calls(&log, "GetService").iter().all(|e| e.caller.closure != Some(hook_vid)), "{}", dump(&log));
+}
+
+/// hookfunction runs a copy of a Luau replacement: the copy's frames are the
+/// replacement's (matched by the copy's address), other closures of the
+/// same proto are not.
+#[test]
+fn hookfunction_copy_is_the_replacement_and_its_siblings_are_not() {
+    let src = "local function mk(tag) return function(...) print(tag) return 'x' end end \
+               local old = hookfunction(identifyexecutor, mk('in hook')) \
+               local sib = mk('sibling') sib() identifyexecutor() return 1";
+    let (reply, log) = run_logged(src);
+    assert_eq!(reply["ok"], true, "{reply}");
+    let hook_vid = log.events.iter().find_map(|e| match &e.kind {
+        EventKind::Call { callee: Callee::Executor { name, .. }, args, .. } if name == "hookfunction" => match args.get(1) {
+            Some(Value::Func { vid, .. }) => Some(*vid),
+            _ => None,
+        },
+        _ => None,
+    }).expect("hookfunction call");
+    let by = |text: &str| calls(&log, "print").into_iter().find(|e| matches!(&e.kind, EventKind::Call { args, .. } if args.iter().any(|a| matches!(a, Value::Str { s, .. } if s == text)))).map(|e| e.caller.closure);
+    assert_eq!(by("in hook"), Some(Some(hook_vid)), "{}", dump(&log));
+    assert_ne!(by("sibling").expect("sibling printed"), Some(hook_vid), "{}", dump(&log));
+}

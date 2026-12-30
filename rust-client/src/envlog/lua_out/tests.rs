@@ -1272,7 +1272,7 @@ fn simulated_handler_runs_are_marked_and_unfired_handlers_say_never_ran() {
     let out = render_ok(&b.log);
     let t = &out.text;
     let at_connect = t.find(":Connect(function()").expect("connect");
-    let marker = t.find("-- simulated by the env logger, not the script: after the script went idle it fired TextButton.MouseButton1Click()").expect(t);
+    let marker = t.find("-- simulated by the env logger, not the script: it fired TextButton.MouseButton1Click()").expect(t);
     let write = t.find("writefile(\"click.txt\"").expect(t);
     assert!(at_connect < marker && marker < write, "the simulated run shows inside its handler:\n{t}");
     assert!(t.contains("handler never ran"), "{t}");
@@ -1404,4 +1404,23 @@ fn datatype_methods_called_through_their_value_read_as_method_calls() {
     assert!(t.contains(":Lerp(CFrame.new("), "{t}");
     assert!(!t.contains("C function Lerp"), "{t}");
     assert!(t.contains("C function new"), "{t}");
+}
+
+/// Item 2 (owner, 81/100): a function shown empty says whether it ran.
+/// A pcall'd function ran (with nothing logged); a task.delay thread that
+/// never ran says so; a spawned thread that ran with nothing logged says that.
+#[test]
+fn empty_functions_say_whether_they_ran() {
+    let mut b = B::new("ran.lua");
+    b.ev(1, 2, call(builtin("pcall"), None, vec![func(11, None, 2, &[])], Some(vec![Value::Bool { v: true }])));
+    b.ev(1, 3, EventKind::Spawn { how: SpawnHow::TaskDelay, child: 2, func: func(12, None, 3, &[]), delay_s: Some(60.0), args: vec![] });
+    b.thread(2, 1, SpawnHow::TaskDelay, func(12, None, 3, &[]));
+    b.ev(1, 4, EventKind::Spawn { how: SpawnHow::TaskSpawn, child: 3, func: func(13, None, 4, &[]), delay_s: None, args: vec![] });
+    b.thread(3, 1, SpawnHow::TaskSpawn, func(13, None, 4, &[]));
+    b.log.threads.iter_mut().filter(|t| t.tid == 3).for_each(|t| t.ended = Some(ThreadResult::Returned { values: vec![] }));
+    let t = render_ok(&b.log).text;
+    let after = |k: &str| t.split(k).nth(1).map(|r| r.lines().take(2).collect::<Vec<_>>().join("\n")).unwrap_or_default();
+    assert!(t.lines().find(|l| l.contains("pcall(")).is_some_and(|l| l.contains("the function ran, with no logged calls")), "{t}");
+    assert!(after("task.delay(").contains("never ran"), "{t}");
+    assert!(after("task.spawn(").contains("no logged calls") && !after("task.spawn(").contains("never ran"), "{t}");
 }

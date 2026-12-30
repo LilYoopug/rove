@@ -1490,6 +1490,15 @@ impl<'a> Renderer<'a> {
                         );
                     }
                 }
+                // A function handed to pcall shown empty: it ran, and
+                // nothing in it was logged.
+                // (task.spawn / task.delay are Spawn events: their thread says.)
+                if callee_name(callee).is_some_and(|n| matches!(n, "pcall" | "xpcall" | "ypcall")) {
+                    let quiet = args.first().is_some_and(|v| matches!(v, Value::Func { vid, kind: FuncKind::Script | FuncKind::LoadedChunk { .. }, .. } if !self.an.func_group.contains_key(vid)));
+                    if quiet {
+                        extra.push("the function ran, with no logged calls".into());
+                    }
+                }
                 if let Some(EventKind::Load { chunk, origin, size, sha256, ok, error }) = load.map(|l| &l.kind) {
                     let mut s = format!("chunk {chunk}: {} sha256:{} from {}", literal::human_bytes(*size), literal::short_sha(sha256), origin_text(origin));
                     if !ok {
@@ -1668,7 +1677,18 @@ impl<'a> Renderer<'a> {
                         self.bodies.push(Body::Func { groups: vec![g], depth_note: None });
                     }
                 } else {
-                    self.bodies.push(Body::Empty(if self.flat { "body not shown after the cut".into() } else { "no logged calls".into() }));
+                    // A thread that never ran (a task.delay that never fired,
+                    // a coroutine never resumed: no events, never ended) says
+                    // so; not just empty.
+                    let never = self.log.threads.iter().find(|t| t.tid == *child).is_some_and(|t| matches!(t.ended, None | Some(ThreadResult::StillRunning)))
+                        && !self.an.thread_events.get(child).is_some_and(|l| !l.is_empty());
+                    self.bodies.push(Body::Empty(if self.flat {
+                        "body not shown after the cut".into()
+                    } else if never {
+                        "never ran".into()
+                    } else {
+                        "no logged calls".into()
+                    }));
                 }
                 let fexpr = format!("function({}){}end", param_list(&params, vararg), marker(body_ix));
                 let with_args = |f: &str| if args_s.is_empty() { f.to_string() } else { format!("{f}, {args_s}") };
@@ -2121,7 +2141,11 @@ impl<'a> Renderer<'a> {
         let mut tids: Vec<u32> = group.tids.iter().copied().filter(|t| self.an.thread_events.contains_key(t)).collect();
         tids.sort_unstable();
         if tids.is_empty() {
-            self.push_line("-- (no logged calls)".into(), None);
+            // Threads with no events that never ended never ran (a
+            // task.delay that never fired, a coroutine never resumed).
+            let never = !group.tids.is_empty()
+                && group.tids.iter().all(|t| self.log.threads.iter().find(|x| x.tid == *t).is_some_and(|x| matches!(x.ended, None | Some(ThreadResult::StillRunning))));
+            self.push_line(if never { "-- (never ran)".into() } else { "-- (no logged calls)".into() }, None);
             return;
         }
         let mut shown: Vec<u64> = Vec::new();
@@ -2147,7 +2171,7 @@ impl<'a> Renderer<'a> {
             }
             if let Some(label) = self.an.simulated.get(tid) {
                 self.flush_pending();
-                let t = literal::comment_text(&format!("simulated by the env logger, not the script: after the script went idle it fired {label}"), 300);
+                let t = literal::comment_text(&format!("simulated by the env logger, not the script: it fired {label}"), 300);
                 self.push_line(format!("-- {t}"), None);
             }
             shown.push(sig);

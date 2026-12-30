@@ -3090,3 +3090,36 @@ extern "C" void rove_dbg_set_flags(lua_State* L, int set, int clear) {
 extern "C" int rove_dbg_costatus(lua_State* co) {
     return lua_costatus(co->global->mainthread, co);
 }
+
+// The env logger (no Luau call): the copy of a hook's replacement that runs
+// in place of the hooked function at idx, or null. hookfunction runs a Lua
+// replacement as a copy (a C target routes to it, a Lua target forwards to
+// it): its frames are the replacement's body. With name (non-null), idx is an
+// object and the hooked function is its metatable's Lua metamethod `name`
+// (hookmetamethod on a Lua metamethod goes through hookfunction).
+extern "C" const void* rove_vm_hook_copy(lua_State* L, int idx, const char* name) {
+    const int top = lua_gettop(L);
+    idx = lua_absindex(L, idx);
+    if (name) {
+        if (!lua_getmetatable(L, idx)) return nullptr;
+        lua_rawgetfield(L, -1, name);
+        idx = lua_gettop(L);
+    }
+    const void* out = nullptr;
+    if (lua_isfunction(L, idx)) {
+        Closure* target = clvalue(luaA_toobject(L, idx));
+        if (target->isC) {
+            lua_rawgetfield(L, LUA_REGISTRYINDEX, kRoutes);
+            if (lua_istable(L, -1)) {
+                lua_pushvalue(L, idx);
+                lua_rawget(L, -2);
+                if (lua_isLfunction(L, -1)) out = lua_topointer(L, -1);
+            }
+        } else if ((target->l.p->execflags & PEF_HOOK_FORWARD) && target->l.p->sizek >= 1 && ttisfunction(&target->l.p->k[0])) {
+            Closure* copy = clvalue(&target->l.p->k[0]);
+            if (!copy->isC) out = copy;
+        }
+    }
+    lua_settop(L, top);
+    return out;
+}

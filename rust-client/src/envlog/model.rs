@@ -472,8 +472,9 @@ pub struct ThreadInfo {
     pub func: Value,
     pub runs: u32,
     pub ended: Option<ThreadResult>,
-    /// A handler run the sandbox logger caused with fake input after the
-    /// script went idle (not the script's doing): what it fired, e.g.
+    /// A handler run the sandbox logger caused with fake input (once the
+    /// script went idle, or while it never did; not the script's doing):
+    /// what it fired, e.g.
     /// `button.MouseButton1Click()`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub simulated: Option<String>,

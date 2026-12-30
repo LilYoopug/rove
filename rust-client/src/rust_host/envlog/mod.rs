@@ -867,9 +867,10 @@ pub(crate) fn flush_now(lua: &Lua) {
 fn check_limits(lua: &Lua) {
     let vm = vm_key(lua);
     let reason = RUN.with(|r| {
-        let r = r.try_borrow().ok()?;
-        let run = r.as_ref().filter(|run| run.vm == vm)?;
+        let mut r = r.try_borrow_mut().ok()?;
+        let run = r.as_mut().filter(|run| run.vm == vm)?;
         let now = Instant::now();
+        simulate::note_connects(run, now);
         if now.duration_since(run.started) >= Duration::from_secs(run.max_seconds) {
             return Some("time_limit");
         }
@@ -886,7 +887,7 @@ fn check_limits(lua: &Lua) {
         }
         let mut idle = Duration::from_secs(run.opts.idle_seconds.max(1));
         // After simulated input, a round (and the run) ends after a short quiet.
-        if run.sim.round > 0 {
+        if run.sim.round > 0 && run.sim.from_idle {
             idle = idle.min(simulate::ROUND_QUIET);
         }
         let quiet_threads = run.flush.live_threads() == 0 || now.duration_since(run.last_resume) >= idle;
@@ -894,12 +895,21 @@ fn check_limits(lua: &Lua) {
         if run.opts.idle_seconds > 0 && run.root_done && quiet_threads && now.duration_since(run.last_event) >= idle {
             // Sandbox: before ending, fire the handlers that wait for input.
             if simulate::wanted(run) {
+                if run.sim.round == 0 {
+                    run.sim.from_idle = true;
+                }
                 return Some("simulate");
             }
             return Some(if run.root_error { "error" } else { "idle" });
         }
-        // The simulation's own time bound.
-        if run.sim.started.is_some_and(|t| now.duration_since(t) >= simulate::MAX_SIM_TIME) {
+        // Never idle (Stop when idle off, a loop that keeps logging, a main
+        // thread that never ends): the handlers still get simulated input,
+        // and the run goes on.
+        if simulate::wanted_busy(run, now) {
+            return Some("simulate");
+        }
+        // The simulation's own time bound (a run it ends: the idle one).
+        if run.sim.from_idle && run.sim.started.is_some_and(|t| now.duration_since(t) >= simulate::MAX_SIM_TIME) {
             return Some(if run.root_error { "error" } else { "idle" });
         }
         if run.flush.memory_estimate() > 256 << 20 {
