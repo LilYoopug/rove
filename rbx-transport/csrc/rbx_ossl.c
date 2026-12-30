@@ -388,26 +388,32 @@ static int cb_alert(SSL *ssl, unsigned char alert_code, void *arg) {
     return 1;
 }
 
-/* custom ClientHello extensions 0xff00 / 0xff02 (match the real client exactly) */
+/* custom ClientHello extensions 0xff00 / 0xff02 (the real client's, minus one bit) */
 /* The 8 bytes are the client's capability mask (LE u64), not a device id. The
  * real client builds it in sub_102784304 (0.751 and 0.753, identical code),
  * one bit per FFlag, so it follows server flags rather than the release. A
  * random value switches random protocol features on and off, which is why
  * random ids got their world packets rejected about half the time (19 Dec).
- * Value 0x102dd9c750f0188c: what real 0.751.0.7511587 and 0.753.0.7530000 Mac
- * clients sent on 29 Dec (decrypted Initials), and what the decompiled builder
- * yields for the 6, 27 and 29 Dec ClientAppSettings. The old 0x102ddbc750b3189e
- * had bits 1/4 (which no 0.751 builder can set) and 16/17/41 set and lacked
- * bit 22 (connection-internal send compression). Recompute from flags with
+ * Real 0.751.0.7511587 and 0.753.0.7530000 Mac clients sent 0x102dd9c750f0188c
+ * on 29 Dec (decrypted Initials), which is also what the decompiled builder
+ * yields for the 6, 27 and 29 Dec ClientAppSettings. Rove sends that value
+ * with bit 22 cleared: 0x102dd9c750b0188c. Bit 22 is
+ * FFlagAddCompressionInConnectionInternalSend; offering it makes the server
+ * use compressed connection-internal sends Rove does not implement (live
+ * p0757 A/B, 29 Dec: with it, the globals packet never lands, every 0x83 is
+ * rejected and the server resets app 4 channel 1; without it, NDS, Brookhaven
+ * and Crossroads all spawn with 0 rejected packets). Set bit 22 once that
+ * compression is implemented. The old 0x102ddbc750b3189e also had bits 1/4
+ * (which no 0.751 builder can set) and 16/17/41 set. Recompute from flags with
  * ~/relcheck/rbx753-diff/tools/net/simcap.py when Roblox flips a network flag. */
-static const unsigned char ext_ff00[8]  = {0x8c,0x18,0xf0,0x50,0xc7,0xd9,0x2d,0x10};
+static const unsigned char ext_ff00[8]  = {0x8c,0x18,0xb0,0x50,0xc7,0xd9,0x2d,0x10};
 /* Bytes [26..28] are a per-connection value that differs on every real
  * handshake (observed bf f3 18 / 3d bf 3c / 39 6b 0e across captures); it is
  * randomized per connection in rbx_ssl_new rather than baked. This is a
  * read-only TEMPLATE; the live per-connection copy lives in RbxConn.ext_ff02
  * so concurrent connections do not share (and race on) one seed buffer. */
 static const unsigned char ext_ff02_template[58] = {
- 0x8c,0x18,0xf0,0x50,0xc7,0xd9,0x2d,0x10, 0,0,0,0,0,0,0,0,
+ 0x8c,0x18,0xb0,0x50,0xc7,0xd9,0x2d,0x10, 0,0,0,0,0,0,0,0,
  0x01,0x00,0x01,0x00, 0,0,0,0,0,0, 0xbf,0xf3,0x18,0,0,
  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
 static int ext_add(SSL *s, unsigned int ext, unsigned int ctx, const unsigned char **out,
