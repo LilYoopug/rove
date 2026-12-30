@@ -1796,6 +1796,30 @@ impl Scene {
         }
         Ok(output)
     }
+    /// Diagnostics: the colliders within `reach` of `position` that the
+    /// sweep refuses as unsupported nearby geometry.
+    pub fn unsupported_near(&self, view: &WorldView, id: &str, position: [f64;3], reach: f64) -> Vec<Value> {
+        let path = |start: &str| {
+            let mut names = Vec::new();
+            let mut node = Some(start.to_string());
+            while let Some(n) = node.filter(|_| names.len() < 4) {
+                names.push(format!("{}:{}", view.class_name(&n).unwrap_or("?"), view.name(&n).unwrap_or("?")));
+                node = view.parent(&n).map(str::to_string);
+            }
+            names.join(" < ")
+        };
+        self.colliders.iter().filter(|item| item.id != id && (!item.anchored || item.group.is_none() || !item.supported))
+            .filter(|item| item.bounds.is_some_and(|b| {
+                let extent = Item::world_extent(&b);
+                (0..3).all(|i| (b.center[i]-position[i]).abs() <= extent[i]+reach)
+            }))
+            .take(6)
+            .map(|item| json!({"id":item.id,"path":path(&item.id),"anchored":item.anchored,
+                "group":item.group,"supported":item.supported,"kinematic":self.kinematic.contains_key(&item.id),
+                "mesh_pieces":self.mesh_pieces.contains_key(item.id.as_str()),
+                "center":item.bounds.map(|b| b.center),"half_size":item.bounds.map(|b| b.half_size)}))
+            .collect()
+    }
     pub fn moving_contacts(&self, view: &WorldView, active: impl Fn(&str)->bool, rows: &mut Vec<Reaction>) {
         let mut parts: Vec<_> = self.colliders.iter().filter(|c| !c.anchored && c.group.is_some()
             && active(&c.id) && moving_shape(view,&c.id).is_some()).collect();

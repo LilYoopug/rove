@@ -1277,7 +1277,9 @@ impl Simulation {
                                 "MaterialVariantSerialized":pick("MaterialVariantSerialized"),
                                 "CustomPhysicalProperties":pick("CustomPhysicalProperties"),
                                 "CurrentPhysicalProperties":pick("CurrentPhysicalProperties"),"Mass":pick("Mass"),
-                                "properties":keys}));
+                                "properties":keys,
+                                "nearby":(reason == "nearby_collision_geometry_unsupported").then(||
+                                    self.scene.unsupported_near(view,&id,body.frame.position,8.))}));
                         }
                     }
                     // A handed-over part that cannot be stepped is sent
@@ -1315,7 +1317,7 @@ impl Simulation {
         let mut report = self.report_fields(submitted);
         report["granted_water"] = self.granted_water();
         report["water_packets"] = json!(self.water_packets);
-        report["water_tiles"] = json!(self.water_grid().map_or(0,|g|g.tiles()));
+        report["water_tiles"] = json!(self.water_grid().map_or([0,0],|g|[g.tiles() as u64,g.evicted]));
         report
     }
     fn report_fields(&self, submitted: bool) -> Value {
