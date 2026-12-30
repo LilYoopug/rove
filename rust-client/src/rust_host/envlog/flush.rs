@@ -289,10 +289,17 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
             run.flush.closure_chunk.insert(r.closure as usize, chunk);
         }
     }
-    // Caller identities while every caller closure is still pinned.
+    // Caller identities while every caller closure is still pinned. The ones
+    // first seen here may still turn out to be a hook replacement's copy
+    // (its hookfunction call is in this same flush): see `closure` below.
+    let mut fresh: HashSet<usize> = HashSet::new();
     for r in &recs {
         if !r.closure.is_null() {
-            vid_of(lua, run, r.closure as usize);
+            let ptr = r.closure as usize;
+            if !run.vids.contains_key(&ptr) {
+                fresh.insert(ptr);
+            }
+            vid_of(lua, run, ptr);
         }
     }
     // The values, as mlua values (refs keep them alive past the pins).
@@ -369,8 +376,10 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
             closure: (!r.closure.is_null()).then(|| {
                 // A hook replacement's copy (first seen running) is the replacement.
                 let ptr = r.closure as usize;
-                match (run.vids.contains_key(&ptr), run.flush.hook_protos.get(&(r.proto as usize)).copied()) {
-                    (false, Some(alias)) => {
+                let new_here = !run.vids.contains_key(&ptr) || fresh.contains(&ptr);
+                match (new_here, run.flush.hook_protos.get(&(r.proto as usize)).copied()) {
+                    (true, Some(alias)) => {
+                        fresh.remove(&ptr);
                         if run.vids.len() < 1_000_000 {
                             run.vids.insert(ptr, alias);
                             track(lua, ptr);

@@ -1313,3 +1313,41 @@ fn hook_bodies_show_inside_the_hook_from_any_thread() {
     assert!(t.contains("-- run 2"), "{t}");
     assert!(t.contains("the hook never ran while logged"), "{t}");
 }
+
+/// Item 6 (merge review): OnInvoke runs on the invoker's thread, so there is
+/// no thread to count; a later :Invoke of its object means it ran, never
+/// "handler never ran".
+#[test]
+fn on_invoke_run_by_invoke_does_not_say_never_ran() {
+    let mut b = B::new("invoke.lua");
+    let bf = inst("iref:bf", "BindableFunction", vec![seg("BindableFunction", SegVia::NilParent, "BindableFunction")]);
+    let sig = Value::Signal { owner: Box::new(bf.clone()), event: "OnInvoke".into() };
+    let handler = func(50, None, 3, &["a", "b"]);
+    b.ev(1, 3, EventKind::Connect { signal: sig, how: ConnectHow::Callback { member: "OnInvoke".into() }, func: handler, conn: Value::Conn { vid: 51 } });
+    b.ev(1, 4, call(method("BindableFunction", "Invoke"), Some(bf.clone()), vec![n(2.0), n(3.0)], Some(vec![n(5.0)])));
+    let other = inst("iref:bf2", "BindableFunction", vec![seg("BindableFunction", SegVia::NilParent, "BindableFunction")]);
+    let sig2 = Value::Signal { owner: Box::new(other), event: "OnInvoke".into() };
+    b.ev(1, 5, EventKind::Connect { signal: sig2, how: ConnectHow::Callback { member: "OnInvoke".into() }, func: func(52, None, 5, &[]), conn: Value::Conn { vid: 53 } });
+    let out = render_ok(&b.log);
+    let t = &out.text;
+    let first = t.lines().find(|l| l.contains("-- L3")).expect(t);
+    assert!(first.contains("the handler ran once, with no logged calls"), "{t}");
+    let second = t.lines().find(|l| l.contains("-- L5")).expect(t);
+    assert!(second.contains("handler never ran"), "{t}");
+}
+
+/// Item 11 (merge review): a signal read through one import
+/// (`workspace.ChildAdded`, GETIMPORT) and connected is bound where it was
+/// read, not written `(nil --[[ RBXScriptSignal userdata ]])`.
+#[test]
+fn an_imported_signal_that_is_connected_is_bound_where_read() {
+    let mut b = B::new("import.lua");
+    let sig = Value::Userdata { vid: 60, ty: "RBXScriptSignal".into() };
+    b.ev(1, 2, EventKind::ImportRead { path: vec!["workspace".into(), "ChildAdded".into()], value: sig.clone() });
+    b.ev(1, 2, EventKind::Connect { signal: sig, how: ConnectHow::Connect, func: func(61, None, 2, &["c"]), conn: Value::Conn { vid: 62 } });
+    let out = render_ok(&b.log);
+    let t = &out.text;
+    assert!(t.contains("local childAdded = workspace.ChildAdded"), "{t}");
+    assert!(t.contains("childAdded:Connect(function(c)"), "{t}");
+    assert!(!t.contains("RBXScriptSignal userdata"), "{t}");
+}

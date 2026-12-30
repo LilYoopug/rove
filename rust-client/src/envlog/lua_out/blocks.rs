@@ -1315,6 +1315,21 @@ impl<'a> Renderer<'a> {
                 Some(Stmt::comment_only(seq, self.finish_comment(e, vec![format!("reads global {name} --> {}", summarize(value, 60))])))
             }
             EventKind::ImportRead { path, value } => {
+                // A value a later statement uses (`workspace.ChildAdded`,
+                // connected right after) is bound here, where it was read.
+                if allow_def && !path.is_empty() && path.iter().all(|p| is_ident(p)) && matches!(value, Value::Userdata { .. }) {
+                    let (keys, derivable) = self.keys_of(value);
+                    if !keys.is_empty() {
+                        let last = path.last().map(String::as_str).unwrap_or("");
+                        let hint = if sanitize(last).is_empty() { Self::value_hint(value).unwrap_or_else(|| "value".into()) } else { lower_first(&sanitize(last)) };
+                        let p = path.join(".");
+                        match self.def_or_ref(&keys, derivable, &hint, false) {
+                            Some(Decision::Local(n)) => return Some(mk(format!("local {n} = {p}"), self.finish_comment(e, vec![]), false)),
+                            Some(Decision::R(n)) => return Some(mk(format!("R.{n} = {p}"), self.finish_comment(e, vec![]), false)),
+                            _ => {}
+                        }
+                    }
+                }
                 let probe = matches!(value, Value::Nil);
                 let root = path.first().map(String::as_str).unwrap_or("");
                 let noisy = !probe && (super::names::STD_GLOBALS.contains(&root) || self.opts.executor_names.iter().any(|n| n == root));
@@ -1738,12 +1753,25 @@ impl<'a> Renderer<'a> {
                 }
                 let bodies = std::mem::take(&mut self.bodies);
                 let mut extra = Vec::new();
-                let (has_body, runs) = match func {
+                let (has_body, mut runs) = match func {
                     Value::Func { vid, .. } | Value::Ref { vid } => {
                         (self.an.func_group.contains_key(vid), self.an.func_runs.get(vid).copied().unwrap_or(0))
                     }
                     _ => (false, 0),
                 };
+                // OnInvoke runs on the invoker's thread (no thread of its own
+                // to count): it ran once per later :Invoke of its object.
+                if let (ConnectHow::Callback { member }, Some(Value::Instance { iref, .. })) = (how, owner_e) {
+                    if member == "OnInvoke" {
+                        runs += self
+                            .log
+                            .events
+                            .iter()
+                            .filter(|x| x.seq > e.seq)
+                            .filter(|x| matches!(&x.kind, EventKind::Call { callee: Callee::Method { method, .. }, self_: Some(Value::Instance { iref: r, .. }), .. } if method == "Invoke" && r == iref))
+                            .count() as u32;
+                    }
+                }
                 if !has_body {
                     extra.push(match runs {
                         0 => "handler never ran".to_string(),
