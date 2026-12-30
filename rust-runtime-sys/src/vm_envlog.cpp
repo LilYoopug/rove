@@ -1327,3 +1327,14 @@ extern "C" int rove_envlog_fn_params(lua_State* L, int idx, int* nparams, int* v
     }
     return 1;
 }
+
+// The prototype of the Luau function at idx (nullptr for a C function). A
+// hook replacement runs as a copy (hookfunction clones a Luau replacement),
+// so the env log knows the copy's frames by the prototype they share.
+extern "C" const void* rove_envlog_fn_proto(lua_State* L, int idx)
+{
+    const TValue* o = luaA_toobject(L, idx);
+    if (!o || !ttisfunction(o) || clvalue(o)->isC)
+        return nullptr;
+    return clvalue(o)->l.p;
+}

@@ -1736,6 +1736,22 @@ fn firesignal(lua: &Lua, args: MultiValue) -> Result<()> {
     deliver_firesignal(lua, &hub, key_ref(&handle.key), args)
 }
 
+/// The (instance id, event) a signal value stands for, if it is one of this
+/// hub's signals (the env logger's simulated input after idle).
+pub(crate) fn signal_target(value: &Value) -> Option<(String, String)> {
+    let Value::UserData(data) = value else { return None };
+    let handle = data.borrow::<SignalHandle>().ok()?;
+    Some((handle.key.1.to_string(), handle.key.2.to_string()))
+}
+
+/// `firesignal(signal, ...)` from the host (no Luau call): the env logger's
+/// simulated input.
+pub(crate) fn firesignal_value(lua: &Lua, signal: Value, args: MultiValue) -> Result<()> {
+    let mut all = args;
+    all.push_front(signal);
+    firesignal(lua, all)
+}
+
 /// `firesignal` for the connections this VM made to `id`'s `key` signal in
 /// `ctx` (an Actor VM receiving a root VM's firesignal).
 pub(crate) fn firesignal_local(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, args: MultiValue) -> Result<()> {

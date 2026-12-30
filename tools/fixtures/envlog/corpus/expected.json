@@ -429,6 +429,28 @@
    "group": "tasks",
    "notes": "Slow: a non-yielding infinite loop in a spawned thread after some logged work. The run must still end (time_limit) and the .lua is complete up to that point. Plain mode skips it (it would hang the sandbox)."
   },
+  "h29-hook-bodies": {
+   "flags": [
+    "hook",
+    "file_write",
+    "clipboard"
+   ],
+   "callees": [
+    "hookfunction",
+    "hookmetamethod",
+    "writefile",
+    "setclipboard"
+   ],
+   "lua_contains": [
+    "hookfunction(print, function(...) -- L5",
+    "\twritefile(\"hooked-print.txt\", \"through the print hook\") -- L6",
+    "\tsetclipboard(\"namecall ReplicatedStorage\") -- L14",
+    "\tidentifyexecutor() -- L22"
+   ],
+   "kind": "hostile",
+   "group": "hooks",
+   "notes": "What a hook does shows inside the hook: a hookfunction(print) replacement that writes a file, a __namecall hook that copies to the clipboard on GetService, an __index hook that calls identifyexecutor. Each body's calls are in the replacement function, not loose after the hook line."
+  },
   "r01-buy-remote": {
    "flags": [
     "remote"
@@ -1453,6 +1475,43 @@
    "kind": "surface",
    "group": "misc",
    "notes": "client.* API, checkcaller, getcallingscript, version, identifyexecutor, decompile, task.desynchronize/synchronize, getscripthash: informational."
+  },
+  "s30-simulated-callbacks": {
+   "flags": [
+    "file_write",
+    "clipboard"
+   ],
+   "event_kinds": [
+    "connect"
+   ],
+   "callees": [
+    "writefile",
+    "setclipboard",
+    "identifyexecutor"
+   ],
+   "lua_contains": [
+    "-- simulated by the env logger, not the script: after the script went idle it fired TextButton.MouseButton1Click()",
+    "\twritefile(\"click.txt\", \"clicked\")",
+    "TextBox.FocusLost(true",
+    "\twritefile(\"key-f.txt\", \"F\")",
+    "\twritefile(\"key-g.txt\", \"G\")",
+    "\tsetclipboard(\"F up\")",
+    "\twritefile(\"joined.txt\"",
+    "\twritefile(\"left.txt\"",
+    "\twritefile(\"char.txt\"",
+    "\twritefile(\"chat.txt\", \"hello\")",
+    "\twritefile(\"touch.txt\", \"SimulatedPart\")",
+    "\twritefile(\"prompt.txt\"",
+    "\twritefile(\"remote.txt\", \"0\")",
+    "-- L33 handler never ran",
+    "Simulated input (sandbox, not the script)"
+   ],
+   "lua_not_contains": [
+    "no logged calls inside the handler"
+   ],
+   "kind": "surface",
+   "group": "callbacks",
+   "notes": "Handlers that only run on input: MouseButton1Click, Activated, MouseEnter, FocusLost, InputBegan/InputEnded (per key checked), PlayerAdded/PlayerRemoving, CharacterAdded, Chatted, Touched, Triggered, OnClientEvent. After the script goes idle the sandbox logger fires each once with fake input, marked as simulated; a BindableEvent nobody fires says 'handler never ran'."
   },
   "s40-method-call-syntax": {
    "callees": [

@@ -118,6 +118,7 @@ unsafe extern "C-unwind" {
     pub fn rove_envlog_clear(state: *mut lua_State);
     pub fn rove_envlog_track(state: *mut lua_State, p: *const c_void);
     pub fn rove_envlog_take_freed(state: *mut lua_State, f: unsafe extern "C" fn(*const c_void, *mut c_void), user: *mut c_void);
+    pub fn rove_envlog_fn_proto(state: *mut lua_State, idx: c_int) -> *const c_void;
     pub fn rove_envlog_totalbytes(state: *mut lua_State) -> usize;
 }
 

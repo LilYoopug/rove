@@ -346,6 +346,21 @@ e("h28-infinite-loop", "hostile", "tasks",
   "Slow: a non-yielding infinite loop in a spawned thread after some logged work. The run must still end (time_limit) and the .lua is complete up to that point. Plain mode skips it (it would hang the sandbox).",
   slow=True, skip_plain=True, flags=["file_write", "env"], max_seconds=15, end_reasons=["time_limit", "error"])
 
+e("h29-hook-bodies", "hostile", "hooks",
+  "What a hook does shows inside the hook: a hookfunction(print) replacement that writes a file, a __namecall hook that copies to the clipboard on GetService, an __index hook that calls identifyexecutor. Each body's calls are in the replacement function, not loose after the hook line.",
+  flags=["hook", "file_write", "clipboard"], callees=["hookfunction", "hookmetamethod", "writefile", "setclipboard"],
+  lua_contains=['hookfunction(print, function(...) -- L5', '\twritefile("hooked-print.txt", "through the print hook") -- L6',
+                '\tsetclipboard("namecall ReplicatedStorage") -- L14', '\tidentifyexecutor() -- L22'])
+e("s30-simulated-callbacks", "surface", "callbacks",
+  "Handlers that only run on input: MouseButton1Click, Activated, MouseEnter, FocusLost, InputBegan/InputEnded (per key checked), PlayerAdded/PlayerRemoving, CharacterAdded, Chatted, Touched, Triggered, OnClientEvent. After the script goes idle the sandbox logger fires each once with fake input, marked as simulated; a BindableEvent nobody fires says 'handler never ran'.",
+  flags=["file_write", "clipboard"], event_kinds=["connect"], callees=["writefile", "setclipboard", "identifyexecutor"],
+  lua_contains=["-- simulated by the env logger, not the script: after the script went idle it fired TextButton.MouseButton1Click()",
+                '\twritefile("click.txt", "clicked")', "TextBox.FocusLost(true", '\twritefile("key-f.txt", "F")', '\twritefile("key-g.txt", "G")',
+                '\tsetclipboard("F up")', '\twritefile("joined.txt"', '\twritefile("left.txt"', '\twritefile("char.txt"', '\twritefile("chat.txt", "hello")',
+                '\twritefile("touch.txt", "SimulatedPart")', '\twritefile("prompt.txt"', '\twritefile("remote.txt", "0")',
+                "-- L33 handler never ran", "Simulated input (sandbox, not the script)"],
+  lua_not_contains=["no logged calls inside the handler"])
+
 doc = {
   "schema": 1,
   "about": "Env logger corpus expectations (C3). Keys: tools/corpus_driver.py ENTRY_KEYS. Lists are 'must include' unless *_absent/_not_; a callee/lua string with '|' / '||' accepts any alternative. Callee names: executor/builtin canonical name or alias as used; Roblox methods as 'Class:Method' or ':Method'.",

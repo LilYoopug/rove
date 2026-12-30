@@ -768,6 +768,15 @@ fn write_input_object(lua: &Lua, ctx: &WorldRef, id: &str, type_value: Json,
     Ok(0)
 }
 
+/// A fresh InputObject for the env logger's simulated input (sandbox only):
+/// `kind` is its UserInputType, `key` its KeyCode, `state` its UserInputState.
+pub(crate) fn simulated_input_object(lua: &Lua, ctx: &WorldRef, n: u32, kind: &str, key: &str, state: &str) -> mlua::Result<Value> {
+    let id = format!("__envlog_input_{n}");
+    let event = json!({"position": [120, 80, 0], "delta": [0, 0, 0]});
+    write_input_object(lua, ctx, &id, enum_json_lua(lua, "UserInputType", kind)?, enum_json_lua(lua, "KeyCode", key)?, state, &event)?;
+    world::instance(lua, ctx, &id)
+}
+
 fn get_input(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Option<Value>> {
     if !world::is_a(ctx, id, "InputObject")
         || !matches!(
