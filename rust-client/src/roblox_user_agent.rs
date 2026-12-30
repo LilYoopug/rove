@@ -39,6 +39,9 @@ pub const FALLBACK_VERSION: &str = roblox_builds::NEWEST.version;
 /// that version when its build is baked in, else the newest baked one. What
 /// the User-Agent carries, so it always names the build whose keys and git
 /// hash Rove sends (`roblox_builds::presented`).
+// The session worker reads the whole build (`roblox_builds::presented`); the
+// desktop app and rove-web only need its version.
+#[allow(dead_code)]
 pub fn presented_version(live: Option<&str>) -> &'static str {
     roblox_builds::presented(live).version
 }
