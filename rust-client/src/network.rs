@@ -27,7 +27,59 @@ pub(crate) fn set_public_only() {
     if cfg!(test) || crate::egress::active() || std::env::var_os("ROVE_CLIENT_HTTP_PROXY_FILE").is_some() {
         return;
     }
+    let _ = OWN_ADDRESSES.set(own_addresses());
     PUBLIC_ONLY.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// This machine's own addresses (its interfaces'), public ones included: a sandbox script must
+/// not reach the runner's services through the runner's own public address either.
+static OWN_ADDRESSES: std::sync::OnceLock<Vec<std::net::IpAddr>> = std::sync::OnceLock::new();
+
+#[cfg(unix)]
+fn own_addresses() -> Vec<std::net::IpAddr> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    let mut out = Vec::new();
+    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs fills `head` with a list we only read and then free once.
+    unsafe {
+        if libc::getifaddrs(&mut head) != 0 {
+            return out;
+        }
+        let mut at = head;
+        while !at.is_null() {
+            let addr = (*at).ifa_addr;
+            if !addr.is_null() {
+                match (*addr).sa_family as i32 {
+                    libc::AF_INET => {
+                        let a = &*(addr as *const libc::sockaddr_in);
+                        out.push(IpAddr::V4(Ipv4Addr::from(u32::from_be(a.sin_addr.s_addr))));
+                    }
+                    libc::AF_INET6 => {
+                        let a = &*(addr as *const libc::sockaddr_in6);
+                        out.push(IpAddr::V6(Ipv6Addr::from(a.sin6_addr.s6_addr)));
+                    }
+                    _ => {}
+                }
+            }
+            at = (*at).ifa_next;
+        }
+        libc::freeifaddrs(head);
+    }
+    out
+}
+
+#[cfg(not(unix))]
+fn own_addresses() -> Vec<std::net::IpAddr> {
+    Vec::new()
+}
+
+/// Whether the env-log sandbox may connect to `ip`: public, and not one of this machine's own.
+fn reachable(ip: std::net::IpAddr, own: &[std::net::IpAddr]) -> bool {
+    let plain = match ip {
+        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map(std::net::IpAddr::V4).unwrap_or(ip),
+        v4 => v4,
+    };
+    is_public(plain) && !own.contains(&plain)
 }
 
 /// Whether `ip` is a public address (the env-log sandbox's guard).
@@ -57,7 +109,8 @@ fn keep_public(addresses: Vec<std::net::SocketAddr>, public_only: bool) -> io::R
     if !public_only {
         return Ok(addresses);
     }
-    let kept: Vec<_> = addresses.into_iter().filter(|a| is_public(a.ip())).collect();
+    let own = OWN_ADDRESSES.get().map(Vec::as_slice).unwrap_or(&[]);
+    let kept: Vec<_> = addresses.into_iter().filter(|a| reachable(a.ip(), own)).collect();
     if kept.is_empty() {
         return Err(io::Error::new(ErrorKind::PermissionDenied, "env log sandbox: local and private addresses can't be reached"));
     }
@@ -2242,6 +2295,13 @@ mod tests {
         assert_eq!(keep_public(mixed.clone(), true).unwrap(), vec!["1.1.1.1:80".parse::<SocketAddr>().unwrap()]);
         assert_eq!(keep_public(mixed, false).unwrap().len(), 2);
         assert!(keep_public(vec!["10.0.0.1:443".parse().unwrap()], true).is_err());
+        // The machine's own public address is refused too (the runner's services answer there).
+        let own: Vec<IpAddr> = vec!["149.28.67.232".parse().unwrap()];
+        assert!(!reachable("149.28.67.232".parse().unwrap(), &own));
+        assert!(!reachable("::ffff:149.28.67.232".parse().unwrap(), &own));
+        assert!(reachable("1.1.1.1".parse().unwrap(), &own));
+        // This machine's interfaces are listed (loopback at least).
+        assert!(own_addresses().iter().any(|a| a.is_loopback()));
     }
 
     fn trace_test_path() -> PathBuf {
