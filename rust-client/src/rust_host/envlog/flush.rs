@@ -341,7 +341,11 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
                 // Past the site's budget a plain call only counts toward its
                 // Repeat: skip converting its values (P3), unless it may be
                 // kept on its own (a secret in a string argument, a table).
-                let seen = run.flush.call_seen.entry(Site { pc: tag_pc("call"), ..site }).or_default();
+                // Per callee: an obfuscator's VM makes every call from one
+                // line (often one CALL), and one budget for all of them would
+                // fold a single print into thousands of other calls.
+                let callee_tag = if namecall { tag_pc(method.as_deref().unwrap_or("")) } else { callee_ptr as u32 ^ (callee_ptr >> 32) as u32 };
+                let seen = run.flush.call_seen.entry(Site { pc: tag_pc("call") ^ callee_tag.rotate_left(7), ..site }).or_default();
                 *seen += 1;
                 let light = *seen > run.builder.caps().site_budget as u64 + 1
                     && light_callee(namecall, method.as_deref(), named.as_ref())
@@ -1185,8 +1189,24 @@ fn submit_inner(run: &mut Run, ev: Event, light: bool) {
 }
 
 fn site_pc(ev: &Event) -> u32 {
-    // Distinguish sites on one line by the event's kind tag.
-    tag_pc(ev.kind.tag())
+    // Distinguish sites on one line by the event's kind tag and, for calls,
+    // by what is called: obfuscated scripts (Luraph and the like) run all of
+    // their code on one line through one interpreter loop, and a shared
+    // budget folded their few real calls (a print) into the noise.
+    let tag = tag_pc(ev.kind.tag());
+    match &ev.kind {
+        EventKind::Call { callee, .. } => {
+            let key = match callee {
+                Callee::Executor { name, .. } | Callee::Builtin { name } => format!("f:{name}"),
+                Callee::Method { class, method, .. } => format!("m:{class}:{method}"),
+                Callee::GameFunc { name, script, line } => format!("g:{name:?}:{script:?}:{line}"),
+                Callee::ScriptFunc { vid, line, .. } => format!("s:{vid:?}:{line}"),
+                Callee::Unknown { vid } => format!("u:{vid:?}"),
+            };
+            tag ^ tag_pc(&key).rotate_left(11)
+        }
+        _ => tag,
+    }
 }
 
 fn is_remote_call(kind: &EventKind) -> bool {

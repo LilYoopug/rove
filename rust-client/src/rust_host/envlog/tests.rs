@@ -369,3 +369,15 @@ fn live_requests_page_summary_and_lua() {
     assert!(runs.as_array().is_some_and(|r| r.iter().any(|x| x["run"] == json!(log.run))), "{runs}");
     assert!(super::live_request(lua, "page", &json!({"run": "nope"})).is_err());
 }
+
+#[test]
+fn one_line_vm_keeps_a_print_after_thousands_of_other_calls() {
+    // Luraph-style: the whole script on one line, thousands of calls from one
+    // site, then a print. The print must still be its own event.
+    let (_, log) = run_logged("local f = rawequal for i = 1, 3000 do f(i, i) end print('hi from vm') warn('w') return 1");
+    let p = calls(&log, "print");
+    assert_eq!(p.len(), 1, "{}", dump(&log));
+    assert_eq!(calls(&log, "warn").len(), 1);
+    let lua = crate::envlog::lua_out::render(&log, &Default::default()).text;
+    assert!(lua.contains("print(\"hi from vm\")"), "{lua}");
+}
