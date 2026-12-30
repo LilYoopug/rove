@@ -995,3 +995,40 @@ fn a_part_written_before_the_physics_step_goes_out_stepped() {
         }
     }
 }
+
+#[test]
+fn a_costly_topology_rescan_waits_unless_a_part_is_about_to_be_simulated_or_this_client_changed_the_world() {
+    let store = world();
+    let view = store.view();
+    let mut sender = OwnedPartPoses::default();
+    sender.ensure_topology(&view, &parents());
+    assert_eq!(sender.topology.borrow().scans, 1);
+    // A world change after a scan that took 0.1 s: the old links stand for
+    // up to a second.
+    let big = DEFER_WORLD_NODES;
+    // In a small world it rescans at once whatever the cost.
+    sender.topology.get_mut().last_scan = Some((std::time::Instant::now(), 0.1, 10));
+    sender.topology.get_mut().ready = false;
+    sender.ensure_topology(&view, &parents());
+    assert_eq!(sender.topology.borrow().scans, 2);
+    sender.topology.get_mut().last_scan = Some((std::time::Instant::now(), 0.1, big));
+    sender.topology.get_mut().ready = false;
+    sender.ensure_topology(&view, &parents());
+    assert_eq!((sender.topology.borrow().scans, sender.topology.borrow().scans_deferred), (2, 1));
+    assert!(!sender.topology_current());
+    // A part about to be simulated asks for a current one.
+    sender.force_topology();
+    sender.ensure_topology(&view, &parents());
+    assert_eq!(sender.topology.borrow().scans, 3);
+    assert!(sender.topology_current());
+    // So does a change this client made itself.
+    sender.topology.get_mut().last_scan = Some((std::time::Instant::now(), 0.1, big));
+    sender.local_world_changed();
+    sender.ensure_topology(&view, &parents());
+    assert_eq!(sender.topology.borrow().scans, 4);
+    // A cheap scan never waits.
+    sender.topology.get_mut().last_scan = Some((std::time::Instant::now(), 0.0001, big));
+    sender.topology.get_mut().ready = false;
+    sender.ensure_topology(&view, &parents());
+    assert_eq!(sender.topology.borrow().scans, 5);
+}

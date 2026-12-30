@@ -302,8 +302,9 @@ pub(crate) struct Simulation {
     granted_given_up: BTreeMap<&'static str, u64>,
     /// Server writes to a handed-over body: (window start, count).
     reseeds: HashMap<String, (f64, u32)>,
-    /// When (simulation clock) and how long (wall seconds) the last rebuild.
-    last_build: Option<(f64, f64)>,
+    /// When (simulation clock) and how long (wall seconds) the last rebuild
+    /// took, and the world's size then.
+    last_build: Option<(f64, f64, usize)>,
     /// The colliders were dropped since the last rebuild (none to step on).
     colliders_dropped: bool,
     scene_rebuilds_deferred: u64,
@@ -525,7 +526,7 @@ impl Simulation {
             let us = spent.as_micros() as u64;
             self.scene_build_us[0] += us;
             self.scene_build_us[1] = self.scene_build_us[1].max(us);
-            self.last_build = Some((f64::NAN, spent.as_secs_f64()));
+            self.last_build = Some((f64::NAN, spent.as_secs_f64(), view.node_count()));
         } else if !self.pose_changes.is_empty() {
             self.scene.refresh_poses(view, &self.pose_changes);
             self.scene_pose_refreshes += 1;
@@ -538,8 +539,10 @@ impl Simulation {
     /// membership a moment longer and only takes the received pose changes.
     /// A scene whose colliders were dropped is always rebuilt.
     fn refresh_scene_at(&mut self, view: &WorldView, parents: &HashMap<String, String>, now: f64) {
-        let wait = self.last_build.map_or(0., |(_, cost)| (cost * SCENE_REBUILD_COST_FACTOR).min(SCENE_STALE_LIMIT));
-        let since = self.last_build.map_or(f64::INFINITY, |(at, _)| if at.is_finite() { now - at } else { 0. });
+        // Small worlds (DEFER_WORLD_NODES) always rebuild at once.
+        let wait = self.last_build.filter(|(_, _, nodes)| *nodes >= super::DEFER_WORLD_NODES)
+            .map_or(0., |(_, cost, _)| (cost * SCENE_REBUILD_COST_FACTOR).min(SCENE_STALE_LIMIT));
+        let since = self.last_build.map_or(f64::INFINITY, |(at, _, _)| if at.is_finite() { now - at } else { 0. });
         if self.dirty && !self.colliders_dropped && wait >= SCENE_DEFER_MIN && (0. ..wait).contains(&since)
             && !self.pose_changes.iter().any(|id| view.class_name(id) == Some("Terrain"))
         {
@@ -717,7 +720,17 @@ impl Simulation {
                 "received_owner":received_owner,"cframe":cframe});
             // Not ours, anchored, part of a character or a jointed assembly,
             // outside Workspace: nothing to send, as before.
-            match owner.frame(view, parents, scope, &id, &intent) {
+            let mut framed = owner.frame(view, parents, scope, &id, &intent);
+            // A part about to be simulated is judged on a current topology
+            // (a rescan may have been waiting; see TOPOLOGY_COST_FACTOR).
+            let room = self.granted.len() < GRANTED_BODY_LIMIT && self.bodies.len() < LIMIT;
+            if room && !self.given_up.contains_key(&id)
+                && framed.as_ref().is_ok_and(|(frame, _)| in_motion(frame)) && !owner.topology_current()
+            {
+                owner.force_topology();
+                framed = owner.frame(view, parents, scope, &id, &intent);
+            }
+            match framed {
                 Ok((frame, _)) => {
                     self.grant_retries.remove(&id);
                     if !self.seed_granted(&id, intent.clone(), frame, now) {
@@ -746,7 +759,15 @@ impl Simulation {
             if let Some(cframe) = scene::received_cframe(view, id) {
                 intent["cframe"] = cframe;
             }
-            if let Ok((frame, _)) = owner.frame(view, parents, scope, id, &intent) {
+            let mut framed = owner.frame(view, parents, scope, id, &intent);
+            let room = self.granted.len() < GRANTED_BODY_LIMIT && self.bodies.len() < LIMIT;
+            if room && framed.as_ref().is_ok_and(|(frame, _)| in_motion(frame) && !self.given_up.contains_key(id))
+                && !owner.topology_current()
+            {
+                owner.force_topology();
+                framed = owner.frame(view, parents, scope, id, &intent);
+            }
+            if let Ok((frame, _)) = framed {
                 if in_motion(&frame) && !self.given_up.contains_key(id) {
                     // Launched after the grant: simulated from here.
                     launched.push((id.clone(), intent, frame));
@@ -7405,7 +7426,7 @@ mod scene_cache_tests {
         }
         assert_eq!(sim.scene_builds, 1);
         // Pretend the last rebuild took 0.1 s: the next may wait 1 s.
-        sim.last_build = Some((2. / 60., 0.1));
+        sim.last_build = Some((2. / 60., 0.1, super::DEFER_WORLD_NODES));
         let far = vec![json!({"kind":"set","sequence":9,"id":"1:30","fields":{"CanCollide":false}})];
         sim.observe_scene_actions(&far);
         assert!(sim.dirty && !sim.scene.colliders.is_empty(), "the moving body keeps its colliders");
@@ -7418,15 +7439,20 @@ mod scene_cache_tests {
         sim.advance(&mut owner, &view, &parents, 9, true, 1.1);
         assert_eq!(sim.scene_builds, 2, "rebuilt once the wait is over");
         // A change this client made itself drops the colliders: rebuilt now.
-        sim.last_build = Some((1.1, 0.1));
+        sim.last_build = Some((1.1, 0.1, super::DEFER_WORLD_NODES));
         sim.local_world_changed();
         sim.advance(&mut owner, &view, &parents, 9, true, 1.12);
         assert_eq!(sim.scene_builds, 3);
         // Cheap rebuilds never wait.
-        sim.last_build = Some((1.12, 0.0001));
+        sim.last_build = Some((1.12, 0.0001, super::DEFER_WORLD_NODES));
+        sim.observe_scene_actions(&far);
+        sim.advance(&mut owner, &view, &parents, 9, true, 1.125);
+        assert_eq!(sim.scene_builds, 4);
+        // Nor does a small world's.
+        sim.last_build = Some((1.125, 0.1, 100));
         sim.observe_scene_actions(&far);
         sim.advance(&mut owner, &view, &parents, 9, true, 1.13);
-        assert_eq!(sim.scene_builds, 4);
+        assert_eq!(sim.scene_builds, 5);
     }
 
     #[test]
