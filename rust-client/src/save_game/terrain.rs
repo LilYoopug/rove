@@ -752,6 +752,7 @@ impl Liquid {
         self.tiles.insert(key,WetTile {layer,slot:slot as u16,sampled:Default::default()});
     }
     pub(crate) fn empty(&self)->bool { self.tiles.is_empty() }
+    pub(crate) fn tiles(&self)->usize { self.tiles.len() }
     // Conservative broad phase: a wet 8-cell tile spans 32 studs.
     // Large sweeps use the regular solver rather than scanning the map.
     pub(crate) fn may_overlap(&self,low:[f64;3],high:[f64;3])->bool {

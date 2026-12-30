@@ -223,6 +223,8 @@ fn in_motion(frame: &PartFrame) -> bool {
 }
 const GRANT_RETRY_SECONDS: f64 = 2.;
 pub(crate) struct Simulation {
+    /// Water packets applied, and dropped because a step held the grid.
+    water_packets: [u64; 2],
     bodies: BTreeMap<String, Body>,
     scene: Scene,
     dirty: bool,
@@ -315,6 +317,7 @@ impl Default for Simulation {
             granted: HashSet::new(),
             granted_bodies_seeded: 0,
             granted_bodies_reseeded: 0,
+            water_packets: [0; 2],
         }
     }
 }
@@ -421,7 +424,23 @@ impl Simulation {
     }
     pub(super) fn receive_water(&mut self,packet:&[u8]) {
         let water=self.scene.water.get_or_insert_with(Default::default);
-        if let Some(grid)=Arc::get_mut(water) { grid.receive(packet); }
+        if let Some(grid)=Arc::get_mut(water) { grid.receive(packet); self.water_packets[0]+=1; }
+        else { self.water_packets[1]+=1; }
+    }
+    /// Where each granted body is now and the received water in its
+    /// column: the highest wet cell top within 256 studs of it.
+    fn granted_water(&self) -> Value {
+        let grid = self.water_grid();
+        self.granted.iter().take(4).filter_map(|id| {
+            let body = self.bodies.get(id)?;
+            let p = body.frame.position;
+            let cell = p.map(|v| (v / 4.).floor() as i32);
+            let surface = grid.and_then(|g| (-64..=64).rev().find_map(|dy| {
+                let y = cell[1] + dy;
+                g.cell([cell[0],y,cell[2]]).map(|pair| f64::from(y)*4. + f64::from(pair[1])/255.*4.)
+            }));
+            Some(json!({"id":id,"position":p,"linear":body.frame.linear,"water_surface":surface}))
+        }).collect::<Vec<_>>().into()
     }
     fn refresh_scene(&mut self, view: &WorldView, parents: &HashMap<String, String>) {
         if self.pose_changes.iter().any(|id|view.class_name(id)==Some("Terrain")) { self.dirty=true; }
@@ -1293,6 +1312,13 @@ impl Simulation {
         seats
     }
     pub fn report(&self, submitted: bool) -> Value {
+        let mut report = self.report_fields(submitted);
+        report["granted_water"] = self.granted_water();
+        report["water_packets"] = json!(self.water_packets);
+        report["water_tiles"] = json!(self.water_grid().map_or(0,|g|g.tiles()));
+        report
+    }
+    fn report_fields(&self, submitted: bool) -> Value {
         json!({"model":if submitted {"python_submitted_owned_box_overlap"} else {"isolated_boxes_gravity_single_body_velocity_static_contacts"},
             "scene_builds":self.scene_builds,"scene_rereads":self.scene_rereads,"granted_part_frames":self.granted_parts_sent,"granted_bodies":self.granted.len(),"granted_bodies_seeded":self.granted_bodies_seeded,"granted_bodies_reseeded":self.granted_bodies_reseeded,"grant_candidates":self.grant_candidates,"grant_rejected":self.grant_rejected,"grant_samples":self.grant_samples,"waking_parts":self.waking.len(),"scene_pose_refreshes":self.scene_pose_refreshes,"active_bodies":self.bodies.len(),"physical_steps":self.steps,"simulated_body_seconds":self.seconds,
             "discarded_wall_seconds":self.discarded_seconds,"contact_begins_prepared":self.begins,
