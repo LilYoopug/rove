@@ -125,6 +125,9 @@ pub(crate) fn finish(lua: &Lua, names: &HashMap<usize, String>, secret: &dyn Fn(
     (algs, note)
 }
 
+/// Lifted statements past which a function is not rebuilt (see rebuild).
+const MAX_STMTS: usize = 12_000;
+
 thread_local! {
     static DROPPED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static MULT: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
@@ -481,6 +484,10 @@ fn rebuild(g: &Graph, ix: &Index, closure: u32, frames: &[u32], secret: &dyn Fn(
                 ok = false;
                 break;
             };
+            if lf.stmts.len() > MAX_STMTS {
+                ok = false;
+                break;
+            }
             if lf.score < 3 || lf.outputs.is_empty() || !lf.opaque.is_empty() || lf.outputs.iter().all(|o| matches!(o, lift::Ex::Lit(_))) {
                 ok = false;
                 break;
@@ -536,6 +543,15 @@ fn rebuild(g: &Graph, ix: &Index, closure: u32, frames: &[u32], secret: &dyn Fn(
         }
     }
     let lf0 = lifted.first()?.clone();
+    // A body this long is a recursion or an interpreter written out, not a cipher (the largest
+    // in the recon corpus is about 4,000): writing it out ignored the time limit (qa1's fib(20),
+    // 54,726 statements, took 20 s past it).
+    if lf0.stmts.len() > MAX_STMTS {
+        if std::env::var("ROVE_RECON_DEBUG").is_ok() {
+            eprintln!("recon: {} statements, over {MAX_STMTS}: not rebuilt", lf0.stmts.len());
+        }
+        return None;
+    }
     let root_name = emit::sanitize(&fn_name(g, root).unwrap_or_else(|| match g.proto_of_frame(root) {
         Some(p) if p.line > 0 => format!("fn_L{}", p.line),
         _ => "encrypt".into(),
