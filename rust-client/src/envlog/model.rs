@@ -106,6 +106,9 @@ pub struct EnvLog {
     /// Severity order (§7.5).
     pub flags: Vec<FlagCount>,
     pub state: RunStateKind,
+    /// The data trace and crypto report (envcrypto); absent in older logs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crypto: Option<Box<super::crypto::CryptoLog>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

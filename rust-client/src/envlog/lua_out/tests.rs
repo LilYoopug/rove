@@ -41,6 +41,7 @@ impl B {
             counters: Counters::default(),
             flags: vec![],
             state: RunStateKind::Ended { reason: "script finished".into() },
+            crypto: None,
         };
         Self { log, seq: 0 }
     }

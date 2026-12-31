@@ -17,6 +17,7 @@ pub(crate) use collapse::digit_run;
 mod instance;
 mod literal;
 mod names;
+pub(crate) mod trace;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -144,6 +145,9 @@ fn render_pass(log: &EnvLog, opts: &LuaOptions, an: &analyze::Analysis, force_r:
     r.fallback_bad = bad.clone();
     r.render_head();
     let body_cut = r.out.cut_at;
+    if let Some(c) = log.crypto.as_deref() {
+        trace::inline(&mut r.out, log, c);
+    }
     // The .lua's own cut is where the body stopped: said there, before the
     // event cap's section.
     if let Some(seq) = body_cut {
@@ -186,6 +190,12 @@ fn render_pass(log: &EnvLog, opts: &LuaOptions, an: &analyze::Analysis, force_r:
         }
     }
     let cut_at = body_cut;
+    if let Some(c) = log.crypto.as_deref() {
+        r.blank_line();
+        for line in trace::section(c) {
+            r.comment_line(&line);
+        }
+    }
     r.blank_line();
     for line in footer(log) {
         r.comment_line(&line);

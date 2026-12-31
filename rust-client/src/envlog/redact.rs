@@ -130,6 +130,12 @@ impl SecretMatcher {
         self
     }
 
+    /// Whether `s` (6 bytes or more) is a piece of a secret: the data trace
+    /// hides a string.sub of a cookie as well as the cookie.
+    pub fn holds_piece(&self, s: &[u8]) -> bool {
+        s.len() >= 6 && self.patterns.iter().any(|(p, _, _)| p.len() >= 16 && p.windows(s.len()).any(|w| w == s))
+    }
+
     /// The shortest pattern: a shorter string cannot hold a secret.
     pub fn min_len(&self) -> usize {
         self.patterns.iter().map(|(p, _, _)| p.len()).filter(|n| *n > 0).min().unwrap_or(usize::MAX >> 1)

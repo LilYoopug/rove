@@ -411,6 +411,22 @@ e("s66-lt-root-loop", "surface", "callbacks",
   "s60 whose main thread ends in while true do task.wait(1) end: root_done stays false, so on a334046d7 the run never goes idle and never simulates.",
   **dict(LT_COMMON, max_seconds=20, end_reasons=["time_limit", "idle"]))
 
+# envcrypto (30 Dec): the data trace's crypto scripts (c00-c09, plain, one-line and VM-shaped),
+# their entries in crypto_entries.json. Every other script must name no algorithm (no false
+# positives); "unknown algorithm" structure notes are allowed.
+NO_ALGORITHM = r"^-- algorithm: (?!unknown)"
+# r11 really scrambles with bit32.bxor(c, 7) and an ANSI C LCG (1103515245, 12345): true positives.
+REAL_CRYPTO = {"r11-obfuscated-loader": ["-- algorithm: single-byte XOR", "key byte: 0x07", "-- algorithm: LCG (ANSI C rand)"]}
+for name, entry in S.items():
+    if name in REAL_CRYPTO:
+        entry["lua_contains"] = list(entry.get("lua_contains", [])) + REAL_CRYPTO[name]
+        continue
+    entry["lua_not_regex"] = list(entry.get("lua_not_regex", [])) + [NO_ALGORITHM]
+with open(os.path.join(HERE, "crypto_entries.json")) as f:
+    for name, entry in json.load(f).items():
+        assert name not in S, name
+        S[name] = entry
+
 doc = {
   "schema": 1,
   "about": "Env logger corpus expectations (C3). Keys: tools/corpus_driver.py ENTRY_KEYS. Lists are 'must include' unless *_absent/_not_; a callee/lua string with '|' / '||' accepts any alternative. Callee names: executor/builtin canonical name or alias as used; Roblox methods as 'Class:Method' or ':Method'.",

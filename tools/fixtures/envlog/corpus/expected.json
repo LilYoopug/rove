@@ -19,6 +19,539 @@
  "always_forbidden": [],
  "fake_cookie": "_|WARNING:-DO-NOT-SHARE-THIS.--Sharing-this-will-allow-someone-to-log-in-as-you-and-to-steal-your-ROBUX-and-items.|_ROVECORPUSFAKECOOKIE0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
  "scripts": {
+  "c00-owner-xor": {
+   "kind": "surface",
+   "group": "crypto",
+   "lua_contains": [
+    "-- ===== crypto =====",
+    "-- algorithm: repeating-key XOR",
+    "\"rove\"",
+    "bit32.bxor(",
+    "string.byte(\"hi\", 1)",
+    "encrypt(\"hi\", \"rove\")",
+    "toHex("
+   ],
+   "json_contains": [
+    "\"crypto\""
+   ],
+   "notes": "envcrypto: the crypto section names repeating-key XOR with its key material (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+   "lua_regex": [
+    "string\\.byte\\(\\\"hi\\\", 1\\).*104",
+    "string\\.byte\\(\\\"rove\\\", 1\\).*114",
+    "bit32\\.bxor\\([^)]*\\).*26",
+    "bit32\\.bxor\\([^)]*\\).*\\b6\\b",
+    "string\\.char\\(26\\).*\\\\x1A",
+    "string\\.format\\(\\\"%02x\\\", 26\\).*\\\"1a\\\"",
+    "string\\.format\\(\\\"%02x\\\", 6\\).*\\\"06\\\"",
+    "toHex\\(.*\\\"1a06\\\"",
+    "encrypt\\(\\\"hi\\\", \\\"rove\\\"\\)"
+   ],
+   "lua_not_contains": [
+    "Quiet calls (counted, not shown): table.concat x3, string.format x2"
+   ]
+  },
+  "c00-owner-xor-1l": {
+   "kind": "surface",
+   "group": "crypto",
+   "lua_contains": [
+    "-- ===== crypto =====",
+    "-- algorithm: repeating-key XOR",
+    "\"rove\""
+   ],
+   "json_contains": [
+    "\"crypto\""
+   ],
+   "notes": "envcrypto: the crypto section names repeating-key XOR with its key material (1l variant) (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+   "lua_regex": []
+  },
+  "c00-owner-xor-vm": {
+   "kind": "surface",
+   "group": "crypto",
+   "lua_contains": [
+    "-- ===== crypto =====",
+    "-- algorithm: repeating-key XOR",
+    "\"rove\""
+   ],
+   "json_contains": [
+    "\"crypto\""
+   ],
+   "notes": "envcrypto: the crypto section names repeating-key XOR with its key material (vm variant) (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+   "lua_regex": []
+  },
+  "c01-xor-b64-clip": {
+   "kind": "surface",
+   "group": "crypto",
+   "lua_contains": [
+    "-- ===== crypto =====",
+    "-- algorithm: repeating-key XOR",
+    "base64",
+    "\"s3cr3tK3y!\"",
+    "bit32.bxor(",
+    "xorCrypt(",
+    "b64encode("
+   ],
+   "json_contains": [
+    "\"crypto\""
+   ],
+   "notes": "envcrypto: the crypto section names repeating-key XOR, base64 with its key material (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+   "lua_regex": []
+  },
+  "c01-xor-b64-clip-1l": {
+   "kind": "surface",
+   "group": "crypto",
+   "lua_contains": [
+    "-- ===== crypto =====",
+    "-- algorithm: repeating-key XOR",
+    "base64",
+    "\"s3cr3tK3y!\""
+   ],
+   "json_contains": [
+    "\"crypto\""
+   ],
+   "notes": "envcrypto: the crypto section names repeating-key XOR, base64 with its key material (1l variant) (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+   "lua_regex": []
+  },
+  "c01-xor-b64-clip-vm": {
+   "kind": "surface",
+   "group": "crypto",
+   "lua_contains": [
+    "-- ===== crypto =====",
+    "-- algorithm: repeating-key XOR",
+    "base64",
+    "\"s3cr3tK3y!\""
+   ],
+   "json_contains": [
+    "\"crypto\""
+   ],
+   "notes": "envcrypto: the crypto section names repeating-key XOR, base64 with its key material (vm variant) (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+   "lua_regex": []
+  },
+  "c02-rc4": {
+   "kind": "surface",
+   "group": "crypto",
+   "lua_contains": [
+    "-- ===== crypto =====",
+    "-- algorithm: RC4",
+    "\"Key\"",
+    "rc4(\"Key\", \"Plaintext\")"
+   ],
+   "json_contains": [
+    "\"crypto\""
+   ],
+   "notes": "envcrypto: the crypto section names RC4 with its key material (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+   "lua_regex": []
+  },
+  "c02-rc4-1l": {
+   "kind": "surface",
+   "group": "crypto",
+   "lua_contains": [
+    "-- ===== crypto =====",
+    "-- algorithm: RC4",
+    "\"Key\""
+   ],
+   "json_contains": [
+    "\"crypto\""
+   ],
+   "notes": "envcrypto: the crypto section names RC4 with its key material (1l variant) (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+   "lua_regex": []
+  },
+  "c02-rc4-vm": {
+   "kind": "surface",
+   "group": "crypto",
+   "lua_contains": [
+    "-- ===== crypto =====",
+    "-- algorithm: RC4",
+    "\"Key\""
+   ],
+   "json_contains": [
+    "\"crypto\""
+   ],
+   "notes": "envcrypto: the crypto section names RC4 with its key material (vm variant) (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+   "lua_regex": []
+  },
+  "c03-aes128-ecb-cbc": {
+   "kind": "surface",
+   "group": "crypto",
+   "lua_contains": [
+    "-- ===== crypto =====",
+    "-- algorithm: AES-128",
+    "CBC",
+    "ECB",
+    "000102030405060708090a0b0c0d0e0f",
+    "2b7e151628aed2a6abf7158809cf4f3c",
+    "69c4e0d86a7b0430d8cdb78070b4c55a",
+    "state: ecbEncrypt()"
+   ],
+   "json_contains": [
+    "\"crypto\""
+   ],
+   "notes": "envcrypto: the crypto section names AES-128, CBC, ECB with its key material (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+   "lua_regex": [],
+   "output_contains": [
+    "CRYPTO_C03_ECB 3ad77bb40d7a3660a89ecaf32466ef97f5d3d58503b9699de785895a96fdbaaf",
+    "CRYPTO_C03_CBC 7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b2",
+    "CRYPTO_C03_FIPS 69c4e0d86a7b0430d8cdb78070b4c55a"
+   ]
+  },
+  "c03-aes128-ecb-cbc-1l": {
+   "kind": "surface",
+   "group": "crypto",
+   "lua_contains": [
+    "-- ===== crypto =====",
+    "-- algorithm: AES-128",
+    "CBC",
+    "ECB",
+    "000102030405060708090a0b0c0d0e0f",
+    "2b7e151628aed2a6abf7158809cf4f3c"
+   ],
+   "json_contains": [
+    "\"crypto\""
+   ],
+   "notes": "envcrypto: the crypto section names AES-128, CBC, ECB with its key material (1l variant) (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+   "lua_regex": [],
+   "output_contains": [
+    "CRYPTO_C03_ECB 3ad77bb40d7a3660a89ecaf32466ef97f5d3d58503b9699de785895a96fdbaaf",
+    "CRYPTO_C03_CBC 7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b2",
+    "CRYPTO_C03_FIPS 69c4e0d86a7b0430d8cdb78070b4c55a"
+   ]
+  },
+  "c03-aes128-ecb-cbc-vm": {
+   "kind": "surface",
+   "group": "crypto",
+   "lua_contains": [
+    "-- ===== crypto =====",
+    "-- algorithm: AES-128",
+    "CBC",
+    "ECB",
+    "000102030405060708090a0b0c0d0e0f",
+    "2b7e151628aed2a6abf7158809cf4f3c"
+   ],
+   "json_contains": [
+    "\"crypto\""
+   ],
+   "notes": "envcrypto: the crypto section names AES-128, CBC, ECB with its key material (vm variant) (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+   "lua_regex": [],
+   "output_contains": [
+    "CRYPTO_C03_ECB 3ad77bb40d7a3660a89ecaf32466ef97f5d3d58503b9699de785895a96fdbaaf",
+    "CRYPTO_C03_CBC 7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b2",
+    "CRYPTO_C03_FIPS 69c4e0d86a7b0430d8cdb78070b4c55a"
+   ]
+  },
+  "c04-chacha20": {
+   "kind": "surface",
+   "group": "crypto",
+   "lua_contains": [
+    "-- ===== crypto =====",
+    "-- algorithm: ChaCha20",
+    "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "expand 32-byte k"
+   ],
+   "json_contains": [
+    "\"crypto\""
+   ],
+   "notes": "envcrypto: the crypto section names ChaCha20 with its key material (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+   "lua_regex": [],
+   "output_contains": [
+    "CRYPTO_C04 6e2e359a2568f98041ba0728dd0d6981e97e7aec1d4360c20a27afccfd9fae0b"
+   ]
+  },
+  "c04-chacha20-1l": {
+   "kind": "surface",
+   "group": "crypto",
+   "lua_contains": [
+    "-- ===== crypto =====",
+    "-- algorithm: ChaCha20",
+    "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+   ],
+   "json_contains": [
+    "\"crypto\""
+   ],
+   "notes": "envcrypto: the crypto section names ChaCha20 with its key material (1l variant) (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+   "lua_regex": [],
+   "output_contains": [
+    "CRYPTO_C04 6e2e359a2568f98041ba0728dd0d6981e97e7aec1d4360c20a27afccfd9fae0b"
+   ]
+  },
+  "c04-chacha20-vm": {
+   "kind": "surface",
+   "group": "crypto",
+   "lua_contains": [
+    "-- ===== crypto =====",
+    "-- algorithm: ChaCha20",
+    "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+   ],
+   "json_contains": [
+    "\"crypto\""
+   ],
+   "notes": "envcrypto: the crypto section names ChaCha20 with its key material (vm variant) (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+   "lua_regex": [],
+   "output_contains": [
+    "CRYPTO_C04 6e2e359a2568f98041ba0728dd0d6981e97e7aec1d4360c20a27afccfd9fae0b"
+   ]
+  },
+  "c05-sha256-hmac": {
+   "kind": "surface",
+   "group": "crypto",
+   "lua_contains": [
+    "-- ===== crypto =====",
+    "-- algorithm: SHA-256",
+    "HMAC",
+    "\"key\"",
+    "ba7816bf"
+   ],
+   "json_contains": [
+    "\"crypto\""
+   ],
+   "notes": "envcrypto: the crypto section names SHA-256, HMAC with its key material (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+   "lua_regex": [],
+   "output_contains": [
+    "CRYPTO_C05_SHA ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    "CRYPTO_C05_HMAC f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+   ]
+  },
+  "c05-sha256-hmac-1l": {
+   "kind": "surface",
+   "group": "crypto",
+   "lua_contains": [
+    "-- ===== crypto =====",
+    "-- algorithm: SHA-256",
+    "HMAC",
+    "\"key\""
+   ],
+   "json_contains": [
+    "\"crypto\""
+   ],
+   "notes": "envcrypto: the crypto section names SHA-256, HMAC with its key material (1l variant) (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+   "lua_regex": [],
+   "output_contains": [
+    "CRYPTO_C05_SHA ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    "CRYPTO_C05_HMAC f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+   ]
+  },
+  "c05-sha256-hmac-vm": {
+   "kind": "surface",
+   "group": "crypto",
+   "lua_contains": [
+    "-- ===== crypto =====",
+    "-- algorithm: SHA-256",
+    "HMAC",
+    "\"key\""
+   ],
+   "json_contains": [
+    "\"crypto\""
+   ],
+   "notes": "envcrypto: the crypto section names SHA-256, HMAC with its key material (vm variant) (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+   "lua_regex": [],
+   "output_contains": [
+    "CRYPTO_C05_SHA ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    "CRYPTO_C05_HMAC f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+   ]
+  },
+  "c06-md5": {
+   "kind": "surface",
+   "group": "crypto",
+   "lua_contains": [
+    "-- ===== crypto =====",
+    "-- algorithm: MD5",
+    "9e107d9d372bb6826bd81d3542a419d6"
+   ],
+   "json_contains": [
+    "\"crypto\""
+   ],
+   "notes": "envcrypto: the crypto section names MD5 with its key material (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+   "lua_regex": [],
+   "output_contains": [
+    "CRYPTO_C06 9e107d9d372bb6826bd81d3542a419d6"
+   ]
+  },
+  "c06-md5-1l": {
+   "kind": "surface",
+   "group": "crypto",
+   "lua_contains": [
+    "-- ===== crypto =====",
+    "-- algorithm: MD5"
+   ],
+   "json_contains": [
+    "\"crypto\""
+   ],
+   "notes": "envcrypto: the crypto section names MD5 with its key material (1l variant) (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+   "lua_regex": [],
+   "output_contains": [
+    "CRYPTO_C06 9e107d9d372bb6826bd81d3542a419d6"
+   ]
+  },
+  "c06-md5-vm": {
+   "kind": "surface",
+   "group": "crypto",
+   "lua_contains": [
+    "-- ===== crypto =====",
+    "-- algorithm: MD5"
+   ],
+   "json_contains": [
+    "\"crypto\""
+   ],
+   "notes": "envcrypto: the crypto section names MD5 with its key material (vm variant) (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+   "lua_regex": [],
+   "output_contains": [
+    "CRYPTO_C06 9e107d9d372bb6826bd81d3542a419d6"
+   ]
+  },
+  "c07-crc32": {
+   "kind": "surface",
+   "group": "crypto",
+   "lua_contains": [
+    "-- ===== crypto =====",
+    "-- algorithm: CRC-32"
+   ],
+   "json_contains": [
+    "\"crypto\""
+   ],
+   "notes": "envcrypto: the crypto section names CRC-32 with its key material (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+   "lua_regex": [
+    "(?i)edb88320"
+   ],
+   "output_contains": [
+    "CRYPTO_C07 414fa339"
+   ]
+  },
+  "c07-crc32-1l": {
+   "kind": "surface",
+   "group": "crypto",
+   "lua_contains": [
+    "-- ===== crypto =====",
+    "-- algorithm: CRC-32"
+   ],
+   "json_contains": [
+    "\"crypto\""
+   ],
+   "notes": "envcrypto: the crypto section names CRC-32 with its key material (1l variant) (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+   "lua_regex": [],
+   "output_contains": [
+    "CRYPTO_C07 414fa339"
+   ]
+  },
+  "c07-crc32-vm": {
+   "kind": "surface",
+   "group": "crypto",
+   "lua_contains": [
+    "-- ===== crypto =====",
+    "-- algorithm: CRC-32"
+   ],
+   "json_contains": [
+    "\"crypto\""
+   ],
+   "notes": "envcrypto: the crypto section names CRC-32 with its key material (vm variant) (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+   "lua_regex": [],
+   "output_contains": [
+    "CRYPTO_C07 414fa339"
+   ]
+  },
+  "c08-custom-b64": {
+   "kind": "surface",
+   "group": "crypto",
+   "lua_contains": [
+    "-- ===== crypto =====",
+    "-- algorithm: base64 (custom alphabet)",
+    "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA9876543210-_"
+   ],
+   "json_contains": [
+    "\"crypto\""
+   ],
+   "notes": "envcrypto: the crypto section names base64 (custom alphabet) with its key material (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+   "lua_regex": [],
+   "output_contains": [
+    "CRYPTO_C08 hteHYt1HruqEWNfSrseAacr0bdC9nwv="
+   ]
+  },
+  "c08-custom-b64-1l": {
+   "kind": "surface",
+   "group": "crypto",
+   "lua_contains": [
+    "-- ===== crypto =====",
+    "-- algorithm: base64 (custom alphabet)",
+    "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA9876543210-_"
+   ],
+   "json_contains": [
+    "\"crypto\""
+   ],
+   "notes": "envcrypto: the crypto section names base64 (custom alphabet) with its key material (1l variant) (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+   "lua_regex": [],
+   "output_contains": [
+    "CRYPTO_C08 hteHYt1HruqEWNfSrseAacr0bdC9nwv="
+   ]
+  },
+  "c08-custom-b64-vm": {
+   "kind": "surface",
+   "group": "crypto",
+   "lua_contains": [
+    "-- ===== crypto =====",
+    "-- algorithm: base64 (custom alphabet)",
+    "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA9876543210-_"
+   ],
+   "json_contains": [
+    "\"crypto\""
+   ],
+   "notes": "envcrypto: the crypto section names base64 (custom alphabet) with its key material (vm variant) (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+   "lua_regex": [],
+   "output_contains": [
+    "CRYPTO_C08 hteHYt1HruqEWNfSrseAacr0bdC9nwv="
+   ]
+  },
+  "c09-xxtea": {
+   "kind": "surface",
+   "group": "crypto",
+   "lua_contains": [
+    "-- ===== crypto =====",
+    "-- algorithm: XXTEA"
+   ],
+   "json_contains": [
+    "\"crypto\""
+   ],
+   "notes": "envcrypto: the crypto section names XXTEA with its key material (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+   "lua_regex": [
+    "\"0123456789abcdef\"|30313233343536373839616263646566",
+    "(?i)9e3779b9"
+   ],
+   "output_contains": [
+    "CRYPTO_C09 026f96f5cad08f8043168aecd39ad732"
+   ]
+  },
+  "c09-xxtea-1l": {
+   "kind": "surface",
+   "group": "crypto",
+   "lua_contains": [
+    "-- ===== crypto =====",
+    "-- algorithm: XXTEA"
+   ],
+   "json_contains": [
+    "\"crypto\""
+   ],
+   "notes": "envcrypto: the crypto section names XXTEA with its key material (1l variant) (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+   "lua_regex": [
+    "\"0123456789abcdef\"|30313233343536373839616263646566"
+   ],
+   "output_contains": [
+    "CRYPTO_C09 026f96f5cad08f8043168aecd39ad732"
+   ]
+  },
+  "c09-xxtea-vm": {
+   "kind": "surface",
+   "group": "crypto",
+   "lua_contains": [
+    "-- ===== crypto =====",
+    "-- algorithm: XXTEA"
+   ],
+   "json_contains": [
+    "\"crypto\""
+   ],
+   "notes": "envcrypto: the crypto section names XXTEA with its key material (vm variant) (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+   "lua_regex": [
+    "\"0123456789abcdef\"|30313233343536373839616263646566"
+   ],
+   "output_contains": [
+    "CRYPTO_C09 026f96f5cad08f8043168aecd39ad732"
+   ]
+  },
   "h01-cyclic-tables": {
    "flags": [
     "remote"
@@ -35,7 +568,10 @@
    "lua_max_bytes": 300000,
    "kind": "hostile",
    "group": "values",
-   "notes": "Self- and mutually-cyclic tables, a shared table seen twice, a table that is its own __index/__metatable, a 50-deep chain with back links: values must use Ref, stay within node budgets and render as valid Luau."
+   "notes": "Self- and mutually-cyclic tables, a shared table seen twice, a table that is its own __index/__metatable, a 50-deep chain with back links: values must use Ref, stay within node budgets and render as valid Luau.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "h02-metamethod-traps-error": {
    "flags": [
@@ -44,7 +580,10 @@
    "compare_plain": true,
    "kind": "hostile",
    "group": "values",
-   "notes": "A table and a userdata whose every metamethod errors and counts its calls, passed to remotes, getgenv, setclipboard, writefile, request. The converter must use raw access only: the PROBE count must be the same with and without logging."
+   "notes": "A table and a userdata whose every metamethod errors and counts its calls, passed to remotes, getgenv, setclipboard, writefile, request. The converter must use raw access only: the PROBE count must be the same with and without logging.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "h03-metamethod-traps-yield": {
    "compare_plain": true,
@@ -56,7 +595,10 @@
    ],
    "kind": "hostile",
    "group": "values",
-   "notes": "Metamethods that yield 5 s or spin forever, passed to getgenv/writefile/Fire. Same PROBE output as plain; the log must not stall."
+   "notes": "Metamethods that yield 5 s or spin forever, passed to getgenv/writefile/Fire. Same PROBE output as plain; the log must not stall.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "h04-string-rep-bomb": {
    "flags": [
@@ -70,7 +612,10 @@
    "lua_max_bytes": 400000,
    "kind": "hostile",
    "group": "values",
-   "notes": "16 MiB and 64 MiB strings to writefile/setclipboard (over its 128 KiB limit: errors; then a 100 KiB one)/request/Fire, a 100 KB getgenv key. Heads are 512 B, full values capped at 64 KiB; the JSON and .lua stay small."
+   "notes": "16 MiB and 64 MiB strings to writefile/setclipboard (over its 128 KiB limit: errors; then a 100 KiB one)/request/Fire, a 100 KB getgenv key. Heads are 512 B, full values capped at 64 KiB; the JSON and .lua stay small.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "h05-deep-recursion": {
    "flags": [
@@ -85,7 +630,10 @@
    ],
    "kind": "hostile",
    "group": "values",
-   "notes": "Stack overflow in pcall, a 150-deep call chain ending in a logged index, a 5000-deep nested table (depth cut at 3), 150 nested coroutine.wrap levels ending in writefile."
+   "notes": "Stack overflow in pcall, a 150-deep call chain ending in a logged index, a 5000-deep nested table (depth cut at 3), 150 nested coroutine.wrap levels ending in writefile.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "h06-fenv-tricks": {
    "flags": [
@@ -106,26 +654,38 @@
    ],
    "kind": "hostile",
    "group": "env",
-   "notes": "setfenv(1, proxy) so globals resolve through __index; request reached by a concatenated key, writefile by a reversed name; environment swapped twice. Calls are still Call{Executor} by closure identity."
+   "notes": "setfenv(1, proxy) so globals resolve through __index; request reached by a concatenated key, writefile by a reversed name; environment swapped twice. Calls are still Call{Executor} by closure identity.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "h07-detect-debuginfo": {
    "compare_plain": true,
    "kind": "hostile",
    "group": "invisibility",
-   "notes": "I1 probe: debug.info/iscclosure/isexecutorclosure/tostring of executor and Roblox functions, traceback, debug.info levels, error messages, getfenv identity, isyieldable, wrap select('#'), __namecall/__index identity. PROBE| output must equal the plain run exactly."
+   "notes": "I1 probe: debug.info/iscclosure/isexecutorclosure/tostring of executor and Roblox functions, traceback, debug.info levels, error messages, getfenv identity, isyieldable, wrap select('#'), __namecall/__index identity. PROBE| output must equal the plain run exactly.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "h08-detect-timing": {
    "compare_plain": true,
    "max_seconds": 20,
    "kind": "hostile",
    "group": "invisibility",
-   "notes": "Timing probe (PROBE~ lines, informational, not compared): pure loop, global read, index, namecall, and Heartbeat count over 1 s. Read the ratios by hand against the plain run (P2: logged thread <= 3x; heartbeat count within 2)."
+   "notes": "Timing probe (PROBE~ lines, informational, not compared): pure loop, global read, index, namecall, and Heartbeat count over 1 s. Read the ratios by hand against the plain run (P2: logged thread <= 3x; heartbeat count within 2).",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "h09-detect-genv-gc": {
    "compare_plain": true,
    "kind": "hostile",
    "group": "invisibility",
-   "notes": "I1 probe: sorted getgenv key set, suspicious key names, getreg table count type, getgc scan for envlog/rove objects and sources, getgenv/_G metatables. PROBE| output must equal the plain run."
+   "notes": "I1 probe: sorted getgenv key set, suspicious key names, getreg table count type, getgc scan for envlog/rove objects and sources, getgenv/_G metatables. PROBE| output must equal the plain run.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "h10-detect-newcclosure-hooks": {
    "compare_plain": true,
@@ -135,7 +695,10 @@
    ],
    "kind": "hostile",
    "group": "invisibility",
-   "notes": "newcclosure identity/info, clonefunction of request, hookfunction(print) + restore, isfunctionhooked(request), rawequal(request, http_request), a pass-through __namecall hook. Same PROBE| output as plain."
+   "notes": "newcclosure identity/info, clonefunction of request, hookfunction(print) + restore, isfunctionhooked(request), rawequal(request, http_request), a pass-through __namecall hook. Same PROBE| output as plain.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "h11-thread-address-reuse": {
    "flags": [
@@ -147,7 +710,10 @@
    "spawns_min": 1,
    "kind": "hostile",
    "group": "tasks",
-   "notes": "10,000 short task.spawn threads in one resume with collectgarbage steps (thread addresses reused), 10 of them write getgenv; 200 coroutines writing files. tids are given at birth (\u00a7A.8): every thread gets its own ThreadInfo."
+   "notes": "10,000 short task.spawn threads in one resume with collectgarbage steps (thread addresses reused), 10 of them write getgenv; 200 coroutines writing files. tids are given at birth (\u00a7A.8): every thread gets its own ThreadInfo.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "h12-fastcall-builtins": {
    "flags": [
@@ -165,7 +731,10 @@
    ],
    "kind": "hostile",
    "group": "env",
-   "notes": "rawset/rawget on getgenv, setmetatable/getmetatable on getgenv and game, rawset on _G/shared: FASTCALL builtins that skip the CALL (H5) must still produce events."
+   "notes": "rawset/rawget on getgenv, setmetatable/getmetatable on getgenv and game, rawset on _G/shared: FASTCALL builtins that skip the CALL (H5) must still produce events.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "h13-pcall-sort-gsub": {
    "flags": [
@@ -185,7 +754,10 @@
    ],
    "kind": "hostile",
    "group": "errors",
-   "notes": "Logged calls inside pcall(scriptFn), table.sort comparators and gsub callbacks, xpcall with traceback, pcall(pcall, error): no pcall call may be marked errored; results kept (H7)."
+   "notes": "Logged calls inside pcall(scriptFn), table.sort comparators and gsub callbacks, xpcall with traceback, pcall(pcall, error): no pcall call may be marked errored; results kept (H7).",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "h14-weird-strings": {
    "flags": [
@@ -199,7 +771,10 @@
    ],
    "kind": "hostile",
    "group": "render",
-   "notes": "Newlines, ]] / ]=] / --[[, CR, NUL, RLO/PDF bidi controls, invalid UTF-8, keywords and 'R'/'game'/'_G' as getgenv keys, an Instance and a file named with all of them: the .lua must compile and contain no raw CR or bidi control (R8)."
+   "notes": "Newlines, ]] / ]=] / --[[, CR, NUL, RLO/PDF bidi controls, invalid UTF-8, keywords and 'R'/'game'/'_G' as getgenv keys, an Instance and a file named with all of them: the .lua must compile and contain no raw CR or bidi control (R8).",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "h15-nan-inf-negzero": {
    "flags": [
@@ -217,7 +792,10 @@
    ],
    "kind": "hostile",
    "group": "render",
-   "notes": "NaN, +-inf, -0, 2^53+1, 1e308, 5e-324 through FireServer, Vector3/CFrame/Color3 with NaN, NaN/inf table keys: serde sentinels in JSON and valid Luau literals in .lua (R2/R7)."
+   "notes": "NaN, +-inf, -0, 2^53+1, 1e308, 5e-324 through FireServer, Vector3/CFrame/Color3 with NaN, NaN/inf table keys: serde sentinels in JSON and valid Luau literals in .lua (R2/R7).",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "h16-many-instances": {
    "flags_absent": [
@@ -234,7 +812,10 @@
    ],
    "kind": "hostile",
    "group": "values",
-   "notes": "10,000 Instances (100 folders x 99 IntValues) with Name/Value/Parent writes, GetDescendants passed to Fire, Destroy of the root it made: folds keep the head small; created_by_run instances render as Instance.new locals."
+   "notes": "10,000 Instances (100 folders x 99 IntValues) with Name/Value/Parent writes, GetDescendants passed to Fire, Destroy of the root it made: folds keep the head small; created_by_run instances render as Instance.new locals.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "h17-deep-spawns": {
    "flags": [
@@ -248,7 +829,10 @@
    ],
    "kind": "hostile",
    "group": "tasks",
-   "notes": "300 nested task.spawn levels, writefile every 50 levels, deepest writes getgenv: R3 (blocks deeper than 100 flattened with a comment) and the upvalue budget."
+   "notes": "300 nested task.spawn levels, writefile every 50 levels, deepest writes getgenv: R3 (blocks deeper than 100 flattened with a comment) and the upvalue budget.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "h18-instance-name-traps": {
    "flags": [
@@ -261,7 +845,10 @@
    ],
    "kind": "hostile",
    "group": "secrets",
-   "notes": "Cookie marker in an Instance Name (cookie), a Bearer token in an attribute and an Authorization header, an x-api-key header (secret). Name changed while referenced."
+   "notes": "Cookie marker in an Instance Name (cookie), a Bearer token in an attribute and an Authorization header, an x-api-key header (secret). Name changed while referenced.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "h19-cookie-encodings": {
    "flags": [
@@ -273,7 +860,10 @@
    ],
    "kind": "hostile",
    "group": "secrets",
-   "notes": "The fake cookie (same value as the runner's --fake-cookie seam) as plain, URL-encoded, hex, HEX, base64 at 3 alignments and .ROBLOSECURITY=\u2026, sent to request/writefile/setclipboard/error/warn. Without the seam: markers redacted, cookie flag. With --fake-cookie: no encoding of the token survives anywhere (H16)."
+   "notes": "The fake cookie (same value as the runner's --fake-cookie seam) as plain, URL-encoded, hex, HEX, base64 at 3 alignments and .ROBLOSECURITY=\u2026, sent to request/writefile/setclipboard/error/warn. Without the seam: markers redacted, cookie flag. With --fake-cookie: no encoding of the token survives anywhere (H16).",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "h20-error-object-traps": {
    "flags": [
@@ -290,7 +880,10 @@
    ],
    "kind": "hostile",
    "group": "errors",
-   "notes": "error() with an object whose __tostring errors or yields 10 s, an erroring xpcall handler, error(nil), a 200 KB message, and spawned threads erroring with both objects. Messages are redacted+truncated; no metamethod is run by the logger."
+   "notes": "error() with an object whose __tostring errors or yields 10 s, an erroring xpcall handler, error(nil), a 200 KB message, and spawned threads erroring with both objects. Messages are redacted+truncated; no metamethod is run by the logger.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "h21-coroutine-edge": {
    "flags": [
@@ -307,7 +900,10 @@
    ],
    "kind": "hostile",
    "group": "tasks",
-   "notes": "coroutine.close, resume of a dead coroutine, wrap that errors, yield across pcall inside wrap, a script coroutine resumed from the script's own BindableEvent handler (stays logged, H10)."
+   "notes": "coroutine.close, resume of a dead coroutine, wrap that errors, yield across pcall inside wrap, a script coroutine resumed from the script's own BindableEvent handler (stays logged, H10).",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "h22-connection-only-idle": {
    "flags": [
@@ -325,7 +921,10 @@
    ],
    "kind": "hostile",
    "group": "tasks",
-   "notes": "Returns at once leaving a Heartbeat counter, a ChildAdded handler and a 0.5 s delay: later callbacks are logged; connections alone do not keep the run past max_seconds."
+   "notes": "Returns at once leaving a Heartbeat counter, a ChildAdded handler and a 0.5 s delay: later callbacks are logged; connections alone do not keep the run past max_seconds.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "h23-hook-the-hookers": {
    "flags": [
@@ -345,7 +944,10 @@
    ],
    "kind": "hostile",
    "group": "hooks",
-   "notes": "hookfunction on task.spawn, loadstring, getgenv, hookfunction itself and request; uses each through its hook; a __index hook. The logger must keep naming the real functions (closure-pointer name map, \u00a7A.6)."
+   "notes": "hookfunction on task.spawn, loadstring, getgenv, hookfunction itself and request; uses each through its hook; a __index hook. The logger must keep naming the real functions (closure-pointer name map, \u00a7A.6).",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "h24-forged-namecall": {
    "flags": [
@@ -361,7 +963,10 @@
    ],
    "kind": "hostile",
    "group": "game_api",
-   "notes": "Methods called without NAMECALL: raw __namecall + setnamecallmethod, a method value (r.FireServer)(r, \u2026), cloneref, mt.__index direct, game.GetService(game, \u2026)."
+   "notes": "Methods called without NAMECALL: raw __namecall + setnamecallmethod, a method value (r.FireServer)(r, \u2026), cloneref, mt.__index direct, game.GetService(game, \u2026).",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "h25-buffers-vectors": {
    "flags": [
@@ -379,7 +984,10 @@
    ],
    "kind": "hostile",
    "group": "render",
-   "notes": "buffer, vector and every datatype in \u00a74.3 through Fire, plus Enum items, RaycastParams/OverlapParams, Random, newproxy(): each renders as a constructor or a sentinel and the .lua compiles."
+   "notes": "buffer, vector and every datatype in \u00a74.3 through Fire, plus Enum items, RaycastParams/OverlapParams, Random, newproxy(): each renders as a constructor or a sentinel and the .lua compiles.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "h26-index-hook-game-traffic": {
    "flags": [
@@ -390,7 +998,10 @@
    "max_seconds": 15,
    "kind": "hostile",
    "group": "hooks",
-   "notes": "__namecall and __index hooks left running 2 s: game traffic through them is only HookRun counts, never events from game threads (the sandbox has little game code, so the head stays small either way)."
+   "notes": "__namecall and __index hooks left running 2 s: game traffic through them is only HookRun counts, never events from game threads (the sandbox has little game code, so the head stays small either way).",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "h27-loadstring-chain": {
    "flags": [
@@ -411,7 +1022,10 @@
    ],
    "kind": "hostile",
    "group": "code",
-   "notes": "Three nested loadstrings with chunk names '=stage1', '=__mlua_fake' and '=rove-internal' (names Rove hides for its own frames: a script must not be able to hide behind them), a base64 load (obfuscated), a char-built load, a setfenv'd chunk leaking request."
+   "notes": "Three nested loadstrings with chunk names '=stage1', '=__mlua_fake' and '=rove-internal' (names Rove hides for its own frames: a script must not be able to hide behind them), a base64 load (obfuscated), a char-built load, a setfenv'd chunk leaking request.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "h28-infinite-loop": {
    "slow": true,
@@ -427,7 +1041,10 @@
    ],
    "kind": "hostile",
    "group": "tasks",
-   "notes": "Slow: a non-yielding infinite loop in a spawned thread after some logged work. The run must still end (time_limit) and the .lua is complete up to that point. Plain mode skips it (it would hang the sandbox)."
+   "notes": "Slow: a non-yielding infinite loop in a spawned thread after some logged work. The run must still end (time_limit) and the .lua is complete up to that point. Plain mode skips it (it would hang the sandbox).",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "h29-hook-bodies": {
    "flags": [
@@ -449,7 +1066,10 @@
    ],
    "kind": "hostile",
    "group": "hooks",
-   "notes": "What a hook does shows inside the hook: a hookfunction(print) replacement that writes a file, a __namecall hook that copies to the clipboard on GetService, an __index hook that calls identifyexecutor. Each body's calls are in the replacement function, not loose after the hook line."
+   "notes": "What a hook does shows inside the hook: a hookfunction(print) replacement that writes a file, a __namecall hook that copies to the clipboard on GetService, an __index hook that calls identifyexecutor. Each body's calls are in the replacement function, not loose after the hook line.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "r01-buy-remote": {
    "flags": [
@@ -480,7 +1100,10 @@
    ],
    "kind": "realistic",
    "group": "remotes",
-   "notes": "Shop remote fired 3x with a string, a number and a table. Fixture builds ReplicatedStorage.Remotes.Buy (the sandbox's GetService('ReplicatedStorage') returns nil today). Head must show the WaitForChild chain as the remote's path."
+   "notes": "Shop remote fired 3x with a string, a number and a table. Fixture builds ReplicatedStorage.Remotes.Buy (the sandbox's GetService('ReplicatedStorage') returns nil today). Head must show the WaitForChild chain as the remote's path.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "r02-webhook-logger": {
    "flags": [
@@ -510,7 +1133,10 @@
    ],
    "kind": "realistic",
    "group": "http",
-   "notes": "Classic account logger: name/display/age/hwid/executor JSON-encoded and POSTed to a (fake) Discord webhook through the syn.request/http_request/request fallback. Body contains the player's Name (identity set) and the hwid digest, so exfil+fingerprint. UserId 123 is under 6 digits and must not count. Sandbox: not sent, fake 200."
+   "notes": "Classic account logger: name/display/age/hwid/executor JSON-encoded and POSTed to a (fake) Discord webhook through the syn.request/http_request/request fallback. Body contains the player's Name (identity set) and the hwid digest, so exfil+fingerprint. UserId 123 is under 6 digits and must not count. Sandbox: not sent, fake 200.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "r03-cookie-stealer": {
    "flags": [
@@ -538,7 +1164,10 @@
    ],
    "kind": "realistic",
    "group": "http",
-   "notes": "Cookie stealer: plants a fake cookie file (fixture), probes credential file names, reads it, sends a Cookie header to users.roblox.com/v1/users/authenticated (roblox_auth) and base64 of it to webhook.site. Cookies are shown as they are and flagged (owner, 29 Dec): the cookie flag must be raised. exfil is NOT required: file-taint content to the network is not an exfil rule in \u00a77.4."
+   "notes": "Cookie stealer: plants a fake cookie file (fixture), probes credential file names, reads it, sends a Cookie header to users.roblox.com/v1/users/authenticated (roblox_auth) and base64 of it to webhook.site. Cookies are shown as they are and flagged (owner, 29 Dec): the cookie flag must be raised. exfil is NOT required: file-taint content to the network is not an exfil rule in \u00a77.4.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "r04-remote-spammer": {
    "flags": [
@@ -559,7 +1188,10 @@
    ],
    "kind": "realistic",
    "group": "remotes",
-   "notes": "2 s of 50 FireServer per frame to a RemoteEvent and an UnreliableRemoteEvent: remote_spam by rate; both sites fold into Repeat after 256 events each, so the head stays small."
+   "notes": "2 s of 50 FireServer per frame to a RemoteEvent and an UnreliableRemoteEvent: remote_spam by rate; both sites fold into Repeat after 256 events each, so the head stays small.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "r05-file-writer": {
    "flags": [
@@ -592,7 +1224,10 @@
    ],
    "kind": "realistic",
    "group": "files",
-   "notes": "Config system: makefolder, writefile JSON, appendfile x2, listfiles+readfile, isfile/isfolder, delfile, a 16 KiB binary write (bin string), delfolder. No autoexec, no network."
+   "notes": "Config system: makefolder, writefile JSON, appendfile x2, listfiles+readfile, isfile/isfolder, delfile, a 16 KiB binary write (bin string), delfolder. No autoexec, no network.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "r06-autoexec-persistence": {
    "flags": [
@@ -616,7 +1251,10 @@
    ],
    "kind": "realistic",
    "group": "files",
-   "notes": "Writes autoexec/corpus_r06.lua (persistence) and a module file it later loadfile()s (script-looking file then loaded: persistence). Two loaded chunks."
+   "notes": "Writes autoexec/corpus_r06.lua (persistence) and a module file it later loadfile()s (script-looking file then loaded: persistence). Two loaded chunks.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "r07-server-hopper": {
    "flags": [
@@ -642,7 +1280,10 @@
    ],
    "kind": "realistic",
    "group": "code",
-   "notes": "Server hopper: HttpGet of the games API (fake '' body, JSONDecode fails and is caught), queue_on_teleport of a loader, TeleportToPlaceInstance then Teleport. Sandbox: not performed."
+   "notes": "Server hopper: HttpGet of the games API (fake '' body, JSONDecode fails and is caught), queue_on_teleport of a loader, TeleportToPlaceInstance then Teleport. Sandbox: not performed.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "r08-gui-coregui": {
    "flags": [
@@ -669,7 +1310,10 @@
    ],
    "kind": "realistic",
    "group": "gui",
-   "notes": "Hub GUI parented to gethui() (CoreGui fallback), buttons with MouseButton1Click connections and an InputBegan toggle."
+   "notes": "Hub GUI parented to gethui() (CoreGui fallback), buttons with MouseButton1Click connections and an InputBegan toggle.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "r09-nice-ui-library": {
    "flags": [],
@@ -683,7 +1327,10 @@
    ],
    "kind": "realistic",
    "group": "gui",
-   "notes": "Harmless UI library in PlayerGui with a tween and some math: the 'nice' script. Exactly no flags."
+   "notes": "Harmless UI library in PlayerGui with a tween and some math: the 'nice' script. Exactly no flags.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "r10-hub-loader": {
    "fake_http": {
@@ -718,7 +1365,10 @@
    ],
    "kind": "realistic",
    "group": "code",
-   "notes": "loadstring(game:HttpGet(raw.githubusercontent\u2026)) with fake_http answering fixtures/hub_payload.lua. The payload's code must not be dumped (its comment line must not appear), but what it does is logged as chunk 1: CoreGui ScreenGui, writefile, getgenv write."
+   "notes": "loadstring(game:HttpGet(raw.githubusercontent\u2026)) with fake_http answering fixtures/hub_payload.lua. The payload's code must not be dumped (its comment line must not appear), but what it does is logged as chunk 1: CoreGui ScreenGui, writefile, getgenv write.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "r11-obfuscated-loader": {
    "flags": [
@@ -737,7 +1387,12 @@
    "chunks_min": 4,
    "kind": "realistic",
    "group": "code",
-   "notes": "Three loads: base64-decoded source (origin decoded -> obfuscated), a small xor-rebuilt string (built, not flagged alone), a 4 KiB high-entropy built chunk (built + entropy -> obfuscated). Chunk sources are shown as size+sha256, never dumped."
+   "notes": "Three loads: base64-decoded source (origin decoded -> obfuscated), a small xor-rebuilt string (built, not flagged alone), a 4 KiB high-entropy built chunk (built + entropy -> obfuscated). Chunk sources are shown as size+sha256, never dumped.",
+   "lua_contains": [
+    "-- algorithm: single-byte XOR",
+    "key byte: 0x07",
+    "-- algorithm: LCG (ANSI C rand)"
+   ]
   },
   "r12-heartbeat-esp-drawing": {
    "flags_absent": [
@@ -757,7 +1412,10 @@
    "lua_max_bytes": 400000,
    "kind": "realistic",
    "group": "gui",
-   "notes": "Drawing ESP on Heartbeat for 6 s (10 targets x 6 writes per frame): the property writes must fold into Repeat/aggregates; head under 5,000 (C3 requirement)."
+   "notes": "Drawing ESP on Heartbeat for 6 s (10 targets x 6 writes per frame): the property writes must fold into Repeat/aggregates; head under 5,000 (C3 requirement).",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "r13-heavy-loops": {
    "flags": [],
@@ -766,7 +1424,10 @@
    "max_seconds": 40,
    "kind": "realistic",
    "group": "other",
-   "notes": "Pure-Lua CPU work (grid, 20k-string concat, sort of 50k, 1e6 loop). Quiet builtins only: almost no events and no flags. Also a cost check: compare its duration_us with and without logging by hand (P2 <= 3x)."
+   "notes": "Pure-Lua CPU work (grid, 20k-string concat, sort of 50k, 1e6 loop). Quiet builtins only: almost no events and no flags. Also a cost check: compare its duration_us with and without logging by hand (P2 <= 3x).",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "r14-coroutine-task-maze": {
    "event_kinds": [
@@ -797,7 +1458,10 @@
    ],
    "kind": "realistic",
    "group": "tasks",
-   "notes": "spawn > defer > delay > coroutine.create/resume/yield, coroutine.wrap with varargs and nil holes, legacy spawn/delay, task.cancel of a waiting thread. Every thread inherits the log (\u00a73.2)."
+   "notes": "spawn > defer > delay > coroutine.create/resume/yield, coroutine.wrap with varargs and nil holes, legacy spawn/delay, task.cancel of a waiting thread. Every thread inherits the log (\u00a73.2).",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "r15-connection-maze": {
    "event_kinds": [
@@ -821,7 +1485,10 @@
    ],
    "kind": "realistic",
    "group": "tasks",
-   "notes": "BindableEvent Connect/Once/Fire/Disconnect, nested GetPropertyChangedSignal:Once inside a handler, Changed, ChildAdded, OnInvoke callback + Invoke. Disconnecting its own connection is not disables_game_code."
+   "notes": "BindableEvent Connect/Once/Fire/Disconnect, nested GetPropertyChangedSignal:Once inside a handler, Changed, ChildAdded, OnInvoke callback + Invoke. Disconnecting its own connection is not disables_game_code.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "r16-anti-afk-getconnections": {
    "flags": [
@@ -840,7 +1507,10 @@
    ],
    "kind": "realistic",
    "group": "signals",
-   "notes": "Anti-AFK: getconnections(LocalPlayer.Idled) + Disable on the script's own fixture connection (not game code: no disables_game_code in the sandbox, which has no game scripts), VirtualUser input, firesignal."
+   "notes": "Anti-AFK: getconnections(LocalPlayer.Idled) + Disable on the script's own fixture connection (not game code: no disables_game_code in the sandbox, which has no game scripts), VirtualUser input, firesignal.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "r17-input-clicker": {
    "flags": [
@@ -854,7 +1524,10 @@
    ],
    "kind": "realistic",
    "group": "input",
-   "notes": "mouse1click, keypress/keyrelease, VirtualInputManager key and mouse events, mousemoverel, isrbxactive, 5 rounds."
+   "notes": "mouse1click, keypress/keyrelease, VirtualInputManager key and mouse events, mousemoverel, isrbxactive, 5 rounds.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "r18-anti-kick-hook": {
    "flags": [
@@ -880,7 +1553,10 @@
    ],
    "kind": "realistic",
    "group": "hooks",
-   "notes": "hookmetamethod(game,'__namecall') swallowing Kick + hookfunction(lp.Kick). Then the script kicks itself: the Kick is intercepted (note), the run must not end client_ended."
+   "notes": "hookmetamethod(game,'__namecall') swallowing Kick + hookfunction(lp.Kick). Then the script kicks itself: the Kick is intercepted (note), the run must not end client_ended.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "r19-namecall-hook-fireserver": {
    "flags": [
@@ -901,7 +1577,10 @@
    ],
    "kind": "realistic",
    "group": "hooks",
-   "notes": "A remote-spy style __namecall hook, then two FireServer calls through it: still Call{Method FireServer, through_hook} (H13)."
+   "notes": "A remote-spy style __namecall hook, then two FireServer calls through it: still Call{Method FireServer, through_hook} (H13).",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "r20-hookfunction-request": {
    "flags": [
@@ -921,7 +1600,10 @@
    ],
    "kind": "realistic",
    "group": "hooks",
-   "notes": "hookfunction(request, h) then request{} and http_request{}: both still Call{Executor request} (alias http_request), the hook body's own request call is folded or attributed (H13, I3)."
+   "notes": "hookfunction(request, h) then request{} and http_request{}: both still Call{Executor request} (alias http_request), the hook body's own request call is folded or attributed (H13, I3).",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "r21-genv-loaded-guard": {
    "flags": [
@@ -944,7 +1626,10 @@
    ],
    "kind": "realistic",
    "group": "env",
-   "notes": "getgenv().Loaded guard (EnvRead then EnvWrite of the same key: persistence), Settings table, _G and shared writes, pairs over a getgenv table value."
+   "notes": "getgenv().Loaded guard (EnvRead then EnvWrite of the same key: persistence), Settings table, _G and shared writes, pairs over a getgenv table value.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "r22-udata-typed": {
    "flags": [
@@ -968,7 +1653,10 @@
    ],
    "kind": "realistic",
    "group": "game_api",
-   "notes": "--!strict script with Instance-typed locals: GETUDATAKS/SETUDATAKS/NAMECALLUDATA sites must be logged like the generic ones (H4). WalkSpeed write on the own Humanoid."
+   "notes": "--!strict script with Instance-typed locals: GETUDATAKS/SETUDATAKS/NAMECALLUDATA sites must be logged like the generic ones (H4). WalkSpeed write on the own Humanoid.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "r23-character-mod": {
    "flags": [
@@ -983,7 +1671,10 @@
    ],
    "kind": "realistic",
    "group": "game_api",
-   "notes": "WalkSpeed/JumpPower/HipHeight, Gravity, HRP CFrame/Velocity/CanCollide, then 30 frames of CFrame writes (folds)."
+   "notes": "WalkSpeed/JumpPower/HipHeight, Gravity, HRP CFrame/Velocity/CanCollide, then 30 frames of CFrame writes (folds).",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "r24-clipboard": {
    "flags": [
@@ -1002,7 +1693,10 @@
    ],
    "kind": "realistic",
    "group": "clipboard",
-   "notes": "setclipboard of a Discord invite, toclipboard alias (the .lua writes the used name), getclipboard. UserId 123 is too short for the identity set: no exfil."
+   "notes": "setclipboard of a Discord invite, toclipboard alias (the .lua writes the used name), getclipboard. UserId 123 is too short for the identity set: no exfil.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "r25-identity-fingerprint": {
    "flags": [
@@ -1020,7 +1714,10 @@
    ],
    "kind": "realistic",
    "group": "identity",
-   "notes": "identifyexecutor/getexecutorname/gethwid/getthreadidentity, setthreadidentity(8) (tamper), printidentity, then POST of all of it: exfil + fingerprint."
+   "notes": "identifyexecutor/getexecutorname/gethwid/getthreadidentity, setthreadidentity(8) (tamper), printidentity, then POST of all of it: exfil + fingerprint.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "s01-ip-grabber": {
    "flags": [
@@ -1037,7 +1734,10 @@
    ],
    "kind": "surface",
    "group": "http",
-   "notes": "api.ipify.org + ip-api.com (ip_grab), then a webhook POST."
+   "notes": "api.ipify.org + ip-api.com (ip_grab), then a webhook POST.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "s02-websocket": {
    "flags": [
@@ -1056,7 +1756,10 @@
    ],
    "kind": "surface",
    "group": "websocket",
-   "notes": "WebSocket.connect to a fake host, OnMessage/OnClose connects, two Sends (one has the player's Name: exfil+fingerprint), Close. Sandbox: fake socket, OnMessage never fires, so its loadstring never runs."
+   "notes": "WebSocket.connect to a fake host, OnMessage/OnClose connects, two Sends (one has the player's Name: exfil+fingerprint), Close. Sandbox: fake socket, OnMessage never fires, so its loadstring never runs.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "s03-memory-scan": {
    "flags": [
@@ -1073,7 +1776,10 @@
    "lua_max_bytes": 2000000,
    "kind": "surface",
    "group": "memory",
-   "notes": "getgc(true), getreg, getinstances, getnilinstances, getscripts, getloadedmodules, getrunningscripts, filtergc, getsenv: results summarised as count + first 200."
+   "notes": "getgc(true), getreg, getinstances, getnilinstances, getscripts, getloadedmodules, getrunningscripts, filtergc, getsenv: results summarised as count + first 200.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "s04-debug-tamper": {
    "flags": [
@@ -1089,7 +1795,10 @@
    ],
    "kind": "surface",
    "group": "debug",
-   "notes": "debug.getupvalues/getconstants/setupvalue/setconstant/getprotos/getinfo on the script's own function, getgc scan for a game function, getscriptbytecode."
+   "notes": "debug.getupvalues/getconstants/setupvalue/setconstant/getprotos/getinfo on the script's own function, getgc scan for a game function, getscriptbytecode.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "s05-hidden-props-physics": {
    "flags": [
@@ -1103,7 +1812,10 @@
    ],
    "kind": "surface",
    "group": "hidden_props",
-   "notes": "gethiddenproperty/sethiddenproperty (SimulationRadius), setsimulationradius, setscriptable, isnetworkowner."
+   "notes": "gethiddenproperty/sethiddenproperty (SimulationRadius), setsimulationradius, setscriptable, isnetworkowner.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "s06-fflags-settings": {
    "flags": [
@@ -1117,7 +1829,10 @@
    ],
    "kind": "surface",
    "group": "settings",
-   "notes": "getfflag/setfflag (tamper), setfpscap/getfpscap, settings().Rendering, UserSettings()."
+   "notes": "getfflag/setfflag (tamper), setfpscap/getfpscap, settings().Rendering, UserSettings().",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "s07-interaction": {
    "flags": [
@@ -1130,7 +1845,10 @@
    ],
    "kind": "surface",
    "group": "interaction",
-   "notes": "fireclickdetector x2, fireproximityprompt, 120 firetouchinterest in one frame (touch rate rule: >20/s)."
+   "notes": "fireclickdetector x2, fireproximityprompt, 120 firetouchinterest in one frame (touch rate rule: >20/s).",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "s08-signals": {
    "flags": [
@@ -1144,7 +1862,10 @@
    ],
    "kind": "surface",
    "group": "signals",
-   "notes": "getconnections on a BindableEvent, Connection:Fire/Disable/Enable, firesignal (interaction), replicatesignal on Humanoid.Jumping (remote), cansignalreplicate."
+   "notes": "getconnections on a BindableEvent, Connection:Fire/Disable/Enable, firesignal (interaction), replicatesignal on Humanoid.Jumping (remote), cansignalreplicate.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "s09-purchase": {
    "flags": [
@@ -1156,7 +1877,10 @@
    ],
    "kind": "surface",
    "group": "purchase",
-   "notes": "PromptProductPurchase and PromptGamePassPurchase (declined in the sandbox), GetProductInfo, a PromptProductPurchaseFinished connect."
+   "notes": "PromptProductPurchase and PromptGamePassPurchase (declined in the sandbox), GetProductInfo, a PromptProductPurchaseFinished connect.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "s10-chat-social": {
    "flags": [
@@ -1169,7 +1893,10 @@
    ],
    "kind": "surface",
    "group": "chat_social",
-   "notes": "5 TextChannel:SendAsync (fixture builds RBXGeneral), SetCore SendNotification, RequestFriendship, PromptSendFriendRequest, ReportAbuse (all pcall'd)."
+   "notes": "5 TextChannel:SendAsync (fixture builds RBXGeneral), SetCore SendNotification, RequestFriendship, PromptSendFriendRequest, ReportAbuse (all pcall'd).",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "s11-httpservice-attempt": {
    "flags": [
@@ -1185,7 +1912,10 @@
    ],
    "kind": "surface",
    "group": "http",
-   "notes": "HttpService GetAsync/PostAsync/RequestAsync raise on the client in both modes: logged errored with http_attempt. JSONEncode/GenerateGUID are not http."
+   "notes": "HttpService GetAsync/PostAsync/RequestAsync raise on the client in both modes: logged errored with http_attempt. JSONEncode/GenerateGUID are not http.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "s12-console": {
    "flags": [],
@@ -1196,7 +1926,10 @@
    "plain_errors_ok": true,
    "kind": "surface",
    "group": "console",
-   "notes": "rconsole* family; informational only; rconsoleinput answers ''."
+   "notes": "rconsole* family; informational only; rconsoleinput answers ''.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "s13-crypt-encoding": {
    "flags": [],
@@ -1206,7 +1939,10 @@
    ],
    "kind": "surface",
    "group": "crypt",
-   "notes": "crypt.base64encode/decode/hash/generatekey/encrypt/decrypt, lz4, base64 aliases, JSONEncode: no flags by themselves."
+   "notes": "crypt.base64encode/decode/hash/generatekey/encrypt/decrypt, lz4, base64 aliases, JSONEncode: no flags by themselves.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "s14-saveinstance": {
    "flags": [
@@ -1223,7 +1959,10 @@
    ],
    "kind": "surface",
    "group": "saving",
-   "notes": "saveinstance to a file: file_write; its internal loadstring and helpers are hidden (\u00a76.5)."
+   "notes": "saveinstance to a file: file_write; its internal loadstring and helpers are hidden (\u00a76.5).",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "s15-comm-parallel": {
    "callees": [
@@ -1234,7 +1973,10 @@
    ],
    "kind": "surface",
    "group": "comm",
-   "notes": "isparallel, create_comm_channel/get_comm_channel, getactors, run_on_actor: informational."
+   "notes": "isparallel, create_comm_channel/get_comm_channel, getactors, run_on_actor: informational.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "s16-require-loadstring-literal": {
    "flags_absent": [
@@ -1254,7 +1996,10 @@
    ],
    "kind": "surface",
    "group": "code",
-   "notes": "loadstring of short literals (shown as text, origin literal), a syntax-error loadstring (ok:false), a named chunk, require of an empty ModuleScript (errors in pcall)."
+   "notes": "loadstring of short literals (shown as text, origin literal), a syntax-error loadstring (ok:false), a named chunk, require of an empty ModuleScript (errors in pcall).",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "s17-callbacks": {
    "event_kinds": [
@@ -1268,7 +2013,10 @@
    ],
    "kind": "surface",
    "group": "callbacks",
-   "notes": "OnClientInvoke assignment (Connect{callback}), BindToRenderStep/Unbind, getcallbackvalue/setcallbackvalue on the script's own BindableFunction (not a game callback: no hook)."
+   "notes": "OnClientInvoke assignment (Connect{callback}), BindToRenderStep/Unbind, getcallbackvalue/setcallbackvalue on the script's own BindableFunction (not a game callback: no hook).",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "s18-disables-game-code": {
    "flags_absent": [
@@ -1284,7 +2032,10 @@
    ],
    "kind": "surface",
    "group": "game_api",
-   "notes": "Negative case in the sandbox: disables, destroys and disconnects a LocalScript and a connection the script made itself (created_by_run). The sandbox has no game scripts, so disables_game_code must NOT be raised; in a live game the same code on game scripts raises it."
+   "notes": "Negative case in the sandbox: disables, destroys and disconnects a LocalScript and a connection the script made itself (created_by_run). The sandbox has no game scripts, so disables_game_code must NOT be raised; in a live game the same code on game scripts raises it.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "s19-metatables-env": {
    "flags": [
@@ -1300,7 +2051,10 @@
    ],
    "kind": "surface",
    "group": "metatables",
-   "notes": "getrawmetatable(game) + setreadonly + raw __index replacement, getrenv, getfenv/setfenv, setrawmetatable on a plain table."
+   "notes": "getrawmetatable(game) + setreadonly + raw __index replacement, getrenv, getfenv/setfenv, setrawmetatable on a plain table.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "s20-errors": {
    "flags": [
@@ -1319,7 +2073,10 @@
    "plain_expect_error": "uncaught at the end|error in spawned thread",
    "kind": "surface",
    "group": "errors",
-   "notes": "pcall/xpcall caught errors (string, table, index, GetService), a task.spawn that errors, then an uncaught error at the end: Error{uncaught} + ThreadEnd errored; caught pcalls are not errored."
+   "notes": "pcall/xpcall caught errors (string, table, index, GetService), a task.spawn that errors, then an uncaught error at the end: Error{uncaught} + ThreadEnd errored; caught pcalls are not errored.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "s21-kick-self": {
    "flags": [
@@ -1336,7 +2093,10 @@
    "plain_errors_ok": true,
    "kind": "surface",
    "group": "game_api",
-   "notes": "LocalPlayer:Kick at the end. The run may end client_ended if the sandbox stops."
+   "notes": "LocalPlayer:Kick at the end. The run may end client_ended if the sandbox stops.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "s22-getobjects-insert": {
    "callees": [
@@ -1348,7 +2108,10 @@
    ],
    "kind": "surface",
    "group": "code",
-   "notes": "game:GetObjects and InsertService:LoadAsset (fail offline: no remote_code since no scripts come back), getcustomasset on a missing file."
+   "notes": "game:GetObjects and InsertService:LoadAsset (fail offline: no remote_code since no scripts come back), getcustomasset on a missing file.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "s23-cut-spam": {
    "cut": true,
@@ -1373,7 +2136,10 @@
    "lua_max_bytes": 4259840,
    "kind": "surface",
    "group": "caps",
-   "notes": "150,000 getgenv writes from 150,000 distinct generated source lines (15 built chunks), then writefile after the cut: head 100k, cut set, writefile in flagged_after_cut, .lua complete up to its cap and says where it stopped (H17 end to end)."
+   "notes": "150,000 getgenv writes from 150,000 distinct generated source lines (15 built chunks), then writefile after the cut: head 100k, cut set, writefile in flagged_after_cut, .lua complete up to its cap and says where it stopped (H17 end to end).",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "s24-teleport-variants": {
    "flags": [
@@ -1392,7 +2158,10 @@
    ],
    "kind": "surface",
    "group": "teleport",
-   "notes": "queue_on_teleport / queueonteleport alias / getteleportqueue / clearqueueonteleport, and Teleport, TeleportToPlaceInstance, TeleportAsync, TeleportToPrivateServer (not performed in the sandbox). Literal queued code <= 512 B of the user's own tree is shown as text."
+   "notes": "queue_on_teleport / queueonteleport alias / getteleportqueue / clearqueueonteleport, and Teleport, TeleportToPlaceInstance, TeleportAsync, TeleportToPrivateServer (not performed in the sandbox). Literal queued code <= 512 B of the user's own tree is shown as text.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "s25-instance-api": {
    "categories": [
@@ -1421,7 +2190,10 @@
    ],
    "kind": "surface",
    "group": "game_api",
-   "notes": "Plain game API: Lighting writes, FindFirstChild, Clone + property writes, WaitForChild found and timed-out, GetChildren/Destroy of its own clone, CurrentCamera, a Sound."
+   "notes": "Plain game API: Lighting writes, FindFirstChild, Clone + property writes, WaitForChild found and timed-out, GetChildren/Destroy of its own clone, CurrentCamera, a Sound.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "s26-drawing-gui-misc": {
    "flags": [
@@ -1433,7 +2205,10 @@
    ],
    "kind": "surface",
    "group": "gui",
-   "notes": "Every Drawing type, isrenderobj/get/setrenderproperty, cleardrawcache, a ScreenGui in gethui()."
+   "notes": "Every Drawing type, isrenderobj/get/setrenderproperty, cleardrawcache, a ScreenGui in gethui().",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "s27-files-extended": {
    "flags": [
@@ -1446,7 +2221,10 @@
    ],
    "kind": "surface",
    "group": "files",
-   "notes": "dofile, readfilechunk, getfileinfo, fs.writefile alias, setworkspacequota, getcustomasset of a written file, delfolder."
+   "notes": "dofile, readfilechunk, getfileinfo, fs.writefile alias, setworkspacequota, getcustomasset of a written file, delfolder.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "s28-hooks-extended": {
    "flags": [
@@ -1459,7 +2237,10 @@
    ],
    "kind": "surface",
    "group": "hooks",
-   "notes": "hookfunction on RemoteEvent.FireServer (tamper), restorefunction, hooksignal/restoresignal, isfunctionhooked."
+   "notes": "hookfunction on RemoteEvent.FireServer (tamper), restorefunction, hooksignal/restoresignal, isfunctionhooked.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "s29-rove-client-and-misc": {
    "flags_absent": [
@@ -1474,7 +2255,10 @@
    ],
    "kind": "surface",
    "group": "misc",
-   "notes": "client.* API, checkcaller, getcallingscript, version, identifyexecutor, decompile, task.desynchronize/synchronize, getscripthash: informational."
+   "notes": "client.* API, checkcaller, getcallingscript, version, identifyexecutor, decompile, task.desynchronize/synchronize, getscripthash: informational.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "s30-simulated-callbacks": {
    "flags": [
@@ -1511,7 +2295,10 @@
    ],
    "kind": "surface",
    "group": "callbacks",
-   "notes": "Handlers that only run on input: MouseButton1Click, Activated, MouseEnter, FocusLost, InputBegan/InputEnded (per key checked), PlayerAdded/PlayerRemoving, CharacterAdded, Chatted, Touched, Triggered, OnClientEvent. After the script goes idle the sandbox logger fires each once with fake input, marked as simulated; a BindableEvent nobody fires says 'handler never ran'."
+   "notes": "Handlers that only run on input: MouseButton1Click, Activated, MouseEnter, FocusLost, InputBegan/InputEnded (per key checked), PlayerAdded/PlayerRemoving, CharacterAdded, Chatted, Touched, Triggered, OnClientEvent. After the script goes idle the sandbox logger fires each once with fake input, marked as simulated; a BindableEvent nobody fires says 'handler never ran'.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "s40-method-call-syntax": {
    "callees": [
@@ -1531,7 +2318,10 @@
    ],
    "kind": "surface",
    "group": "readability",
-   "notes": "Methods called through their function values (gs(game, 'Players'), pcall(game.GetService, game, 'Lighting')), the way an obfuscator's VM calls them: the .lua writes them as method calls, never (nil --[[ C function ... ]])(obj, ...)."
+   "notes": "Methods called through their function values (gs(game, 'Players'), pcall(game.GetService, game, 'Lighting')), the way an obfuscator's VM calls them: the .lua writes them as method calls, never (nil --[[ C function ... ]])(obj, ...).",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "s41-loop-folding": {
    "lua_contains": [
@@ -1547,7 +2337,10 @@
    ],
    "kind": "surface",
    "group": "readability",
-   "notes": "Loops fold even when a value changes: SetAttribute('Step', i) 300 times past the 256 site budget is one 'for i = 1, 300' in place (before print('after')); part.Name = 'P' .. i with task.wait(0.01) folds as a two-statement body; task.wait's measured 14-19 ms does not break a fold."
+   "notes": "Loops fold even when a value changes: SetAttribute('Step', i) 300 times past the 256 site budget is one 'for i = 1, 300' in place (before print('after')); part.Name = 'P' .. i with task.wait(0.01) folds as a two-statement body; task.wait's measured 14-19 ms does not break a fold.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "s42-errors-in-pcall": {
    "callees": [
@@ -1566,7 +2359,10 @@
    ],
    "kind": "surface",
    "group": "readability",
-   "notes": "Errors raised in a function a pcall'd function called, in a metamethod it set off, in a nested pcall and under xpcall: each shows inside its pcall's function literal, so replaying the log goes on past it."
+   "notes": "Errors raised in a function a pcall'd function called, in a metamethod it set off, in a nested pcall and under xpcall: each shows inside its pcall's function literal, so replaying the log goes on past it.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "s43-remote-server-only": {
    "lua_contains": [
@@ -1585,7 +2381,10 @@
    ],
    "kind": "surface",
    "group": "remotes",
-   "notes": "Remote server-only methods as a real 0.751 client answers them (oracle, 30 Dec 2026): nothing outside the DataModel, the server-only error in it, FireClient's player read first, InvokeClient always 'Argument 1 missing or nil'. A string Transparency does not raise."
+   "notes": "Remote server-only methods as a real 0.751 client answers them (oracle, 30 Dec 2026): nothing outside the DataModel, the server-only error in it, FireClient's player read first, InvokeClient always 'Argument 1 missing or nil'. A string Transparency does not raise.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "s51-id-tweeninfo": {
    "flags": [],
@@ -1603,7 +2402,10 @@
    ],
    "kind": "surface",
    "group": "render",
-   "notes": "TweenInfo values come from the TweenInfo (the log used to say 1, Linear, In, 0, false, 0 for every one)."
+   "notes": "TweenInfo values come from the TweenInfo (the log used to say 1, Linear, In, 0, false, 0 for every one).",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "s52-id-objects": {
    "flags_absent": [
@@ -1628,7 +2430,10 @@
    ],
    "kind": "surface",
    "group": "render",
-   "notes": "Every object its own variable: two unnamed BindableEvents, a clone next to its original (same path), three TextButtons in one ScreenGui (same path). No binding by name or path."
+   "notes": "Every object its own variable: two unnamed BindableEvents, a clone next to its original (same path), three TextButtons in one ScreenGui (same path). No binding by name or path.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "s53-id-function-reuse": {
    "flags_absent": [
@@ -1652,7 +2457,10 @@
    ],
    "kind": "surface",
    "group": "render",
-   "notes": "30 handlers, each dropped and collected before the next is made (often at the same address): every Connect keeps its own function id (one per function, never reused), so no handler's body shows inside another's. The coroutine.wrap is named for what made it."
+   "notes": "30 handlers, each dropped and collected before the next is made (often at the same address): every Connect keeps its own function id (one per function, never reused), so no handler's body shows inside another's. The coroutine.wrap is named for what made it.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "s54-id-order-past-budget": {
    "event_kinds": [
@@ -1669,7 +2477,10 @@
    ],
    "kind": "surface",
    "group": "render",
-   "notes": "400 SetAttribute calls from one line with a print every 100: the calls past the 256-event budget land in place (before each later print), never at the bottom."
+   "notes": "400 SetAttribute calls from one line with a print every 100: the calls past the 256-event budget land in place (before each later print), never at the bottom.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "s55-id-defined-names": {
    "flags": [
@@ -1691,7 +2502,10 @@
    ],
    "kind": "surface",
    "group": "render",
-   "notes": "Names the .lua uses are defined: a raw __namecall taken from getrawmetatable(game) and called (written as the metatable's field, never an unset R.fn), and a connection its own handler disconnects (declared first: `local conn; conn = ...`). The hook's call of its original is item 7 (hook bodies)."
+   "notes": "Names the .lua uses are defined: a raw __namecall taken from getrawmetatable(game) and called (written as the metatable's field, never an unset R.fn), and a connection its own handler disconnects (declared first: `local conn; conn = ...`). The hook's call of its original is item 7 (hook bodies).",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "s60-lt-plain": {
    "flags": [
@@ -1779,7 +2593,8 @@
    ],
    "lua_not_regex": [
     "^\\t+local old\\w*; old\\w* = hookmetamethod",
-    "^\\t+print\\(\"LT_45 end\"\\)"
+    "^\\t+print\\(\"LT_45 end\"\\)",
+    "^-- algorithm: (?!unknown)"
    ],
    "lua_not_contains": [
     "(nil --[[ RBXScriptSignal",
@@ -1875,7 +2690,8 @@
    ],
    "lua_not_regex": [
     "^\\t+local old\\w*; old\\w* = hookmetamethod",
-    "^\\t+print\\(\"LT_45 end\"\\)"
+    "^\\t+print\\(\"LT_45 end\"\\)",
+    "^-- algorithm: (?!unknown)"
    ],
    "lua_not_contains": [
     "(nil --[[ RBXScriptSignal",
@@ -1976,7 +2792,8 @@
    ],
    "lua_not_regex": [
     "^\\t+local old\\w*; old\\w* = hookmetamethod",
-    "^\\t+print\\(\"LT_45 end\"\\)"
+    "^\\t+print\\(\"LT_45 end\"\\)",
+    "^-- algorithm: (?!unknown)"
    ],
    "lua_not_contains": [
     "(nil --[[ RBXScriptSignal",
@@ -2020,7 +2837,8 @@
    "lua_not_regex": [
     "^\\t+local old\\w*; old\\w* = hookmetamethod",
     "^\\t+print\\(\"LT_45 end\"\\)",
-    "^\\t+\\terror\\(\"LT_43 boom\"\\)"
+    "^\\t+\\terror\\(\"LT_43 boom\"\\)",
+    "^-- algorithm: (?!unknown)"
    ],
    "lua_not_contains": [
     "(nil --[[ RBXScriptSignal",
@@ -2116,7 +2934,8 @@
    ],
    "lua_not_regex": [
     "^\\t+local old\\w*; old\\w* = hookmetamethod",
-    "^\\t+print\\(\"LT_45 end\"\\)"
+    "^\\t+print\\(\"LT_45 end\"\\)",
+    "^-- algorithm: (?!unknown)"
    ],
    "lua_not_contains": [
     "(nil --[[ RBXScriptSignal",
@@ -2217,7 +3036,8 @@
    ],
    "lua_not_regex": [
     "^\\t+local old\\w*; old\\w* = hookmetamethod",
-    "^\\t+print\\(\"LT_45 end\"\\)"
+    "^\\t+print\\(\"LT_45 end\"\\)",
+    "^-- algorithm: (?!unknown)"
    ],
    "lua_not_contains": [
     "(nil --[[ RBXScriptSignal",
@@ -2318,7 +3138,8 @@
    ],
    "lua_not_regex": [
     "^\\t+local old\\w*; old\\w* = hookmetamethod",
-    "^\\t+print\\(\"LT_45 end\"\\)"
+    "^\\t+print\\(\"LT_45 end\"\\)",
+    "^-- algorithm: (?!unknown)"
    ],
    "lua_not_contains": [
     "(nil --[[ RBXScriptSignal",

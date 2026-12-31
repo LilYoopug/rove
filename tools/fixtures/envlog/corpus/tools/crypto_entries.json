@@ -1,0 +1,535 @@
+{
+ "c00-owner-xor": {
+  "kind": "surface",
+  "group": "crypto",
+  "lua_contains": [
+   "-- ===== crypto =====",
+   "-- algorithm: repeating-key XOR",
+   "\"rove\"",
+   "bit32.bxor(",
+   "string.byte(\"hi\", 1)",
+   "encrypt(\"hi\", \"rove\")",
+   "toHex("
+  ],
+  "json_contains": [
+   "\"crypto\""
+  ],
+  "notes": "envcrypto: the crypto section names repeating-key XOR with its key material (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+  "lua_regex": [
+   "string\\.byte\\(\\\"hi\\\", 1\\).*104",
+   "string\\.byte\\(\\\"rove\\\", 1\\).*114",
+   "bit32\\.bxor\\([^)]*\\).*26",
+   "bit32\\.bxor\\([^)]*\\).*\\b6\\b",
+   "string\\.char\\(26\\).*\\\\x1A",
+   "string\\.format\\(\\\"%02x\\\", 26\\).*\\\"1a\\\"",
+   "string\\.format\\(\\\"%02x\\\", 6\\).*\\\"06\\\"",
+   "toHex\\(.*\\\"1a06\\\"",
+   "encrypt\\(\\\"hi\\\", \\\"rove\\\"\\)"
+  ],
+  "lua_not_contains": [
+   "Quiet calls (counted, not shown): table.concat x3, string.format x2"
+  ]
+ },
+ "c00-owner-xor-1l": {
+  "kind": "surface",
+  "group": "crypto",
+  "lua_contains": [
+   "-- ===== crypto =====",
+   "-- algorithm: repeating-key XOR",
+   "\"rove\""
+  ],
+  "json_contains": [
+   "\"crypto\""
+  ],
+  "notes": "envcrypto: the crypto section names repeating-key XOR with its key material (1l variant) (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+  "lua_regex": []
+ },
+ "c00-owner-xor-vm": {
+  "kind": "surface",
+  "group": "crypto",
+  "lua_contains": [
+   "-- ===== crypto =====",
+   "-- algorithm: repeating-key XOR",
+   "\"rove\""
+  ],
+  "json_contains": [
+   "\"crypto\""
+  ],
+  "notes": "envcrypto: the crypto section names repeating-key XOR with its key material (vm variant) (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+  "lua_regex": []
+ },
+ "c01-xor-b64-clip": {
+  "kind": "surface",
+  "group": "crypto",
+  "lua_contains": [
+   "-- ===== crypto =====",
+   "-- algorithm: repeating-key XOR",
+   "base64",
+   "\"s3cr3tK3y!\"",
+   "bit32.bxor(",
+   "xorCrypt(",
+   "b64encode("
+  ],
+  "json_contains": [
+   "\"crypto\""
+  ],
+  "notes": "envcrypto: the crypto section names repeating-key XOR, base64 with its key material (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+  "lua_regex": []
+ },
+ "c01-xor-b64-clip-1l": {
+  "kind": "surface",
+  "group": "crypto",
+  "lua_contains": [
+   "-- ===== crypto =====",
+   "-- algorithm: repeating-key XOR",
+   "base64",
+   "\"s3cr3tK3y!\""
+  ],
+  "json_contains": [
+   "\"crypto\""
+  ],
+  "notes": "envcrypto: the crypto section names repeating-key XOR, base64 with its key material (1l variant) (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+  "lua_regex": []
+ },
+ "c01-xor-b64-clip-vm": {
+  "kind": "surface",
+  "group": "crypto",
+  "lua_contains": [
+   "-- ===== crypto =====",
+   "-- algorithm: repeating-key XOR",
+   "base64",
+   "\"s3cr3tK3y!\""
+  ],
+  "json_contains": [
+   "\"crypto\""
+  ],
+  "notes": "envcrypto: the crypto section names repeating-key XOR, base64 with its key material (vm variant) (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+  "lua_regex": []
+ },
+ "c02-rc4": {
+  "kind": "surface",
+  "group": "crypto",
+  "lua_contains": [
+   "-- ===== crypto =====",
+   "-- algorithm: RC4",
+   "\"Key\"",
+   "rc4(\"Key\", \"Plaintext\")"
+  ],
+  "json_contains": [
+   "\"crypto\""
+  ],
+  "notes": "envcrypto: the crypto section names RC4 with its key material (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+  "lua_regex": []
+ },
+ "c02-rc4-1l": {
+  "kind": "surface",
+  "group": "crypto",
+  "lua_contains": [
+   "-- ===== crypto =====",
+   "-- algorithm: RC4",
+   "\"Key\""
+  ],
+  "json_contains": [
+   "\"crypto\""
+  ],
+  "notes": "envcrypto: the crypto section names RC4 with its key material (1l variant) (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+  "lua_regex": []
+ },
+ "c02-rc4-vm": {
+  "kind": "surface",
+  "group": "crypto",
+  "lua_contains": [
+   "-- ===== crypto =====",
+   "-- algorithm: RC4",
+   "\"Key\""
+  ],
+  "json_contains": [
+   "\"crypto\""
+  ],
+  "notes": "envcrypto: the crypto section names RC4 with its key material (vm variant) (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+  "lua_regex": []
+ },
+ "c03-aes128-ecb-cbc": {
+  "kind": "surface",
+  "group": "crypto",
+  "lua_contains": [
+   "-- ===== crypto =====",
+   "-- algorithm: AES-128",
+   "CBC",
+   "ECB",
+   "000102030405060708090a0b0c0d0e0f",
+   "2b7e151628aed2a6abf7158809cf4f3c",
+   "69c4e0d86a7b0430d8cdb78070b4c55a",
+   "state: ecbEncrypt()"
+  ],
+  "json_contains": [
+   "\"crypto\""
+  ],
+  "notes": "envcrypto: the crypto section names AES-128, CBC, ECB with its key material (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+  "lua_regex": [],
+  "output_contains": [
+   "CRYPTO_C03_ECB 3ad77bb40d7a3660a89ecaf32466ef97f5d3d58503b9699de785895a96fdbaaf",
+   "CRYPTO_C03_CBC 7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b2",
+   "CRYPTO_C03_FIPS 69c4e0d86a7b0430d8cdb78070b4c55a"
+  ]
+ },
+ "c03-aes128-ecb-cbc-1l": {
+  "kind": "surface",
+  "group": "crypto",
+  "lua_contains": [
+   "-- ===== crypto =====",
+   "-- algorithm: AES-128",
+   "CBC",
+   "ECB",
+   "000102030405060708090a0b0c0d0e0f",
+   "2b7e151628aed2a6abf7158809cf4f3c"
+  ],
+  "json_contains": [
+   "\"crypto\""
+  ],
+  "notes": "envcrypto: the crypto section names AES-128, CBC, ECB with its key material (1l variant) (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+  "lua_regex": [],
+  "output_contains": [
+   "CRYPTO_C03_ECB 3ad77bb40d7a3660a89ecaf32466ef97f5d3d58503b9699de785895a96fdbaaf",
+   "CRYPTO_C03_CBC 7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b2",
+   "CRYPTO_C03_FIPS 69c4e0d86a7b0430d8cdb78070b4c55a"
+  ]
+ },
+ "c03-aes128-ecb-cbc-vm": {
+  "kind": "surface",
+  "group": "crypto",
+  "lua_contains": [
+   "-- ===== crypto =====",
+   "-- algorithm: AES-128",
+   "CBC",
+   "ECB",
+   "000102030405060708090a0b0c0d0e0f",
+   "2b7e151628aed2a6abf7158809cf4f3c"
+  ],
+  "json_contains": [
+   "\"crypto\""
+  ],
+  "notes": "envcrypto: the crypto section names AES-128, CBC, ECB with its key material (vm variant) (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+  "lua_regex": [],
+  "output_contains": [
+   "CRYPTO_C03_ECB 3ad77bb40d7a3660a89ecaf32466ef97f5d3d58503b9699de785895a96fdbaaf",
+   "CRYPTO_C03_CBC 7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b2",
+   "CRYPTO_C03_FIPS 69c4e0d86a7b0430d8cdb78070b4c55a"
+  ]
+ },
+ "c04-chacha20": {
+  "kind": "surface",
+  "group": "crypto",
+  "lua_contains": [
+   "-- ===== crypto =====",
+   "-- algorithm: ChaCha20",
+   "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+   "expand 32-byte k"
+  ],
+  "json_contains": [
+   "\"crypto\""
+  ],
+  "notes": "envcrypto: the crypto section names ChaCha20 with its key material (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+  "lua_regex": [],
+  "output_contains": [
+   "CRYPTO_C04 6e2e359a2568f98041ba0728dd0d6981e97e7aec1d4360c20a27afccfd9fae0b"
+  ]
+ },
+ "c04-chacha20-1l": {
+  "kind": "surface",
+  "group": "crypto",
+  "lua_contains": [
+   "-- ===== crypto =====",
+   "-- algorithm: ChaCha20",
+   "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+  ],
+  "json_contains": [
+   "\"crypto\""
+  ],
+  "notes": "envcrypto: the crypto section names ChaCha20 with its key material (1l variant) (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+  "lua_regex": [],
+  "output_contains": [
+   "CRYPTO_C04 6e2e359a2568f98041ba0728dd0d6981e97e7aec1d4360c20a27afccfd9fae0b"
+  ]
+ },
+ "c04-chacha20-vm": {
+  "kind": "surface",
+  "group": "crypto",
+  "lua_contains": [
+   "-- ===== crypto =====",
+   "-- algorithm: ChaCha20",
+   "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+  ],
+  "json_contains": [
+   "\"crypto\""
+  ],
+  "notes": "envcrypto: the crypto section names ChaCha20 with its key material (vm variant) (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+  "lua_regex": [],
+  "output_contains": [
+   "CRYPTO_C04 6e2e359a2568f98041ba0728dd0d6981e97e7aec1d4360c20a27afccfd9fae0b"
+  ]
+ },
+ "c05-sha256-hmac": {
+  "kind": "surface",
+  "group": "crypto",
+  "lua_contains": [
+   "-- ===== crypto =====",
+   "-- algorithm: SHA-256",
+   "HMAC",
+   "\"key\"",
+   "ba7816bf"
+  ],
+  "json_contains": [
+   "\"crypto\""
+  ],
+  "notes": "envcrypto: the crypto section names SHA-256, HMAC with its key material (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+  "lua_regex": [],
+  "output_contains": [
+   "CRYPTO_C05_SHA ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+   "CRYPTO_C05_HMAC f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+  ]
+ },
+ "c05-sha256-hmac-1l": {
+  "kind": "surface",
+  "group": "crypto",
+  "lua_contains": [
+   "-- ===== crypto =====",
+   "-- algorithm: SHA-256",
+   "HMAC",
+   "\"key\""
+  ],
+  "json_contains": [
+   "\"crypto\""
+  ],
+  "notes": "envcrypto: the crypto section names SHA-256, HMAC with its key material (1l variant) (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+  "lua_regex": [],
+  "output_contains": [
+   "CRYPTO_C05_SHA ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+   "CRYPTO_C05_HMAC f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+  ]
+ },
+ "c05-sha256-hmac-vm": {
+  "kind": "surface",
+  "group": "crypto",
+  "lua_contains": [
+   "-- ===== crypto =====",
+   "-- algorithm: SHA-256",
+   "HMAC",
+   "\"key\""
+  ],
+  "json_contains": [
+   "\"crypto\""
+  ],
+  "notes": "envcrypto: the crypto section names SHA-256, HMAC with its key material (vm variant) (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+  "lua_regex": [],
+  "output_contains": [
+   "CRYPTO_C05_SHA ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+   "CRYPTO_C05_HMAC f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+  ]
+ },
+ "c06-md5": {
+  "kind": "surface",
+  "group": "crypto",
+  "lua_contains": [
+   "-- ===== crypto =====",
+   "-- algorithm: MD5",
+   "9e107d9d372bb6826bd81d3542a419d6"
+  ],
+  "json_contains": [
+   "\"crypto\""
+  ],
+  "notes": "envcrypto: the crypto section names MD5 with its key material (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+  "lua_regex": [],
+  "output_contains": [
+   "CRYPTO_C06 9e107d9d372bb6826bd81d3542a419d6"
+  ]
+ },
+ "c06-md5-1l": {
+  "kind": "surface",
+  "group": "crypto",
+  "lua_contains": [
+   "-- ===== crypto =====",
+   "-- algorithm: MD5"
+  ],
+  "json_contains": [
+   "\"crypto\""
+  ],
+  "notes": "envcrypto: the crypto section names MD5 with its key material (1l variant) (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+  "lua_regex": [],
+  "output_contains": [
+   "CRYPTO_C06 9e107d9d372bb6826bd81d3542a419d6"
+  ]
+ },
+ "c06-md5-vm": {
+  "kind": "surface",
+  "group": "crypto",
+  "lua_contains": [
+   "-- ===== crypto =====",
+   "-- algorithm: MD5"
+  ],
+  "json_contains": [
+   "\"crypto\""
+  ],
+  "notes": "envcrypto: the crypto section names MD5 with its key material (vm variant) (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+  "lua_regex": [],
+  "output_contains": [
+   "CRYPTO_C06 9e107d9d372bb6826bd81d3542a419d6"
+  ]
+ },
+ "c07-crc32": {
+  "kind": "surface",
+  "group": "crypto",
+  "lua_contains": [
+   "-- ===== crypto =====",
+   "-- algorithm: CRC-32"
+  ],
+  "json_contains": [
+   "\"crypto\""
+  ],
+  "notes": "envcrypto: the crypto section names CRC-32 with its key material (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+  "lua_regex": [
+   "(?i)edb88320"
+  ],
+  "output_contains": [
+   "CRYPTO_C07 414fa339"
+  ]
+ },
+ "c07-crc32-1l": {
+  "kind": "surface",
+  "group": "crypto",
+  "lua_contains": [
+   "-- ===== crypto =====",
+   "-- algorithm: CRC-32"
+  ],
+  "json_contains": [
+   "\"crypto\""
+  ],
+  "notes": "envcrypto: the crypto section names CRC-32 with its key material (1l variant) (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+  "lua_regex": [],
+  "output_contains": [
+   "CRYPTO_C07 414fa339"
+  ]
+ },
+ "c07-crc32-vm": {
+  "kind": "surface",
+  "group": "crypto",
+  "lua_contains": [
+   "-- ===== crypto =====",
+   "-- algorithm: CRC-32"
+  ],
+  "json_contains": [
+   "\"crypto\""
+  ],
+  "notes": "envcrypto: the crypto section names CRC-32 with its key material (vm variant) (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+  "lua_regex": [],
+  "output_contains": [
+   "CRYPTO_C07 414fa339"
+  ]
+ },
+ "c08-custom-b64": {
+  "kind": "surface",
+  "group": "crypto",
+  "lua_contains": [
+   "-- ===== crypto =====",
+   "-- algorithm: base64 (custom alphabet)",
+   "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA9876543210-_"
+  ],
+  "json_contains": [
+   "\"crypto\""
+  ],
+  "notes": "envcrypto: the crypto section names base64 (custom alphabet) with its key material (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+  "lua_regex": [],
+  "output_contains": [
+   "CRYPTO_C08 hteHYt1HruqEWNfSrseAacr0bdC9nwv="
+  ]
+ },
+ "c08-custom-b64-1l": {
+  "kind": "surface",
+  "group": "crypto",
+  "lua_contains": [
+   "-- ===== crypto =====",
+   "-- algorithm: base64 (custom alphabet)",
+   "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA9876543210-_"
+  ],
+  "json_contains": [
+   "\"crypto\""
+  ],
+  "notes": "envcrypto: the crypto section names base64 (custom alphabet) with its key material (1l variant) (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+  "lua_regex": [],
+  "output_contains": [
+   "CRYPTO_C08 hteHYt1HruqEWNfSrseAacr0bdC9nwv="
+  ]
+ },
+ "c08-custom-b64-vm": {
+  "kind": "surface",
+  "group": "crypto",
+  "lua_contains": [
+   "-- ===== crypto =====",
+   "-- algorithm: base64 (custom alphabet)",
+   "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA9876543210-_"
+  ],
+  "json_contains": [
+   "\"crypto\""
+  ],
+  "notes": "envcrypto: the crypto section names base64 (custom alphabet) with its key material (vm variant) (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+  "lua_regex": [],
+  "output_contains": [
+   "CRYPTO_C08 hteHYt1HruqEWNfSrseAacr0bdC9nwv="
+  ]
+ },
+ "c09-xxtea": {
+  "kind": "surface",
+  "group": "crypto",
+  "lua_contains": [
+   "-- ===== crypto =====",
+   "-- algorithm: XXTEA"
+  ],
+  "json_contains": [
+   "\"crypto\""
+  ],
+  "notes": "envcrypto: the crypto section names XXTEA with its key material (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+  "lua_regex": [
+   "\"0123456789abcdef\"|30313233343536373839616263646566",
+   "(?i)9e3779b9"
+  ],
+  "output_contains": [
+   "CRYPTO_C09 026f96f5cad08f8043168aecd39ad732"
+  ]
+ },
+ "c09-xxtea-1l": {
+  "kind": "surface",
+  "group": "crypto",
+  "lua_contains": [
+   "-- ===== crypto =====",
+   "-- algorithm: XXTEA"
+  ],
+  "json_contains": [
+   "\"crypto\""
+  ],
+  "notes": "envcrypto: the crypto section names XXTEA with its key material (1l variant) (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+  "lua_regex": [
+   "\"0123456789abcdef\"|30313233343536373839616263646566"
+  ],
+  "output_contains": [
+   "CRYPTO_C09 026f96f5cad08f8043168aecd39ad732"
+  ]
+ },
+ "c09-xxtea-vm": {
+  "kind": "surface",
+  "group": "crypto",
+  "lua_contains": [
+   "-- ===== crypto =====",
+   "-- algorithm: XXTEA"
+  ],
+  "json_contains": [
+   "\"crypto\""
+  ],
+  "notes": "envcrypto: the crypto section names XXTEA with its key material (vm variant) (envcrypto, 30 Dec: tests/ in ~/relcheck/envcrypto; plain, one-line and VM-shaped variants)",
+  "lua_regex": [
+   "\"0123456789abcdef\"|30313233343536373839616263646566"
+  ],
+  "output_contains": [
+   "CRYPTO_C09 026f96f5cad08f8043168aecd39ad732"
+  ]
+ }
+}

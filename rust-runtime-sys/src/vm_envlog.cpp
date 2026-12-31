@@ -91,6 +91,7 @@ enum RoveFnClass : uint8_t
     FN_ROOT = 3,       // a loaded chunk's proto: calls into it are events
     FN_FOLD_PLAIN = 4, // rawget / rawset / ...: folded past the budget (values checked)
     FN_FOLD_PCALL = 5, // pcall / xpcall: folded past the budget when they run a script function
+    FN_LIGHT = 6,      // bit32.*, string.*, buffer.*, ...: the data trace (vm_envlog_tap.h)
 };
 
 struct RoveFnEnt
@@ -99,6 +100,7 @@ struct RoveFnEnt
     uint64_t n;
     uint8_t cls;
     bool dirty;
+    uint8_t op; // FN_LIGHT: its builtin id (vm_envlog_tap.h)
 };
 
 // Flat open-addressing table keyed by pointer (multiply-shift hash, no div).
@@ -150,6 +152,7 @@ struct RovePending
     uint32_t fold;         // fold slot or kNone
     uint32_t saved;        // index in RoveThread::saved or kNone
     bool counted;          // a folded call with no record (yet): counted when it ends
+    uint32_t trace;        // a data-trace row waiting on the results (vm_envlog_tap.h) or kNone
 };
 
 // What a counted pcall was called with: its record if an event happens
@@ -189,6 +192,7 @@ struct RoveThread
     // already counted or recorded it.
     const Instruction* skip_pc = nullptr;
     int skip_ci = -1;
+    std::vector<uint32_t> tap_open; // data-trace rows of the script calls running (innermost last)
 };
 
 struct RoveSeen
@@ -237,6 +241,8 @@ struct RoveEnvlog
     // addresses can be handed out again, so Rust forgets them.
     std::unordered_set<const void*> ided;
     std::vector<const void*> freed;
+    struct RoveTap* tap = nullptr; // the data trace (vm_envlog_tap.h), when the run has one
+    uint64_t tap_floor = 0;        // the clock's floor: just past the last data-trace row
 };
 
 extern "C" bool rove_envlog_ops[256] = {};
@@ -244,6 +250,10 @@ extern "C" bool rove_envlog_ops[256] = {};
 static uint64_t now_us(RoveEnvlog* E)
 {
     E->last_us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - E->t0).count());
+    // After a data-trace row, the next record is later than it (the .lua
+    // places the trace by time).
+    if (E->last_us < E->tap_floor)
+        E->last_us = E->tap_floor;
     return E->last_us;
 }
 
@@ -430,6 +440,7 @@ static void emit_counts(RoveEnvlog* E)
 }
 
 static void materialize(RoveEnvlog* E, lua_State* L, RoveThread* t);
+static void tap_close(RoveEnvlog* E, lua_State* L, RoveThread* t, const RovePending& p, uint32_t status);
 
 static void pin(RoveEnvlog* E, global_State* g, GCObject* o)
 {
@@ -585,6 +596,7 @@ static void push_pending(RoveEnvlog* E, lua_State* L, RoveThread* t, uint8_t kin
     p.fold = kNone;
     p.saved = kNone;
     p.counted = false;
+    p.trace = kNone;
     t->pending.push_back(p);
     L->rovecalls |= ROVE_THREAD_ENVPENDING;
     L->rovependingci = p.ci;
@@ -623,6 +635,11 @@ static bool dedupe_read(RoveEnvlog* E, const RovePending& p, const RoveEnvRec& r
 static void close_pending(RoveEnvlog* E, lua_State* L, RoveThread* t, const RovePending& p, uint32_t status, const Instruction* pc)
 {
     drop_saved(t, p);
+    if (p.trace != kNone)
+    {
+        tap_close(E, L, t, p, status);
+        return;
+    }
     if (p.counted)
     {
         // A folded call that ended with no event inside it: one more call
@@ -924,6 +941,7 @@ static bool fold_call(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instruct
     q.fold = id;
     q.saved = uint32_t(t->saved.size() - 1);
     q.counted = true;
+    q.trace = kNone;
     t->ncounted++;
     L->rovecalls |= ROVE_THREAD_ENVPENDING;
     L->rovependingci = q.ci;
@@ -972,6 +990,8 @@ static void materialize(RoveEnvlog* E, lua_State* L, RoveThread* t)
     t->ncounted = 0;
 }
 
+#include "vm_envlog_tap.h"
+
 static void rec_call(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instruction* pc, StkId base)
 {
     Instruction insn = pc[0];
@@ -983,6 +1003,8 @@ static void rec_call(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instructi
     t->has_nc = false;
     if (namecall && t->nc.quiet)
     {
+        if (E->tap && tap_namecall(E, L, t, pc, ra))
+            return;
         fn_count(&E->fns, fn_get(&E->fns, t->nc.method, FN_METHOD));
         return;
     }
@@ -1001,6 +1023,11 @@ static void rec_call(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instructi
                         fn_count(&E->fns, e);
                         return;
                     }
+                    if (e->cls == FN_LIGHT)
+                    {
+                        tap_call_light(E, L, t, pc, e, ra, false, nullptr);
+                        return;
+                    }
                     if (e->cls == FN_FOLD_PLAIN || e->cls == FN_FOLD_PCALL)
                     {
                         StkId top = nparams < 0 ? L->top : ra + 1 + nparams;
@@ -1013,7 +1040,12 @@ static void rec_call(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instructi
             {
                 RoveFnEnt* e = fn_find(&E->fns, f->l.p);
                 if (!e || e->cls != FN_ROOT)
-                    return; // the script's own function: not an event
+                {
+                    // The script's own function: not an event (the data trace keeps it).
+                    if (E->tap)
+                        tap_call_script(E, L, t, pc, ra, f);
+                    return;
+                }
             }
         }
     }
@@ -1135,7 +1167,11 @@ static void rec_fastcall(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instr
     LuauOpcode op = LuauOpcode(LUAU_INSN_OP(insn));
     int bfid = LUAU_INSN_A(insn);
     if (!interesting_builtin(bfid))
+    {
+        if (E->tap)
+            tap_fastcall(E, L, t, pc, p, base);
         return;
+    }
     int c = LUAU_INSN_C(insn);
     const Instruction* call = pc + 1 + c;
     if (LUAU_INSN_OP(*call) != LOP_CALL)
@@ -1261,7 +1297,11 @@ static void __attribute__((noinline)) envlog_op_slow(RoveEnvlog* E, lua_State* L
             rec_setkey(E, L, t, pc, base + LUAU_INSN_B(insn), kv, base + LUAU_INSN_A(insn));
         break;
     case LOP_SETTABLE:
-        rec_setkey(E, L, t, pc, base + LUAU_INSN_B(insn), base + LUAU_INSN_C(insn), base + LUAU_INSN_A(insn));
+        if (!tap_write_op(E, L, t, pc))
+            rec_setkey(E, L, t, pc, base + LUAU_INSN_B(insn), base + LUAU_INSN_C(insn), base + LUAU_INSN_A(insn));
+        break;
+    case LOP_SETTABLEN:
+        tap_write_op(E, L, t, pc);
         break;
     case LOP_NAMECALL:
         rec_namecall(E, L, t, pc, p, base, false);
@@ -1331,11 +1371,15 @@ static inline bool envlog_op_fast(RoveEnvlog* E, lua_State* L, RoveThread* t, co
     StkId base = L->base;
     switch (LUAU_INSN_OP(insn))
     {
+    case LOP_SETTABLE:
+    case LOP_SETTABLEN:
+        if (tap_write_op(E, L, t, pc))
+            return true;
+        return LUAU_INSN_OP(insn) == LOP_SETTABLEN || plain_target(E, base + LUAU_INSN_B(insn));
     case LOP_GETTABLEKS:
     case LOP_GETTABLE:
     case LOP_GETUDATAKS:
     case LOP_SETTABLEKS:
-    case LOP_SETTABLE:
     case LOP_SETUDATAKS:
         return plain_target(E, base + LUAU_INSN_B(insn));
     case LOP_NAMECALL:
@@ -1356,6 +1400,8 @@ static inline bool envlog_op_fast(RoveEnvlog* E, lua_State* L, RoveThread* t, co
             if (!t->nc.quiet || t->nc.ci != int(L->ci - L->base_ci) || t->nc.ra != savestack(L, ra))
                 return false;
             t->has_nc = false;
+            if (E->tap && tap_namecall(E, L, t, pc, ra))
+                return true;
             fn_count(&E->fns, fn_get(&E->fns, t->nc.method, FN_METHOD));
             return true;
         }
@@ -1367,12 +1413,22 @@ static inline bool envlog_op_fast(RoveEnvlog* E, lua_State* L, RoveThread* t, co
             if (!(f->l.p->execflags & PEF_ROVE_ENVLOG))
                 return false;
             RoveFnEnt* e = fn_find(&E->fns, f->l.p);
-            return !e || e->cls != FN_ROOT; // the script's own function: not an event
+            if (e && e->cls == FN_ROOT)
+                return false;
+            // The script's own function: not an event (the data trace keeps it).
+            if (E->tap)
+                tap_call_script(E, L, t, pc, ra, f);
+            return true;
         }
         RoveFnEnt* e = fn_find(&E->fns, f);
         if (e && e->cls == FN_QUIET)
         {
             fn_count(&E->fns, e);
+            return true;
+        }
+        if (e && e->cls == FN_LIGHT)
+        {
+            tap_call_light(E, L, t, pc, e, ra, false, nullptr);
             return true;
         }
         return false;
@@ -1463,6 +1519,7 @@ extern "C" void rove_envlog_end(lua_State* L)
     // the others hang off them): the marks go with the run.
     for (auto& entry : E->chunk_of)
         const_cast<Proto*>(entry.first)->execflags &= ~PEF_ROVE_ENVLOG;
+    tap_free(E);
     g->rovepins = nullptr;
     delete E;
 }
@@ -1476,6 +1533,8 @@ static void mark_tree(RoveEnvlog* E, Proto* p, uint32_t chunk, int depth)
 {
     p->execflags |= PEF_ROVE_ENVLOG;
     E->chunk_of[p] = chunk;
+    if (E->tap)
+        tap_scan_proto(E, p, chunk);
     if (depth > 400)
         return;
     for (int i = 0; i < p->sizep; i++)
@@ -1951,6 +2010,7 @@ extern "C" void rove_envlog_markpins(global_State* g, void (*mark)(global_State*
         mark(g, o);
     for (GCObject* o : E->taint)
         mark(g, o);
+    tap_mark(E, g, mark);
     for (auto& entry : E->threads)
     {
         if (entry.second.has_nc)

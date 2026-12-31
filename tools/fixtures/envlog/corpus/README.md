@@ -56,6 +56,19 @@ the worker has no env logger (every script SKIPs: no `started` arrived within 10
 
 - Input on stdin: `{"op":"execute","source":…,"envlog":{run, script_name, mode:"sandbox",
   allow_network:false, fake_http, max_seconds, idle_seconds, detail}}`.
+- Optional data-trace options in the same `envlog` object (envcrypto, 30 Dec):
+  - `trace`: `"normal"` (default) or `"deep"`. Normal keeps each line's first 24 light calls
+    (bit32/string/buffer/math/utf8, table.concat/insert/…) and 32 script-function calls with
+    their values, up to 6000 and 4000 per run. Calls past that are counted per line, with
+    the first calls, the last 16, the operand ranges, the shift amounts and the common
+    constants. Deep raises the budgets about tenfold and traces every library call.
+  - `quiet`: names that are only counted, e.g. `["string.char","bit32.bxor"]`.
+  - `loud`: names that are always traced, even outside the light set (`"os.clock"`).
+  - The `.lua`/`.txt` get `-- data trace` groups before the statement that follows them, and a
+    `-- ===== crypto =====` section with named algorithms (verified ones say so), key and IV,
+    lineage, script-function summaries, busy lines and buffer snapshots. `envlog.summary`
+    gets an optional `crypto` field (`trace`, `algorithms`, `findings`, `kept`, `total`,
+    `functions`); the other fields keep their shape.
 - Events: `live_event` `envlog` with `started` / `start_failed` / `flag` / `ended {reason}`.
 - Requests: `live` `envlog.summary`, `envlog.lua`, `envlog.json` (`enc:"zstd+b64"` chunks)
   and `envlog.text`, read with `offset` until `complete`.

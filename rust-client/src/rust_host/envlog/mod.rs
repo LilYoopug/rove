@@ -13,6 +13,7 @@
 #![allow(dead_code)]
 
 pub(crate) mod convert;
+pub(crate) mod crypto;
 pub(crate) mod flush;
 pub(crate) mod raw;
 pub(crate) mod simulate;
@@ -20,6 +21,8 @@ pub(crate) mod simulate;
 mod tests;
 #[cfg(test)]
 mod identity_tests;
+#[cfg(test)]
+mod crypto_tests;
 
 use crate::envlog::{builder::EnvLogBuilder, model::*, redact::SecretMatcher};
 use mlua::{Function, Lua, Table, Thread, Value};
@@ -106,6 +109,11 @@ pub struct Options {
     pub caps: Caps,
     /// The real-network guard of a sandbox run with `allow_network`.
     pub net: NetCaps,
+    /// The data trace (crypto.rs): "normal" or "deep".
+    pub trace: String,
+    /// Library functions only counted / always traced in full.
+    pub quiet: Vec<String>,
+    pub loud: Vec<String>,
 }
 
 impl Default for Options {
@@ -122,6 +130,9 @@ impl Default for Options {
             env: Default::default(),
             caps: Caps::default(),
             net: NetCaps::default(),
+            trace: "normal".into(),
+            quiet: Vec::new(),
+            loud: Vec::new(),
         }
     }
 }
@@ -465,6 +476,7 @@ fn start_inner(lua: &Lua, function: &Function, env: &Table, source: &str, opts: 
         sim: simulate::SimState::default(),
     };
     run.flush.source = Some(source.to_owned());
+    crypto::start(lua, &run.opts);
     collect_names(lua, env, &mut run).map_err(e)?;
     // Mark the root tree (chunk 0); calls into it are not events.
     unsafe {
@@ -684,6 +696,7 @@ fn collect_names(lua: &Lua, env: &Table, run: &mut Run) -> mlua::Result<()> {
         yes
     };
     let mut quiet: Vec<Function> = Vec::new();
+    let mut light: Vec<(String, Function)> = Vec::new();
     let mut fold: Vec<(Function, i32)> = Vec::new();
     let add = |name: String, f: &Function, run: &mut Run| {
         let ptr = f.to_pointer() as usize;
@@ -716,14 +729,18 @@ fn collect_names(lua: &Lua, env: &Table, run: &mut Run) -> mlua::Result<()> {
                         let (Value::String(k), Value::Function(f)) = (k, v) else { continue };
                         let Ok(k) = k.to_str().map(|s| s.to_string()) else { continue };
                         let full = format!("{key}.{k}");
-                        if is_quiet || QUIET_FNS.contains(&full.as_str()) {
+                        if (is_quiet || QUIET_FNS.contains(&full.as_str())) && crypto::is_light(&full, &run.opts) {
+                            light.push((full.clone(), f.clone()));
+                        } else if is_quiet || QUIET_FNS.contains(&full.as_str()) {
                             quiet.push(f.clone());
                         }
                         add(full, &f, run);
                     }
                 }
                 Value::Function(f) => {
-                    if QUIET_FNS.contains(&key.as_str()) {
+                    if QUIET_FNS.contains(&key.as_str()) && crypto::is_light(&key, &run.opts) {
+                        light.push((key.clone(), f.clone()));
+                    } else if QUIET_FNS.contains(&key.as_str()) {
                         quiet.push(f.clone());
                     }
                     // Past a site's budget these are only counted by the VM
@@ -745,6 +762,7 @@ fn collect_names(lua: &Lua, env: &Table, run: &mut Run) -> mlua::Result<()> {
     for (f, cls) in fold {
         unsafe { lua.exec_raw::<()>((f,), |state| raw::rove_envlog_fold_fn(state, -1, cls))? };
     }
+    crypto::register(lua, light)?;
     // A slot folds once the Rust side folds it too (`call_seen` past
     // budget + 1); a string that could hold a secret is never folded.
     let after = run.builder.caps().site_budget as u32 + 1;
@@ -975,6 +993,7 @@ pub(crate) fn stop(lua: &Lua, reason: &str) -> Option<String> {
     }
     flush::flush(lua, &mut run);
     flush::finish(lua, &mut run, reason);
+    crypto::finish(lua, &mut run);
     unsafe {
         let _ = lua.exec_raw::<()>((), |state| raw::rove_envlog_end(state));
     }
@@ -1000,7 +1019,8 @@ pub(crate) fn stop(lua: &Lua, reason: &str) -> Option<String> {
     let id = run.opts.run.clone();
     let duration = run.started.elapsed().as_micros() as u64;
     run.builder.set_duration(duration);
-    let log = run.builder.finish(RunStateKind::Ended { reason: reason.into() });
+    let mut log = run.builder.finish(RunStateKind::Ended { reason: reason.into() });
+    log.crypto = crypto::take_report(&id);
     let flags: Vec<Json> = log.flags.iter().map(|f| json!({"flag":f.flag,"n":f.n})).collect();
     // `total`: every event the run made (past the cut too), `events`: kept.
     let total = log.cut.as_ref().map_or(log.events.len() as u64, |c| c.total);
@@ -1769,6 +1789,15 @@ fn page_of(log: &EnvLog, after: u64, limit: usize, filter: &PageFilter) -> Page 
 }
 
 fn summary(log: &EnvLog) -> Json {
+    let mut out = summary_base(log);
+    // Optional (envcrypto): the page ignores fields it does not know.
+    if let Some(c) = log.crypto.as_deref() {
+        out["crypto"] = crypto::summary(c);
+    }
+    out
+}
+
+fn summary_base(log: &EnvLog) -> Json {
     let mut counts: HashMap<String, u64> = HashMap::new();
     let mut files = Vec::new();
     let mut requests = Vec::new();

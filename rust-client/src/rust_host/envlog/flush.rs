@@ -278,6 +278,7 @@ pub(crate) fn forget_freed(lua: &Lua, run: &mut Run) {
 }
 
 pub(crate) fn flush(lua: &Lua, run: &mut Run) {
+    super::crypto::drain(lua, run);
     let mut drain = raw::Drain { recs: std::ptr::null(), nrecs: 0, vals: std::ptr::null(), nvals: 0, reads_dropped: 0, overflow: 0, unpinned: 0 };
     unsafe {
         let _ = lua.exec_raw::<()>((), |state| raw::rove_envlog_drain(state, &mut drain));

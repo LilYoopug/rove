@@ -99,6 +99,7 @@ impl EnvLogBuilder {
                 counters: Counters::default(),
                 flags: Vec::new(),
                 state: RunStateKind::Running,
+                crypto: None,
             },
             caps,
             next_seq: 1,

@@ -172,5 +172,28 @@ pub fn render(log: &EnvLog) -> String {
             }
         }
     }
+    if let Some(c) = log.crypto.as_deref() {
+        crypto_text(&mut out, c);
+    }
     out
+}
+
+/// The data trace and the crypto section (envcrypto), after the events.
+fn crypto_text(out: &mut String, c: &super::crypto::CryptoLog) {
+    use super::lua_out::trace;
+    out.push_str("\n-- Data trace (calls with values, in order; indented = inside the script call above):\n");
+    for (t, lines) in trace::groups(c) {
+        let _ = writeln!(out, "-- at {:.3} s", t as f64 / 1e6);
+        for l in lines {
+            let _ = writeln!(out, "   {l}");
+            if out.len() > MAX_TEXT {
+                out.push_str("-- cut: text export cap (16 MiB)\n");
+                return;
+            }
+        }
+    }
+    out.push('\n');
+    for l in trace::section(c) {
+        let _ = writeln!(out, "-- {l}");
+    }
 }
