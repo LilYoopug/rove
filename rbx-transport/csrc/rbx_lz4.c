@@ -11,6 +11,16 @@
  * this copy cannot clash with the runtime's own rove_lz4 archive in the same
  * link; only the three rbx_lz4_* functions below are exported. */
 #define LZ4LIB_VISIBILITY static
+/* lz4.c also defines six functions outside LZ4LIB_API (static-linking-only and
+ * internal helpers) with external linkage; the runtime's rove_lz4 archive
+ * defines the same names. Rename this copy's so a link that pulls both objects
+ * (MSVC link.exe, ld64, lld) never sees a duplicate definition. */
+#define LZ4_compress_fast_extState_fastReset rbx_lz4_i_compress_fast_extState_fastReset
+#define LZ4_compress_destSize_extState rbx_lz4_i_compress_destSize_extState
+#define LZ4_compress_forceExtDict rbx_lz4_i_compress_forceExtDict
+#define LZ4_decompress_safe_forceExtDict rbx_lz4_i_decompress_safe_forceExtDict
+#define LZ4_decompress_safe_partial_forceExtDict rbx_lz4_i_decompress_safe_partial_forceExtDict
+#define LZ4_loadDict_internal rbx_lz4_i_loadDict_internal
 #include "lz4.c"
 
 int rbx_lz4_compress_bound(int input_size) {
