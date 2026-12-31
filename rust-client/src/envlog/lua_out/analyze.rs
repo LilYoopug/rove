@@ -92,6 +92,17 @@ pub struct Analysis {
     /// again: the caught error with a chunk:line prefix (an obfuscator's
     /// wrapper passing it on). That error() is absorbed: one error, once.
     pub rethrown: HashMap<usize, String>,
+    /// Table vid -> the metamethods of its metatable that are script
+    /// functions (setmetatable(t, {__index = function ... end})): a read or
+    /// write on it that the log has runs that body, so it is a statement
+    /// (`local _ = proxy.Key`), never a read comment.
+    pub mm_tables: HashMap<Vid, Vec<String>>,
+    /// Func vid made by a wrapping call (newcclosure(f), clonefunction(f),
+    /// setfenv(f, env)) -> the function it runs: a call of the wrapper
+    /// gives f's run its arguments.
+    pub wraps: HashMap<Vid, Vid>,
+    /// The script's own env tables (EnvTable::Fenv), by vid.
+    pub fenv_vids: HashSet<Vid>,
 }
 
 pub fn callee_name(c: &Callee) -> Option<&str> {
@@ -482,6 +493,26 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
             }
         }
     }
+    for e in events.iter() {
+        if let EventKind::EnvRead { table: crate::envlog::model::EnvTable::Fenv { vid }, .. } | EventKind::EnvWrite { table: crate::envlog::model::EnvTable::Fenv { vid }, .. } = &e.kind {
+            a.fenv_vids.insert(*vid);
+        }
+    }
+    for (t, l) in &mm_by_table {
+        a.mm_tables.insert(*t, l.iter().map(|(n, _)| n.clone()).collect());
+    }
+    // newcclosure(f) / clonefunction(f) / setfenv(f, env) -> f.
+    for e in events.iter() {
+        if let EventKind::Call { callee, args, ret: Some(ret), .. } = &e.kind {
+            if canonical_name(callee).is_some_and(|n| matches!(n, "newcclosure" | "clonefunction" | "setfenv" | "newlclosure" | "protect_function")) {
+                if let (Some(inner), Some(outer)) = (args.first().and_then(func_vid), ret.first().and_then(func_vid)) {
+                    if inner != outer {
+                        a.wraps.insert(outer, inner);
+                    }
+                }
+            }
+        }
+    }
     for tid in &tids {
         let list = a.thread_events[tid].clone();
         let mut offered: HashSet<Vid> = HashSet::new();
@@ -595,6 +626,10 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
                     }
                     EventKind::Call { callee, args, .. } if canonical_name(callee).is_some_and(|n| matches!(n, "pcall" | "ypcall")) && func_vid(args.first().unwrap_or(&Value::Nil)) == Some(vid) => {
                         (args[1..].to_vec(), None)
+                    }
+                    // wrapped(1) where wrapped = newcclosure(f): f's arguments.
+                    EventKind::Call { callee: Callee::Unknown { vid: w } | Callee::ScriptFunc { vid: w, .. }, args, ret, .. } if a.wraps.get(w) == Some(&vid) && !args.is_empty() => {
+                        (args.clone(), ret.as_deref().and_then(|r| r.first().cloned()))
                     }
                     _ => (Vec::new(), None),
                 };

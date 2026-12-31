@@ -11,7 +11,7 @@
 
 mod analyze;
 pub(crate) mod blocks;
-mod check;
+pub(crate) mod check;
 mod collapse;
 pub(crate) use collapse::digit_run;
 mod instance;
@@ -424,6 +424,12 @@ fn footer(log: &EnvLog) -> Vec<String> {
         v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         let top: Vec<String> = v.iter().take(10).map(|(s, n)| format!("L{} x{}", s.line, thousands(*n))).collect();
         f.push(format!("Busiest lines: {}", top.join(", ")));
+    }
+    if log.counters.mm_dropped > 0 {
+        f.push(format!(
+            "Reads and writes that ran the script's __index / __newindex past the recorder's budget (not recorded; runs with logged calls inside merge into the ones shown): {}",
+            thousands(log.counters.mm_dropped)
+        ));
     }
     if log.counters.raw_overflow > 0 || log.counters.unpinned > 0 {
         f.push(format!("Not recorded: {} over the per-frame buffer, {} values freed before they were read", log.counters.raw_overflow, log.counters.unpinned));

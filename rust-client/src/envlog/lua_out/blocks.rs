@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use super::analyze::{callee_name, Analysis, TopItem};
 use super::collapse::{self, Fold};
 use super::instance;
-use super::literal::{self, is_dotted, is_ident, long_comment, lua_bytes, lua_string, member, num, num32};
+use super::literal::{self, is_dotted, is_ident, long_comment, lua_bytes, lua_string, member, mm_member, num, num32};
 use super::names::{call_hint, lower_first, sanitize, Namer};
 use super::{LuaOptions, ReadsMode};
 use crate::envlog::model::*;
@@ -25,6 +25,14 @@ pub const MAX_UPVALUES: usize = 180;
 pub const MAX_DEPTH: usize = 100;
 pub const MAX_ARGS: usize = 32;
 pub const MAX_RUNS_SHOWN: usize = 20;
+
+/// Calls whose changes to the table they are handed the log shows (or that
+/// change nothing): a table bound earlier is named in them even when its
+/// contents moved on.
+const CONTAINER_OPS: &[&str] = &[
+    "rawset", "rawget", "rawequal", "rawlen", "table.insert", "table.remove", "table.clear", "table.sort", "table.freeze", "table.isfrozen",
+    "setmetatable", "getmetatable", "setreadonly", "isreadonly", "make_writeable", "make_readonly", "next", "pairs", "ipairs", "unpack", "table.unpack",
+];
 
 const BODY_OPEN: char = '\u{1}';
 const BODY_CLOSE: char = '\u{2}';
@@ -283,6 +291,26 @@ pub struct Out {
     pending: Vec<Fold>,
 }
 
+/// A position in the output (`Renderer::mark`).
+#[derive(Clone, Copy)]
+struct Mark {
+    lines: usize,
+    map: usize,
+    ranges: usize,
+    bytes: usize,
+    stmts: usize,
+}
+
+/// Output taken off the end: lines, their (line, seq) map and top ranges,
+/// relative to its first line.
+#[derive(Default)]
+struct Captured {
+    lines: Vec<String>,
+    map: Vec<(u32, u64)>,
+    ranges: Vec<(usize, usize, u64)>,
+    stmts: usize,
+}
+
 pub struct Renderer<'a> {
     pub mode: Mode,
     log: &'a EnvLog,
@@ -326,6 +354,17 @@ pub struct Renderer<'a> {
     arg_override: Option<(usize, String)>,
     /// Tables being written (a Ref to one of them is a real cycle).
     open_tables: Vec<Vid>,
+    /// Inside the literal of a table already bound (it is written by name).
+    no_table_defs: u32,
+    /// Tables the event being written returns.
+    cur_ret: Vec<Vid>,
+    /// Bindings written so far (print pass): a run that made one is never
+    /// merged into another that reads the same.
+    defs_made: u64,
+    /// The callee of the call being written.
+    cur_callee: Option<String>,
+    /// Tables bound at their first use as an argument -> the literal then.
+    arg_tables: HashMap<Vid, Value>,
     nil_ix: usize,
 }
 
@@ -363,6 +402,11 @@ impl<'a> Renderer<'a> {
             subst: Vec::new(),
             arg_override: None,
             open_tables: Vec::new(),
+            no_table_defs: 0,
+            cur_ret: Vec::new(),
+            cur_callee: None,
+            defs_made: 0,
+            arg_tables: HashMap::new(),
             nil_ix: 0,
         };
         if mode == Mode::Plan {
@@ -483,6 +527,9 @@ impl<'a> Renderer<'a> {
                 let Some(Some(id)) = self.plan.def_calls.get(ix).copied() else { return None };
                 self.last_def = Some(id);
                 let dec = self.dec.map(|d| d.dec[id as usize].clone()).unwrap_or(Decision::None);
+                if !matches!(dec, Decision::None) {
+                    self.defs_made += 1;
+                }
                 match &dec {
                     Decision::Local(_) => self.make_visible(keys, id),
                     Decision::R(name) => {
@@ -508,6 +555,9 @@ impl<'a> Renderer<'a> {
     }
 
     fn record_ref(&mut self, id: u32, out_of_scope: bool) {
+        if self.no_table_defs > 0 {
+            return;
+        }
         let rec = RefRec { fn_id: self.cur_fn(), block: self.cur_block(), out_of_scope };
         self.plan.refs[id as usize].push(rec);
     }
@@ -709,7 +759,26 @@ impl<'a> Renderer<'a> {
             }
             Value::Table { vid, array, hash, more, depth_cut, mt } => {
                 // Children first in both passes (they may bind), then the name if bound.
-                let bound = self.lookup(&[VKey::Vid(*vid)]);
+                // Whether it has a name here (without counting a use yet).
+                self.no_table_defs += 1;
+                let visible = self.lookup(&[VKey::Vid(*vid)]).is_some();
+                self.no_table_defs -= 1;
+                // A table the .lua bound at an earlier use is named again
+                // when it still holds what it held then, or when the call
+                // is one whose changes to it the log shows (rawset(t, ...)
+                // in a loop); changed by writes the log does not have, it is
+                // written as it was at this call. (Decided on the values,
+                // the same in both passes.)
+                let use_name = visible
+                    && match self.arg_tables.get(vid) {
+                        None => true,
+                        Some(first) => first == v || self.cur_callee.as_deref().is_some_and(|n| CONTAINER_OPS.contains(&n)),
+                    };
+                // A table written by its name: what its literal would hold
+                // neither binds nor uses anything.
+                if use_name {
+                    self.no_table_defs += 1;
+                }
                 self.open_tables.push(*vid);
                 let mut s = String::from("{");
                 let mut first = true;
@@ -736,7 +805,16 @@ impl<'a> Renderer<'a> {
                 if order.iter().any(|(k, _)| rank(k) == 0) {
                     order.sort_by_key(|(k, _)| rank(k));
                 }
+                // A table that holds itself, bound at its first use: written
+                // without those fields, then `t.me = t` (a replay gets the
+                // same shape, not nil).
+                let top_def = !visible && !self.arg_tables.contains_key(vid) && self.open_tables.len() == 1 && self.no_table_defs == 0 && !self.cur_ret.contains(vid);
+                let mut self_keys: Vec<&Value> = Vec::new();
                 for (k, x) in order {
+                    if top_def && matches!(x, Value::Ref { vid: r } if r == vid) && matches!(k, Value::Str { cut: false, bin: false, taint: None, .. } | Value::Num { .. }) {
+                        self_keys.push(k);
+                        continue;
+                    }
                     if !first {
                         s.push_str(", ");
                     }
@@ -771,9 +849,44 @@ impl<'a> Renderer<'a> {
                     None => Expr::v(s),
                 };
                 self.open_tables.pop();
+                if use_name {
+                    self.no_table_defs -= 1;
+                }
+                let bound = if use_name { self.lookup(&[VKey::Vid(*vid)]) } else { None };
                 match (self.mode, bound) {
                     (Mode::Print, Some(n)) => Expr::p(n),
-                    _ => e,
+                    (_, Some(_)) => e,
+                    // The script's own table, used again later (rawset(t, ...)
+                    // in a loop, the same table handed twice): bound where it
+                    // is first used, with what it held then; later uses
+                    // name it, never its end-of-run contents.
+                    (_, None) => {
+                        // (Only at its first use: a table bound then whose
+                        // later uses all showed it changed has no name in the
+                        // print pass, and must not be bound again there.)
+                        let d = if !visible && !self.arg_tables.contains_key(vid) && self.open_tables.is_empty() && self.no_table_defs == 0 && !self.cur_ret.contains(vid) {
+                            self.arg_tables.insert(*vid, v.clone());
+                            self.def_or_ref(&[VKey::Vid(*vid)], true, "tbl", !self_keys.is_empty())
+                        } else {
+                            None
+                        };
+                        match (self.mode, d) {
+                            (Mode::Print, Some(dec)) => match self.prebind(&dec, e.s.clone(), seq, String::new()) {
+                                Some(n) => {
+                                    for k in &self_keys {
+                                        let key = match k {
+                                            Value::Str { s: ks, .. } if is_ident(ks) => format!(".{ks}"),
+                                            other => format!("[{}]", self.val(other, seq).s),
+                                        };
+                                        self.pre.push(Stmt { seq, code: format!("{n}{key} = {n}"), comment: "it holds itself".into(), simple: false, bodies: vec![] });
+                                    }
+                                    Expr::p(n)
+                                }
+                                None => e,
+                            },
+                            _ => e,
+                        }
+                    }
                 }
             }
             Value::Instance { path, class, name, iref, .. } => {
@@ -995,6 +1108,14 @@ impl<'a> Renderer<'a> {
             }
             Value::Unpinned { ty } => Expr::v(lua_string(&format!("<rove:{ty}>"))),
             Value::Budget => Expr::v(lua_string("<rove:more>")),
+        }
+    }
+
+    /// Whether `t` is a table whose metatable's `which` is a script function.
+    fn mm_runs(&self, t: &Value, which: &str) -> bool {
+        match t {
+            Value::Table { vid, .. } | Value::Ref { vid } => self.an.mm_tables.get(vid).is_some_and(|l| l.iter().any(|n| n == which)),
+            _ => false,
         }
     }
 
@@ -1436,6 +1557,31 @@ impl<'a> Renderer<'a> {
 
     /// The statement for one event (None: nothing to show).
     fn stmt_for(&mut self, e: &Event, idx: Option<usize>, kind: &EventKind, allow_def: bool) -> Option<Stmt> {
+        // A table the call returns (setmetatable(t, mt) is t) is bound as
+        // its result, not as an argument.
+        let mut ret_vids: Vec<Vid> = Vec::new();
+        if let EventKind::Call { ret: Some(r), callee, .. } = kind {
+            let gives_arg = matches!(callee_name(callee), Some("setmetatable" | "setrawmetatable" | "table.freeze" | "setreadonly" | "make_readonly" | "make_writeable"));
+            let r: &[Value] = if gives_arg { r } else { &[] };
+            for v in r.iter() {
+                if let Value::Table { vid, .. } | Value::Ref { vid } = v {
+                    ret_vids.push(*vid);
+                }
+            }
+        }
+        let callee = match kind {
+            EventKind::Call { callee, .. } => callee_name(callee).map(str::to_string),
+            _ => None,
+        };
+        let saved = std::mem::replace(&mut self.cur_ret, ret_vids);
+        let saved_callee = std::mem::replace(&mut self.cur_callee, callee);
+        let st = self.stmt_for_inner(e, idx, kind, allow_def);
+        self.cur_ret = saved;
+        self.cur_callee = saved_callee;
+        st
+    }
+
+    fn stmt_for_inner(&mut self, e: &Event, idx: Option<usize>, kind: &EventKind, allow_def: bool) -> Option<Stmt> {
         let seq = e.seq;
         let mk = |code: String, comment: String, simple: bool| Stmt { seq, code, comment, simple, bodies: Vec::new() };
         match kind {
@@ -1518,7 +1664,8 @@ impl<'a> Renderer<'a> {
             }
             EventKind::Index { target, key, value } => {
                 let t = self.val(target, seq);
-                let access = format!("{}{}", t.as_prefix(), member(key));
+                let mm_read = self.mm_runs(target, "__index");
+                let access = format!("{}{}", t.as_prefix(), if mm_read { mm_member(key) } else { member(key) });
                 let (keys, derivable) = self.keys_of(value);
                 let bind = allow_def && !keys.is_empty() && !matches!(value, Value::Ref { .. });
                 let d = if bind {
@@ -1538,6 +1685,9 @@ impl<'a> Renderer<'a> {
                 match d {
                     Some(Decision::Local(n)) => Some(mk(format!("local {n} = {access}"), comment, false)),
                     Some(Decision::R(n)) => Some(mk(format!("R.{n} = {access}"), comment, false)),
+                    // proxy.Key ran the script's __index: replaying it must
+                    // read it again (the body is in the metamethod).
+                    _ if mm_read => Some(mk(format!("local _ = {access}"), comment, true)),
                     _ => {
                         let what = instance_desc(target);
                         if !self.read_once(format!("x:{what}.{key}")) {
@@ -1572,7 +1722,8 @@ impl<'a> Renderer<'a> {
                 if let Value::Instance { class, .. } = target {
                     extra.insert(0, class.clone());
                 }
-                let mut st = mk(format!("{}{} = {}", t.as_prefix(), member(key), v.s), self.finish_comment(e, extra), true);
+                let k = if self.mm_runs(target, "__newindex") { mm_member(key) } else { member(key) };
+                let mut st = mk(format!("{}{} = {}", t.as_prefix(), k, v.s), self.finish_comment(e, extra), true);
                 st.bodies = std::mem::take(&mut self.bodies);
                 if !st.bodies.is_empty() {
                     st.simple = false;
@@ -1595,10 +1746,25 @@ impl<'a> Renderer<'a> {
                         self.arg_override = Some((pos, format!("{}{}", t.as_prefix(), member(key))));
                     }
                 }
-                let call = self.call_text(callee, self_.as_ref(), args, seq);
+                let mut call = self.call_text(callee, self_.as_ref(), args, seq);
                 self.arg_override = None;
                 let load = idx.and_then(|i| self.an.partner.get(&i)).map(|&j| &self.log.events[j]);
                 let mut extra: Vec<String> = Vec::new();
+                // getfenv(2) inside a function is its caller's env: the .lua
+                // runs it at another depth (getfenv(2) at its top level is an
+                // error), so it asks for the script's env, which it gave.
+                let gives_env = match ret.as_deref() {
+                    Some([Value::Table { vid, .. } | Value::Ref { vid }, ..]) => self.an.fenv_vids.contains(vid),
+                    _ => false,
+                };
+                if callee_name(callee) == Some("getfenv") && e.errored.is_none() && gives_env {
+                    if let Some(Value::Num { v }) = args.first() {
+                        if *v >= 2.0 && v.fract() == 0.0 {
+                            call = "getfenv()".into();
+                            extra.push(format!("getfenv({}) in the script: its caller's env, the script's own", *v as i64));
+                        }
+                    }
+                }
                 if let Callee::Method { class, through_hook, .. } = callee {
                     // A remote's class and path are in the code itself; only
                     // what Rove did with it is worth a comment.
@@ -1741,6 +1907,22 @@ impl<'a> Renderer<'a> {
                     }
                     _ => e,
                 };
+                // setfenv(f, env) never runs f: the script called it itself
+                // (a call of its own function the log does not have). The
+                // .lua calls it right there, so replaying it runs its body.
+                let call_here = last.is_none()
+                    && callee_name(callee) == Some("setfenv")
+                    && match args.first() {
+                        Some(Value::Func { vid, kind: FuncKind::Script, .. }) => self
+                            .an
+                            .func_group
+                            .get(vid)
+                            .is_some_and(|g| self.an.groups[*g].tids.iter().any(|t| self.an.thread_events.contains_key(t))),
+                        _ => false,
+                    };
+                if call_here {
+                    extra.push("called here for replay: the script called it itself later, a call the log does not have".into());
+                }
                 let comment = self.finish_comment(shown, extra);
                 let code = match last {
                     // getgenv() / getrenv() kept in no local: the env reads and
@@ -1753,6 +1935,19 @@ impl<'a> Renderer<'a> {
                         return None;
                     }
                     None => {
+                        // getfenv(1) again: the env the .lua already named.
+                        let env_getter = matches!(callee_name(callee), Some("getfenv" | "getgenv" | "getrenv" | "getreg"));
+                        if was_ref && env_getter && bodies.is_empty() && e.flags.is_empty() {
+                            let named = ret.as_ref().and_then(|r| r.first()).map(|v| self.val(v, seq).s).filter(|n| is_ident(n));
+                            if let Some(n) = named {
+                                let mut c = self.line_comment(e);
+                                if !c.is_empty() {
+                                    c.push(' ');
+                                }
+                                c.push_str(&format!("{} --> {n}, the same table", literal::comment_text(&call, 160)));
+                                return Some(Stmt::comment_only(seq, c));
+                            }
+                        }
                         if was_ref && PURE_GETTERS.contains(&method) && bodies.is_empty() {
                             let mut c = self.line_comment(e);
                             if !c.is_empty() {
@@ -1762,7 +1957,7 @@ impl<'a> Renderer<'a> {
                             c.push_str(&format!("again: {}", literal::comment_text(&call, 160)));
                             return Some(Stmt::comment_only(seq, c));
                         }
-                        call
+                        if call_here { format!("{call}()") } else { call }
                     }
                     Some(last) => {
                         let slots = &names[..=last];
@@ -2304,33 +2499,41 @@ impl<'a> Renderer<'a> {
             self.push_line(if never { "-- (never ran)".into() } else { "-- (no logged calls)".into() }, None);
             return;
         }
-        let mut shown: Vec<u64> = Vec::new();
-        let mut same = 0u64;
-        let mut more = 0u64;
+        // Each run is rendered on its own and captured (print pass): runs
+        // that read the same are one, and a function whose runs differ gets
+        // a run counter so replaying the .lua runs one per call, not all of
+        // them every time.
+        let print = self.mode == Mode::Print;
+        self.flush_pending();
+        let mut run_ids: Vec<Option<usize>> = Vec::with_capacity(tids.len());
+        let mut texts: Vec<Captured> = Vec::new();
+        let mut by_sig: HashMap<u64, usize> = HashMap::new();
+        let mut real_thread: Vec<Option<u32>> = Vec::new();
         for (k, tid) in tids.iter().enumerate() {
-            let sig = self.an.sig.get(tid).copied().unwrap_or(0);
+            let mut sig = self.an.sig.get(tid).copied().unwrap_or(0);
+            // What the run returned is part of what it did.
+            if let Some(r) = self.an.run_ret.get(tid) {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                format!("{r:?}").hash(&mut h);
+                sig ^= h.finish().rotate_left(17);
+            }
             if k > 0 {
-                if shown.contains(&sig) {
-                    same += 1;
+                if let Some(&id) = by_sig.get(&sig) {
+                    run_ids.push(Some(id));
                     continue;
                 }
-                if shown.len() >= MAX_RUNS_SHOWN {
-                    more += 1;
+                if by_sig.len() >= MAX_RUNS_SHOWN {
+                    run_ids.push(None);
                     continue;
-                }
-                self.flush_pending();
-                if *tid >= super::analyze::SYNTH_TID {
-                    self.push_line(format!("-- run {}", k + 1), None);
-                } else {
-                    self.push_line(format!("-- run {} (thread {tid})", k + 1), None);
                 }
             }
+            let mark = self.mark();
+            let (defs0, groups0) = (self.defs_made, self.rendered_groups.len());
             if let Some(label) = self.an.simulated.get(tid) {
-                self.flush_pending();
                 let t = literal::comment_text(&format!("simulated by the env logger, not the script: it fired {label}"), 300);
                 self.push_line(format!("-- {t}"), None);
             }
-            shown.push(sig);
             let list = self.an.thread_events[tid].clone();
             // The run's arguments are its parameters inside it.
             let saved = std::mem::take(&mut self.subst);
@@ -2355,26 +2558,165 @@ impl<'a> Renderer<'a> {
             }
             if let Some(r) = self.an.run_ret.get(tid) {
                 let v = self.val(r, last_seq);
-                // `return` ends a block: a statement only for a function's one run.
-                if tids.len() == 1 {
-                    self.emit(Stmt { seq: last_seq, code: format!("return {}", v.s), comment: String::new(), simple: true, bodies: vec![] });
-                } else {
-                    self.flush_pending();
-                    self.push_line(format!("-- (returned {})", literal::comment_text(&v.s, 120)), None);
-                }
+                self.emit(Stmt { seq: last_seq, code: format!("return {}", v.s), comment: String::new(), simple: true, bodies: vec![] });
             } else if let Some(n) = self.an.run_note.get(tid) {
                 self.flush_pending();
                 self.push_line(format!("-- ({n})"), None);
             }
             self.subst = saved;
+            self.flush_pending();
+            let cap = self.take_since(mark);
+            // A run that bound a name or wrote another function's body is
+            // kept even when it reads like another one (later code uses
+            // what it made).
+            let made = self.defs_made != defs0 || self.rendered_groups.len() != groups0;
+            let id = match (print && !made, texts.iter().position(|c| c.lines == cap.lines)) {
+                (true, Some(i)) => i,
+                _ => {
+                    texts.push(cap);
+                    real_thread.push((*tid < super::analyze::SYNTH_TID).then_some(*tid));
+                    texts.len() - 1
+                }
+            };
+            by_sig.insert(sig, id);
+            run_ids.push(Some(id));
         }
-        self.flush_pending();
-        if same > 0 {
-            self.push_line(format!("-- (ran {same} more time{} with the same calls)", if same == 1 { "" } else { "s" }), None);
+        if !print {
+            return;
         }
-        if more > 0 {
-            self.push_line(format!("-- ({more} more runs with other calls not shown; see the timeline)"), None);
+        // Runs in a row that read the same: (text, first run, last run), 1-based.
+        let mut segs: Vec<(Option<usize>, usize, usize)> = Vec::new();
+        for (k, id) in run_ids.iter().enumerate() {
+            match segs.last_mut() {
+                Some((last, _, end)) if last == id => *end = k + 1,
+                _ => segs.push((*id, k + 1, k + 1)),
+            }
         }
+        // Only a function the logged statements call (a metamethod, a
+        // pcall'd or wrapped function) gets a run counter: a hook or a
+        // handler also runs for calls and events the log never saw, so
+        // counting its calls on replay picks the wrong run.
+        let is_hook = matches!(&group.func, Some(Value::Func { vid, .. }) if self.an.hook_ran.contains_key(vid));
+        let guardable = !is_hook && tids.iter().all(|t| *t >= super::analyze::SYNTH_TID);
+        if texts.len() == 1 && segs.len() == 1 {
+            let c = texts.pop().unwrap_or_default();
+            self.put_captured(&c, 0, false);
+            let same = run_ids.len() - 1;
+            if same > 0 {
+                self.push_line(format!("-- (ran {same} more time{} with the same calls)", if same == 1 { "" } else { "s" }), None);
+            }
+        } else if guardable && segs.len() <= 2 * MAX_RUNS_SHOWN && {
+            // A local one run binds and another uses (each branch is its own
+            // scope, each call its own locals): no guard, the runs in a row.
+            let ind = "\t".repeat(self.depth.min(MAX_DEPTH + 1));
+            let bound: Vec<Vec<String>> = texts
+                .iter()
+                .map(|c| {
+                    c.lines
+                        .iter()
+                        .filter_map(|l| l.strip_prefix(ind.as_str()).filter(|b| !b.starts_with('\t')))
+                        .filter_map(hoist_local)
+                        .flat_map(|(n, _)| n)
+                        .collect()
+                })
+                .collect();
+            !bound.iter().enumerate().any(|(i, ns)| {
+                ns.iter().any(|n| texts.iter().enumerate().any(|(j, c)| j != i && c.lines.iter().any(|l| has_token(l, n))))
+            })
+        } {
+            self.r_used = true;
+            let n = format!("R.runs_{g}");
+            self.push_line(format!("{n} = ({n} or 0) + 1 -- the log's counter, for replay: which call of this function this is (each branch is one logged run)"), None);
+            for (j, (id, a, b)) in segs.iter().enumerate() {
+                let kw = if j == 0 { "if" } else { "elseif" };
+                let test = if a == b { format!("{n} == {a}") } else { format!("{n} <= {b}") };
+                match id {
+                    Some(id) => {
+                        let label = match real_thread.get(*id).copied().flatten() {
+                            Some(t) if a == b => format!(" -- run {a} (thread {t})"),
+                            _ if a == b => format!(" -- run {a}"),
+                            _ => format!(" -- runs {a}-{b}"),
+                        };
+                        self.push_line(format!("{kw} {test} then{label}"), None);
+                        let c = std::mem::take(&mut texts[*id]);
+                        self.put_captured(&c, 1, false);
+                        texts[*id] = c;
+                    }
+                    None => self.push_line(format!("{kw} {test} then -- (runs with other calls, not shown; see the timeline)"), None),
+                }
+            }
+            self.push_line("end".into(), None);
+        } else {
+            // Too many changes to guard, or a local one run binds and
+            // another uses: each distinct run once, in order.
+            let mut put: HashSet<usize> = HashSet::new();
+            let mut more = 0usize;
+            for (k, id) in run_ids.iter().enumerate() {
+                match id {
+                    Some(id) if put.insert(*id) => {
+                        if k > 0 {
+                            match real_thread.get(*id).copied().flatten() {
+                                Some(t) => self.push_line(format!("-- run {} (thread {t})", k + 1), None),
+                                None => self.push_line(format!("-- run {}", k + 1), None),
+                            }
+                        }
+                        let c = std::mem::take(&mut texts[*id]);
+                        self.put_captured(&c, 0, true);
+                        texts[*id] = c;
+                    }
+                    Some(_) => {}
+                    None => more += 1,
+                }
+            }
+            if guardable {
+                self.push_line("-- (replaying this body runs every run listed above on each call: the log cannot split them per call here)".into(), None);
+            }
+            if more > 0 {
+                self.push_line(format!("-- ({more} more runs with other calls not shown; see the timeline)"), None);
+            }
+        }
+    }
+
+    /// Where the output is now, to capture what comes after.
+    fn mark(&self) -> Mark {
+        Mark { lines: self.out.lines.len(), map: self.out.line_map.len(), ranges: self.out.top_ranges.len(), bytes: self.out.bytes, stmts: self.out.stmts }
+    }
+
+    /// Takes the output written since `m` off the end (print pass).
+    fn take_since(&mut self, m: Mark) -> Captured {
+        let lines = self.out.lines.split_off(m.lines.min(self.out.lines.len()));
+        let map = self.out.line_map.split_off(m.map.min(self.out.line_map.len())).into_iter().map(|(l, s)| (l - m.lines as u32, s)).collect();
+        let ranges = self.out.top_ranges.split_off(m.ranges.min(self.out.top_ranges.len())).into_iter().map(|(a, b, s)| (a - m.lines, b - m.lines, s)).collect();
+        let stmts = self.out.stmts - m.stmts;
+        self.out.bytes = m.bytes;
+        self.out.stmts = m.stmts;
+        Captured { lines, map, ranges, stmts }
+    }
+
+    /// Writes captured output back, `extra` tabs deeper; `no_return`: a
+    /// `return` (only the last statement of a block may be one) becomes a
+    /// comment.
+    fn put_captured(&mut self, c: &Captured, extra: usize, no_return: bool) {
+        let base = self.out.lines.len();
+        let pad = "\t".repeat(extra);
+        for l in &c.lines {
+            let body = l.trim_start_matches('\t');
+            let line = if no_return && body.starts_with("return ") {
+                let ind = &l[..l.len() - body.len()];
+                format!("{pad}{ind}-- (returned {})", literal::comment_text(&body["return ".len()..], 120))
+            } else {
+                format!("{pad}{l}")
+            };
+            self.out.bytes += line.len() + 1;
+            self.out.lines.push(line);
+        }
+        for (l, s) in &c.map {
+            self.out.line_map.push((l + base as u32, *s));
+        }
+        for (a, b, s) in &c.ranges {
+            self.out.top_ranges.push((a + base, b + base, *s));
+        }
+        self.out.stmts += c.stmts;
     }
 
     /// The whole head: top-level items, then any group nobody rendered.
@@ -2760,3 +3102,50 @@ fn method_receiver(v: Option<&Value>, name: &str) -> bool {
     }
 }
 
+/// `local a, b = x` -> (["a", "b"], "a, b = x"); `local a; a = x` -> (["a"],
+/// "a = x"); `local function f(` -> (["f"], "f = function("). None for other
+/// statements.
+fn hoist_local(body: &str) -> Option<(Vec<String>, String)> {
+    let rest = body.strip_prefix("local ")?;
+    if let Some(f) = rest.strip_prefix("function ") {
+        let p = f.find('(')?;
+        let name = f[..p].trim();
+        return is_ident(name).then(|| (vec![name.to_string()], format!("{name} = function{}", &f[p..])));
+    }
+    let eq = rest.find(" = ")?;
+    let lhs = &rest[..eq];
+    let (lhs, code) = match lhs.split_once("; ") {
+        Some((decl, _)) => (decl, rest[decl.len() + 2..].to_string()),
+        None => (lhs, rest.to_string()),
+    };
+    let names: Vec<String> = lhs.split(',').map(|n| n.trim().to_string()).collect();
+    names.iter().all(|n| is_ident(n)).then_some((names, code))
+}
+
+/// Whether `name` is in `line` as a whole identifier (not after `.` / `:`).
+fn has_token(line: &str, name: &str) -> bool {
+    let b = line.as_bytes();
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    line.match_indices(name).any(|(i, _)| {
+        let before = i.checked_sub(1).map(|k| b[k]);
+        let after = b.get(i + name.len()).copied();
+        !before.is_some_and(|c| ident(c) || c == b'.' || c == b':') && !after.is_some_and(ident)
+    })
+}
+
+#[cfg(test)]
+mod run_guard_tests {
+    use super::{has_token, hoist_local};
+
+    #[test]
+    fn locals_a_run_binds_are_found_and_uses_are_whole_names() {
+        assert_eq!(hoist_local("local tbl_2 = {__index = __index}"), Some((vec!["tbl_2".into()], "tbl_2 = {__index = __index}".into())));
+        assert_eq!(hoist_local("local a, b = f()"), Some((vec!["a".into(), "b".into()], "a, b = f()".into())));
+        assert_eq!(hoist_local("local old; old = hookfunction(f, g)"), Some((vec!["old".into()], "old = hookfunction(f, g)".into())));
+        assert_eq!(hoist_local("print(1)"), None);
+        assert!(has_token("setmetatable({}, tbl_2) -- L3", "tbl_2"));
+        assert!(!has_token("setmetatable({}, tbl_22)", "tbl_2"));
+        assert!(!has_token("R.tbl_2 = 1", "tbl_2"));
+        assert!(!has_token("x:tbl_2()", "tbl_2"));
+    }
+}

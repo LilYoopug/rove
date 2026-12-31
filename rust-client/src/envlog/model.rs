@@ -530,6 +530,10 @@ pub struct HookRunCount {
     pub passed_through: u64,
 }
 
+fn is_zero_u64(n: &u64) -> bool {
+    *n == 0
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Counters {
     pub quiet: Vec<(String, u64)>,
@@ -540,6 +544,10 @@ pub struct Counters {
     pub hook_runs: Vec<HookRunCount>,
     pub raw_overflow: u64,
     pub unpinned: u64,
+    /// Accesses that ran the script's __index / __newindex past the
+    /// recorder's per-metatable budget: their runs merge into the ones shown.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub mm_dropped: u64,
     /// The run was cut short (time limit, stop) while these still ran: the
     /// busiest open loops and the calls that never returned.
     #[serde(default, skip_serializing_if = "Option::is_none")]

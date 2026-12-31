@@ -140,8 +140,9 @@ static const size_t kMaxRecords = 1000000;    // per flush
 static const size_t kMaxPins = 1000000;       // per flush
 static const size_t kDedupe = 256;
 static const uint32_t kMmSlots = 1024;     // metatable set (half full at most)
-static const uint16_t kMmPerTable = 32;    // accesses recorded per metatable
-static const uint32_t kMmMaxRecs = 4000;   // metamethod accesses recorded per run
+static const uint16_t kMmKept = 32;       // reads per metatable always recorded (what __index returned)
+static const uint16_t kMmPerTable = 1000;  // accesses recorded per metatable (each runs a body worth its trigger)
+static const uint32_t kMmMaxRecs = 8000;   // metamethod accesses recorded per run
 static const int kSnapMaxEntries = 8;      // a table argument with more entries is not snapshotted
 static const int kSnapMaxSlots = 32;       // ... nor one with more array + node slots
 static const uint32_t kSnapMaxVals = 64;   // per record
@@ -162,6 +163,7 @@ struct RovePending
     uint32_t saved;        // index in RoveThread::saved or kNone
     bool counted;          // a folded call with no record (yet): counted when it ends
     uint32_t trace;        // a data-trace row waiting on the results (vm_envlog_tap.h) or kNone
+    bool mm_keep;          // a metamethod read within its metatable's first kMmKept: kept even if nothing ran inside
 };
 
 // What a counted pcall was called with: its record if an event happens
@@ -249,6 +251,7 @@ struct RoveEnvlog
     uint16_t mm_n[kMmSlots]; // accesses recorded through each
     uint32_t nmm;
     uint32_t mm_recs; // metamethod accesses recorded (capped)
+    uint64_t mm_dropped; // metamethod runs past those caps (counted, not recorded)
     RoveSeen seen[kDedupe];
     uint32_t next_tid;
     uint32_t next_token;
@@ -593,7 +596,7 @@ static inline int mm_find(RoveEnvlog* E, const LuaTable* mt)
     for (uint32_t i = mm_slot(mt);; i = (i + 1) & (kMmSlots - 1))
     {
         if (E->mm[i] == mt)
-            return E->mm_n[i] < kMmPerTable ? int(i) : -1;
+            return int(i);
         if (!E->mm[i])
             return -1;
     }
@@ -640,9 +643,9 @@ static bool mm_note(RoveEnvlog* E, lua_State* L, const TValue* mt)
 
 // Whether an access of `o[key]` runs a metamethod of the script: `o` is a
 // table with a noted metatable and `key` is not in it.
-static bool mm_access(RoveEnvlog* E, lua_State* L, const TValue* o, const TValue* key, TMS event)
+static bool mm_access(RoveEnvlog* E, lua_State* L, const TValue* o, const TValue* key, TMS event, bool* keep = nullptr)
 {
-    if (!ttistable(o) || E->mm_recs >= kMmMaxRecs)
+    if (!ttistable(o))
         return false;
     LuaTable* h = hvalue(o);
     int slot = mm_find(E, h->metatable);
@@ -655,8 +658,42 @@ static bool mm_access(RoveEnvlog* E, lua_State* L, const TValue* o, const TValue
     const TValue* tm = luaH_getstr(h->metatable, L->global->tmname[event]);
     if (!script_fn(tm))
         return false;
+    if (E->mm_recs >= kMmMaxRecs || E->mm_n[slot] >= kMmPerTable)
+    {
+        E->mm_dropped++;
+        return false;
+    }
     E->mm_recs++;
-    E->mm_n[slot]++;
+    // A read is charged when its run ends with nothing logged inside it
+    // (mm_read_empty): an obfuscator's env proxy is read millions of times
+    // and does nothing worth an event; a proxy whose __index prints stays
+    // recorded.
+    if (event != TM_INDEX || E->mm_n[slot] < kMmKept)
+    {
+        E->mm_n[slot]++;
+        if (keep)
+            *keep = true;
+    }
+    return true;
+}
+
+// The metamethod read at recs[at] has returned: whether nothing was
+// recorded while it ran (its record is then dropped and charged to its
+// metatable's budget).
+static bool mm_read_empty(RoveEnvlog* E, uint32_t at)
+{
+    for (size_t i = size_t(at) + 1; i < E->recs.size(); i++)
+        if (E->recs[i].op != REC_DROPPED)
+            return false;
+    const RoveEnvRec& r = E->recs[at];
+    if (r.nvals > 0 && ttistable(&E->vals[r.val0]))
+    {
+        int slot = mm_find(E, hvalue(&E->vals[r.val0])->metatable);
+        if (slot >= 0 && E->mm_n[slot] < 0xffff)
+            E->mm_n[slot]++;
+    }
+    if (E->mm_recs > 0)
+        E->mm_recs--;
     return true;
 }
 
@@ -771,6 +808,7 @@ static void push_pending(RoveEnvlog* E, lua_State* L, RoveThread* t, uint8_t kin
     p.saved = kNone;
     p.counted = false;
     p.trace = kNone;
+    p.mm_keep = false;
     t->pending.push_back(p);
     L->rovecalls |= ROVE_THREAD_ENVPENDING;
     L->rovependingci = p.ci;
@@ -787,9 +825,15 @@ static uint64_t value_bits(const TValue* o)
 // dropped: loops read the same globals and properties over and over.
 static bool dedupe_read(RoveEnvlog* E, const RovePending& p, const RoveEnvRec& req, const TValue* value)
 {
+    // A read that ran the script's __index is its own event (the body ran).
+    if (req.op == REC_GETKEY && req.aux == 2)
+        return false;
     uint64_t target = 0;
     if (req.op == REC_GETKEY && req.nvals > 0)
         target = value_bits(&E->vals[req.val0]);
+    // t[k] with a key that changes reads something else each time.
+    if (req.op == REC_GETKEY && req.nvals > 1)
+        target ^= value_bits(&E->vals[req.val0 + 1]) * 0x9e3779b97f4a7c15ull;
     size_t slot = (size_t(uintptr_t(req.proto)) ^ (size_t(req.pc) * 2654435761u)) % kDedupe;
     RoveSeen& s = E->seen[slot];
     uint64_t bits = value_bits(value);
@@ -823,6 +867,12 @@ static void close_pending(RoveEnvlog* E, lua_State* L, RoveThread* t, const Rove
         return;
     }
     bool read = p.kind == REC_GETGLOBAL || p.kind == REC_GETIMPORT || p.kind == REC_GETKEY;
+    if (status == RES_OK && p.kind == REC_GETKEY && p.rec != UINT32_MAX && p.rec < E->recs.size() && E->recs[p.rec].aux == 2 && !p.mm_keep &&
+        mm_read_empty(E, p.rec))
+    {
+        E->recs[p.rec].op = REC_DROPPED;
+        return;
+    }
     if (status == RES_OK && read && p.rec != UINT32_MAX && p.rec < E->recs.size())
     {
         const TValue* value = restorestack(L, p.ra);
@@ -958,7 +1008,8 @@ static void rec_getkey(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instruc
 {
     bool watched = is_watched(E, target);
     bool mm = false;
-    if (!watched && !is_tracked_ud(E, target) && !(mm = mm_access(E, L, target, key, TM_INDEX)))
+    bool keep = false;
+    if (!watched && !is_tracked_ud(E, target) && !(mm = mm_access(E, L, target, key, TM_INDEX, &keep)))
         return;
     if (!(ttisstring(key) || ttisnumber(key)))
         return;
@@ -971,6 +1022,7 @@ static void rec_getkey(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instruc
     r->token = ++E->next_token;
     size_t at = E->recs.size() - 1;
     push_pending(E, L, t, REC_GETKEY, pc + width, ra, 1, r->token, at, pc);
+    t->pending.back().mm_keep = keep;
 }
 
 static void rec_setkey(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instruction* pc, StkId target, const TValue* key, StkId value)
@@ -1672,6 +1724,7 @@ extern "C" int rove_envlog_begin(lua_State* L)
     memset(E->mm, 0, sizeof(E->mm));
     E->nmm = 0;
     E->mm_recs = 0;
+    E->mm_dropped = 0;
     memset(E->seen, 0, sizeof(E->seen));
     E->next_tid = 1;
     E->next_token = 0;
@@ -2104,6 +2157,7 @@ struct RoveEnvDrain
     uint64_t reads_dropped;
     uint64_t overflow;
     uint64_t unpinned;
+    uint64_t mm_dropped;
 };
 
 extern "C" void rove_envlog_drain(lua_State* L, RoveEnvDrain* out)
@@ -2121,6 +2175,7 @@ extern "C" void rove_envlog_drain(lua_State* L, RoveEnvDrain* out)
     out->reads_dropped = E->reads_dropped;
     out->overflow = E->overflow;
     out->unpinned = E->unpinned;
+    out->mm_dropped = E->mm_dropped;
 }
 
 // Quiet counts: closure or method-name pointer -> n. `fn(key, n, user)`.
@@ -2196,6 +2251,7 @@ extern "C" void rove_envlog_clear(lua_State* L)
     E->reads_dropped = 0;
     E->overflow = 0;
     E->unpinned = 0;
+    E->mm_dropped = 0;
     if (E->recs.capacity() > 65536)
         E->recs.shrink_to_fit();
     if (E->vals.capacity() > 262144)

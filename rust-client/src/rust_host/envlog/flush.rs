@@ -299,7 +299,7 @@ pub(crate) fn forget_freed(lua: &Lua, run: &mut Run) {
 
 pub(crate) fn flush(lua: &Lua, run: &mut Run) {
     super::crypto::drain(lua, run);
-    let mut drain = raw::Drain { recs: std::ptr::null(), nrecs: 0, vals: std::ptr::null(), nvals: 0, reads_dropped: 0, overflow: 0, unpinned: 0 };
+    let mut drain = raw::Drain { recs: std::ptr::null(), nrecs: 0, vals: std::ptr::null(), nvals: 0, reads_dropped: 0, overflow: 0, unpinned: 0, mm_dropped: 0 };
     unsafe {
         let _ = lua.exec_raw::<()>((), |state| raw::rove_envlog_drain(state, &mut drain));
     }
@@ -368,6 +368,7 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
     run.builder.reads(drain.reads_dropped);
     run.builder.raw_overflow(drain.overflow);
     run.builder.unpinned(drain.unpinned);
+    run.builder.mm_dropped(drain.mm_dropped);
 
     let world_rc = world_ref(lua);
     let world_guard = world_rc.as_ref().and_then(|w| w.try_borrow().ok());

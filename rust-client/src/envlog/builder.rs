@@ -399,6 +399,10 @@ impl EnvLogBuilder {
         self.log.counters.reads += n;
     }
 
+    pub fn mm_dropped(&mut self, n: u64) {
+        self.log.counters.mm_dropped += n;
+    }
+
     pub fn raw_overflow(&mut self, n: u64) {
         self.log.counters.raw_overflow += n;
     }

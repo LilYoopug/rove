@@ -74,7 +74,7 @@ fn h1_off_runs_leave_no_trace_and_need_no_state() {
     let drained = unsafe {
         let mut n = usize::MAX;
         let _ = lua.exec_raw::<()>((), |state| {
-            let mut d = super::raw::Drain { recs: std::ptr::null(), nrecs: 0, vals: std::ptr::null(), nvals: 0, reads_dropped: 0, overflow: 0, unpinned: 0 };
+            let mut d = super::raw::Drain { recs: std::ptr::null(), nrecs: 0, vals: std::ptr::null(), nvals: 0, reads_dropped: 0, overflow: 0, unpinned: 0, mm_dropped: 0 };
             super::raw::rove_envlog_drain(state, &mut d);
             n = d.nrecs;
         });
@@ -663,4 +663,41 @@ fn a_method_called_through_its_value_is_that_method() {
     let (_, log) = run_logged(src);
     assert!(log.events.iter().any(|e| matches!(&e.kind, EventKind::Call { callee: Callee::Method { class, method, .. }, .. } if class == "DataModel" && method == "HttpGet")), "{}", dump(&log));
     assert!(lua_of(&log).contains("game:HttpGet(\"https://example.com/\")"), "{}", lua_of(&log));
+}
+
+#[test]
+fn a_metamethod_run_a_hundred_times_keeps_every_trigger_and_one_run_per_call() {
+    // Reads that give the same value are still each a run of __index (the
+    // read dedupe and the per-metatable budget must not merge them), and a
+    // body whose runs differ replays one run per call.
+    let src = "local p = setmetatable({}, {__index = function(self, key) print('idx', key) return #key end, \
+        __newindex = function(self, k, v) print('set', k, v) rawset(self, k, v) end}) \
+        for i = 1, 100 do local v = p['key' .. i] end for i = 1, 40 do p['n' .. i] = i end return 1";
+    let (_, log) = run_logged(src);
+    let reads = log.events.iter().filter(|e| matches!(&e.kind, EventKind::Index { target: Value::Table { .. }, .. })).count();
+    let writes = log.events.iter().filter(|e| matches!(&e.kind, EventKind::NewIndex { target: Value::Table { .. }, .. })).count();
+    assert_eq!((reads, writes), (100, 40), "{}", dump(&log));
+    let lua = lua_of(&log);
+    assert!(lua.contains("for i = 1, 100 do local _ = proxy[\"key\" .. i] end"), "{lua}");
+    assert!(lua.contains("for i = 1, 40 do proxy[\"n\" .. i] = i end"), "{lua}");
+    // __newindex: every run the same, shown once.
+    assert!(lua.contains("\tprint(\"set\", k, v)") && lua.contains("(ran 39 more times with the same calls)"), "{lua}");
+    // __index: 4, 5 and 6 returned, one branch each.
+    assert!(lua.contains("R.runs_") && lua.contains("<= 9 then") && lua.contains("return 4") && lua.contains("return 6"), "{lua}");
+    assert!(crate::envlog::lua_out::check::compile(&lua).is_ok(), "{lua}");
+}
+
+#[test]
+fn a_table_used_again_is_bound_where_it_is_first_used() {
+    // Handed to two logged calls: bound at the first with what it held then;
+    // changed in between by writes the log does not have, the second call
+    // shows it as it was then.
+    let src = "local hs = game:GetService('HttpService') local t = {a = 1} hs:JSONEncode(t) hs:JSONEncode(t) t.b = 2 hs:JSONEncode(t) \
+        local f = function() print('in g', X) end setfenv(f, setmetatable({X = 5}, {__index = getfenv()})) f() return 1";
+    let (_, log) = run_logged(src);
+    let lua = lua_of(&log);
+    assert!(lua.contains("local tbl = {a = 1}\n") && lua.contains("HttpService:JSONEncode(tbl)"), "{lua}");
+    assert!(lua.contains("JSONEncode({a = 1, b = 2})") || lua.contains("JSONEncode({b = 2, a = 1})"), "{lua}");
+    // setfenv never runs f: the .lua calls it where it was set.
+    assert!(lua.contains(")()\n") && lua.contains("called here for replay"), "{lua}");
 }

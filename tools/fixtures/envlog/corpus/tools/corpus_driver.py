@@ -51,7 +51,7 @@ callees_absent event_kinds lua_contains lua_not_contains json_contains json_not_
 leak_with_seam min_events max_events end_reasons cut compare_plain probes slow fake_http
 max_seconds idle_seconds detail plain_errors_ok plain_expect_error skip_plain lua_compiles
 spawns_min threads_min chunks_min json_max_bytes lua_max_bytes callees_not_errored
-lua_regex lua_not_regex output_contains output_not_contains""".split())
+lua_regex lua_not_regex output_contains output_not_contains replay_output""".split())
 
 TEST_COOKIE = ("_|WARNING:-DO-NOT-SHARE-THIS.--Sharing-this-will-allow-someone-to-log-in-as-you-and-"
                "to-steal-your-ROBUX-and-items.|_ROVECORPUSFAKECOOKIE0123456789ABCDEF0123456789ABCDEF"
@@ -450,6 +450,24 @@ def probe_lines(output, compared_only=True):
     return out
 
 
+def check_replay(entry, name, res, args, outdir):
+    """replay_output: the .lua with its guard line deleted, run as a script
+    (logged the same way), prints what the script printed, line for line."""
+    src = "\n".join(l for l in res["lua"].split("\n") if not l.startswith("do return end"))
+    rdir = os.path.join(outdir, "replay")
+    os.makedirs(rdir, exist_ok=True)
+    r = run_envlog(entry, name + "-replay", src, args, rdir)
+    if r["status"] != "ran":
+        return ["replay run: %s" % r.get("error")]
+    keep = lambda out: [l for l in (out or "").splitlines() if not l.startswith("CORPUS-COMPILE-")]
+    want, got = keep(res.get("output")), keep(r.get("output"))
+    if want != got:
+        for i, (a, b) in enumerate(zip(want + [None] * len(got), got + [None] * len(want))):
+            if a != b:
+                return ["replaying the .lua printed something else at line %d: %r, want %r (%d vs %d lines)" % (i + 1, b, a, len(got), len(want))]
+    return []
+
+
 def check_envlog(entry, res, args, global_forbidden):
     fails, notes = [], []
     log = res.get("log")
@@ -702,6 +720,8 @@ def main():
                 result["fails"] += f
                 result["notes"] += n
                 result["probes"] = probe_lines(r.get("output", ""), compared_only=False)
+                if e.get("replay_output") and r.get("lua"):
+                    result["fails"] += check_replay(e, name, r, args, outdir)
             elif r["status"] == "unsupported":
                 result["notes"].append(r["error"])
             else:

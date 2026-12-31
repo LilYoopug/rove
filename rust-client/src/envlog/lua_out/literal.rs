@@ -194,6 +194,12 @@ pub fn member(key: &str) -> String {
     if is_ident(key) { format!(".{key}") } else { format!("[{}]", lua_string(key)) }
 }
 
+/// `member`, but a key ending in digits (`key12`) is written `["key12"]`:
+/// a metamethod read in a loop then folds into `proxy["key" .. i]`.
+pub fn mm_member(key: &str) -> String {
+    if key.as_bytes().last().is_some_and(u8::is_ascii_digit) { format!("[{}]", lua_string(key)) } else { member(key) }
+}
+
 /// Decode the base64 of a `bin: true` string; `None` if it is not base64.
 pub fn decode_bin(s: &str) -> Option<Vec<u8>> {
     use base64::Engine as _;
