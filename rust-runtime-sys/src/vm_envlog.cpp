@@ -292,7 +292,7 @@ static inline uint64_t hash_ptr(const void* p)
     return uint64_t(uintptr_t(p)) * 0x9E3779B97F4A7C15ull;
 }
 
-static inline __attribute__((always_inline)) RoveFnEnt* fn_find(RoveFnTab* T, const void* key)
+static LUAU_FORCEINLINE RoveFnEnt* fn_find(RoveFnTab* T, const void* key)
 {
     if (!T->v)
         return nullptr;
@@ -352,7 +352,7 @@ static RoveFnEnt* fn_get(RoveFnTab* T, const void* key, uint8_t cls)
     return &T->v[i];
 }
 
-static inline __attribute__((always_inline)) void fn_count(RoveFnTab* T, RoveFnEnt* e)
+static LUAU_FORCEINLINE void fn_count(RoveFnTab* T, RoveFnEnt* e)
 {
     if (!e->dirty)
     {
@@ -1489,7 +1489,7 @@ static void rec_iterate(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instru
     add_val(E, L, r, table);
 }
 
-static void __attribute__((noinline)) envlog_op_slow(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instruction* pc)
+static LUAU_NOINLINE void envlog_op_slow(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instruction* pc)
 {
     if (t->skip_pc && t->skip_pc != pc)
         t->skip_pc = nullptr;

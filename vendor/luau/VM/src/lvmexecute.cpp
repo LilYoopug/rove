@@ -173,6 +173,12 @@ LUAU_FASTFLAG(LuauRuntimeFeedback)
 #else
 #define VM_CASE(op) case op:
 #define VM_NEXT() goto dispatch
+// Rove: without computed goto every op already passes the step logic at
+// `dispatch`, so there is no table to pick (MSVC builds).
+#define VM_RETABLE() \
+    do \
+    { \
+    } while (0)
 #define VM_CONTINUE(op) \
     dispatchOp = uint8_t(op); \
     goto dispatchContinue

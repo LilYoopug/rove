@@ -529,14 +529,27 @@ static bool tap_eval(uint8_t op, const TValue* const* a, int n, double* out)
         if (!num(0, &x))
             return false;
         uint32_t u = tap_u32(x);
-        *out = u == 0 ? 32 : op == LBF_BIT32_COUNTLZ ? __builtin_clz(u) : __builtin_ctz(u);
+        // Portable counts (MSVC has no GCC bit builtins); the loops see u != 0.
+        int c = 0;
+        if (u == 0)
+            c = 32;
+        else if (op == LBF_BIT32_COUNTLZ)
+            for (uint32_t b = 0x80000000u; !(u & b); b >>= 1)
+                c++;
+        else
+            for (uint32_t b = 1u; !(u & b); b <<= 1)
+                c++;
+        *out = c;
         return true;
     }
     case LBF_BIT32_BYTESWAP:
+    {
         if (!num(0, &x))
             return false;
-        *out = double(__builtin_bswap32(tap_u32(x)));
+        uint32_t u = tap_u32(x);
+        *out = double((u >> 24) | ((u >> 8) & 0xff00u) | ((u << 8) & 0xff0000u) | (u << 24));
         return true;
+    }
     case LBF_STRING_BYTE:
     {
         if (n < 1 || !ttisstring(a[0]))
