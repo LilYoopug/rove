@@ -794,6 +794,15 @@ fn rebuild(g: &Graph, ix: &Index, closure: u32, frames: &[u32], secret: &dyn Fn(
             notes.push(format!("partial: a branch on the data at L{l} ({c}) went only one way in every recorded call; the other path never ran, so it is not in the reconstruction"));
         }
     }
+    let mut guesses: Vec<String> = Vec::new();
+    for g in fns.iter().flat_map(|f| f.guesses.iter()) {
+        if !guesses.contains(g) {
+            guesses.push(g.clone());
+        }
+    }
+    for g in guesses.iter().take(3) {
+        notes.push(format!("note: {g}"));
+    }
     if !opaque.is_empty() {
         status_ok = false;
         notes.push(format!("partial: calls {} on the data, which the log cannot see into (their recorded results are used)", opaque.join(", ")));

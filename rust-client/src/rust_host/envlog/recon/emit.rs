@@ -4,7 +4,7 @@
 //! body (`left, right = right, bit32.bxor(left, mix(right, round))`).
 use std::collections::{HashMap, HashSet};
 
-use super::graph::{arith, lop, Graph, Val, K, NONE, T_BOOL, T_NIL, T_NUM, T_STR};
+use super::graph::{arith, lop, Graph, NodeId, Val, K, NONE, T_BOOL, T_NIL, T_NUM, T_STR};
 use super::lift::{Ex, Lifted, TabOrigin, SK};
 use super::roll::{Gx, Item, Rolled};
 
@@ -141,6 +141,8 @@ pub struct FnText {
     /// Statements written / loops.
     pub nstmts: usize,
     pub loops: Vec<(u32, String)>,
+    /// Loop ends guessed from a length (no VM loop to read the limit from).
+    pub guesses: Vec<String>,
 }
 
 struct Em<'a> {
@@ -166,6 +168,7 @@ struct Em<'a> {
     tables: Vec<u32>,
     states: Vec<u32>,
     loops: Vec<(u32, String)>,
+    guesses: Vec<String>,
     depth: usize,
     nstmts: usize,
     /// Params used (anywhere) other than as a carry init.
@@ -191,6 +194,7 @@ pub fn emit_fn(g: &Graph, lf: &Lifted, rl: &Rolled, nm: &mut Names, name: &str, 
         tables: Vec::new(),
         states: Vec::new(),
         loops: Vec::new(),
+        guesses: Vec::new(),
         depth: 1,
         nstmts: 0,
         hints,
@@ -217,6 +221,7 @@ pub fn emit_fn(g: &Graph, lf: &Lifted, rl: &Rolled, nm: &mut Names, name: &str, 
         states: em.states,
         nstmts: em.nstmts,
         loops: em.loops,
+        guesses: em.guesses,
     }
 }
 
@@ -940,12 +945,18 @@ impl<'a> Em<'a> {
             }
         }
         for (cand, len) in cands {
-            if last <= len && len < next {
-                return Some(format!("#{cand}"));
+            let end = if last <= len && len < next {
+                format!("#{cand}")
+            } else if last <= len - 1.0 && len - 1.0 < next {
+                format!("#{cand} - 1")
+            } else {
+                continue;
+            };
+            let g = format!("a loop's end ({end}) is inferred from the trip count ({c}) matching {cand}'s length; no VM loop held the limit, so a constant end would reproduce the recorded calls too");
+            if !self.guesses.contains(&g) {
+                self.guesses.push(g);
             }
-            if last <= len - 1.0 && len - 1.0 < next {
-                return Some(format!("#{cand} - 1"));
-            }
+            return Some(end);
         }
         None
     }
@@ -963,17 +974,22 @@ impl Em<'_> {
         for (n, trips) in runs.iter().filter(|r| r.1 == c) {
             let _ = trips;
             let nd = self.g.node(*n);
+            let len_of = |m: NodeId| -> Option<String> {
+                if m == NONE || self.g.node(m).kind != K::Len {
+                    return None;
+                }
+                let x = self.g.arg(m, 0);
+                (x != NONE && self.g.node(x).kind == K::Param && self.g.node(x).frame == self.lf.frame).then(|| self.params.get(self.g.node(x).x as usize).map(|pn| format!("#{pn}"))).flatten()
+            };
             let k = match nd.kind {
                 K::Lit => Ok(None),
-                K::Len => {
-                    let x = self.g.arg(*n, 0);
-                    if x != NONE && self.g.node(x).kind == K::Param && self.g.node(x).frame == self.lf.frame {
-                        match self.params.get(self.g.node(x).x as usize) {
-                            Some(pn) => Ok(Some(format!("#{pn}"))),
-                            None => Err(()),
-                        }
-                    } else {
-                        Err(())
+                K::Len => len_of(*n).map(Some).ok_or(()),
+                // #data - 1, #s + 2
+                K::Arith if nd.op == arith::SUB || nd.op == arith::ADD => {
+                    let (x, y) = (self.g.arg(*n, 0), self.g.arg(*n, 1));
+                    match (len_of(x), (y != NONE && self.g.node(y).kind == K::Lit).then(|| self.g.node(y).val.as_num()).flatten()) {
+                        (Some(l), Some(d)) if d > 0.0 && d == d.trunc() && d < 1e6 => Ok(Some(format!("{l} {} {}", if nd.op == arith::SUB { "-" } else { "+" }, d as i64))),
+                        _ => Err(()),
                     }
                 }
                 _ => Err(()),
