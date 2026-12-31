@@ -1406,19 +1406,24 @@ impl Vm {
         }
         let mut output = String::new();
         let mut truncated = false;
+        let mut frame_dropped = 0u64;
         for (kind, text) in source_helpers::drain_console(&self.lua) {
             let line = if kind == "warn" {
                 format!("WARN: {text}\n")
             } else {
                 format!("{text}\n")
             };
-            let room = OUTPUT_ROOM.saturating_sub(output.len());
-            let mut take = line.len().min(room);
-            while !line.is_char_boundary(take) {
-                take -= 1;
+            // Whole lines only (a console line is at most 16 KiB), and the lines past the room
+            // are counted in one line at the end rather than lost without a word.
+            if output.len() + line.len() <= OUTPUT_ROOM {
+                output.push_str(&line);
+            } else {
+                frame_dropped += 1;
             }
-            output.push_str(&line[..take]);
-            truncated |= take < line.len();
+        }
+        if frame_dropped != 0 {
+            truncated = true;
+            output.push_str(&format!("WARN: -- {frame_dropped} console lines dropped (more than 48 KiB of output in one frame)\n"));
         }
         let mut actor_pending = 0usize;
         if let Some(actors) = actor_status.as_array_mut() {
@@ -1743,4 +1748,4 @@ mod actor_fairness_tests;
 /// A frame reply's console text, at most: the whole reply must stay under the dashboard's
 /// 64 KiB event limit (past it the reply is replaced by a notice and every line of that frame
 /// is lost, E2 #28), so a frame with more output is cut and says so (`output_truncated`).
-const OUTPUT_ROOM: usize = 48 * 1024;
+const OUTPUT_ROOM: usize = 48 * 1024 - 128;
