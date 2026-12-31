@@ -203,6 +203,11 @@ pub enum EventKind {
         /// amount: `of` is then exactly the last, and the run a counted loop.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         first: Option<Box<EventKind>>,
+        /// Not every instance had the same receiver and arguments (and no
+        /// counted `first` explains them): `of` is only the last one, so a
+        /// replay must not call it N times.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        varied: bool,
     },
 }
 
@@ -275,11 +280,23 @@ pub enum Value {
     Userdata { vid: Vid, ty: String },
     Ref { vid: Vid },
     Code { size: u64, sha256: String, origin: CodeOrigin },
-    Body { size: u64, sha256: String, url: Option<String> },
+    /// `text`: a short body's own text (at most `BODY_TEXT_MAX` bytes of
+    /// UTF-8, redacted), so a value the script handed on (a kick reason, an
+    /// error it shows) can be written as the string it was.
+    Body {
+        size: u64,
+        sha256: String,
+        url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
     Unpinned { ty: String },
     /// Node budget exhausted here.
     Budget,
 }
+
+/// The longest body whose text a value carries (`Value::Body::text`).
+pub const BODY_TEXT_MAX: usize = 512;
 
 impl Value {
     /// A short plain string value (no taint, no redaction, not cut).
@@ -676,7 +693,7 @@ mod tests {
                 callee: Callee::Executor { name: "request".into(), alias: Some("http_request".into()) },
                 self_: None,
                 args: vec![Value::Table { vid: 3, array: vec![], hash: vec![(Value::str("Url"), Value::str("https://x"))], more: 0, depth_cut: false, mt: None }],
-                ret: Some(vec![Value::Body { size: 12, sha256: "ab".into(), url: Some("https://x".into()) }]),
+                ret: Some(vec![Value::Body { size: 12, sha256: "ab".into(), url: Some("https://x".into()), text: None }]),
                 api: Some(ApiDetail::Http {
                     op: "http".into(), url: "https://x".into(), method: "GET".into(), headers: vec![("A".into(), s.clone())], cookies: vec![],
                     body: None, added_by_rove: vec!["Rove-Fingerprint".into()], sent: false, fake: true, status: Some(200),
@@ -692,7 +709,7 @@ mod tests {
             EventKind::Error { message: "boom".into(), uncaught: true, traceback_line: Some(4) },
             EventKind::ThreadEnd { result: ThreadResult::Returned { values: vec![Value::Enum { path: "Enum.KeyCode.E".into() }] } },
             EventKind::HookRun { hook: 8, method: Some("FireServer".into()), from_game: 3, from_script: 1, passed_through: 2 },
-            EventKind::Repeat { site: Site { chunk: 0, line: 9, pc: 12 }, of: Box::new(EventKind::Yield { values: vec![] }), n: 37, first_seq: 1, last_seq: 99, first: None },
+            EventKind::Repeat { site: Site { chunk: 0, line: 9, pc: 12 }, of: Box::new(EventKind::Yield { values: vec![] }), n: 37, first_seq: 1, last_seq: 99, first: None, varied: false },
             EventKind::Call { callee: Callee::GameFunc { name: None, script: Some("Players.LocalPlayer.PlayerScripts.X".into()), line: 2 }, self_: None, args: vec![Value::Buffer { len: 3, sha256: "e".into(), head: Some("AQID".into()) }, Value::Userdata { vid: 9, ty: "WebSocket".into() }, Value::Code { size: 1, sha256: "f".into(), origin: CodeOrigin::Asset { id: 5 } }], ret: Some(vec![]), api: Some(ApiDetail::Setting { name: "fps".into(), old: None, new: Value::num(f64::NEG_INFINITY) }) },
         ]
     }

@@ -22,6 +22,8 @@ pub(crate) mod trace;
 mod tests;
 #[cfg(test)]
 mod identity_tests;
+#[cfg(test)]
+mod e1_tests;
 
 use std::collections::{HashMap, HashSet};
 
@@ -107,12 +109,22 @@ pub fn render(log: &EnvLog, opts: &LuaOptions) -> LuaOutput {
 fn render_here(log: &EnvLog, opts: &LuaOptions) -> LuaOutput {
     let an = analyze::analyze(log, &opts.executor_names);
     let mut bad: HashSet<u64> = HashSet::new();
+    let mut banned: HashSet<String> = HashSet::new();
     let mut fallback = false;
     for force_r in [false, true] {
         for _attempt in 0..24 {
-            let (mut out, header_lines, ranges) = render_pass(log, opts, &an, force_r, &bad);
+            let (mut out, header_lines, ranges) = render_pass(log, opts, &an, force_r, &bad, &banned);
             match check::compile(&out.text) {
                 Ok(()) => {
+                    // An R field used where nothing set it (its binding went
+                    // with a run that merged into another, or comes later):
+                    // those uses are written as the value instead.
+                    let unset = unset_r_fields(&out.text);
+                    let before = banned.len();
+                    banned.extend(unset);
+                    if banned.len() > before && _attempt < 20 {
+                        continue;
+                    }
                     out.fallback_used = fallback;
                     return out;
                 }
@@ -139,7 +151,7 @@ fn render_here(log: &EnvLog, opts: &LuaOptions) -> LuaOutput {
     LuaOutput { text, line_map: Vec::new(), complete: false, cut_at_seq: None, fallback_used: true, head_lines: head_lines.saturating_sub(1), foot_lines: 0 }
 }
 
-fn render_pass(log: &EnvLog, opts: &LuaOptions, an: &analyze::Analysis, force_r: bool, bad: &HashSet<u64>) -> (LuaOutput, usize, Vec<(usize, usize, u64)>) {
+fn render_pass(log: &EnvLog, opts: &LuaOptions, an: &analyze::Analysis, force_r: bool, bad: &HashSet<u64>, banned: &HashSet<String>) -> (LuaOutput, usize, Vec<(usize, usize, u64)>) {
     // Plan.
     let mut p = Renderer::new(Mode::Plan, log, an, opts, None, None);
     p.render_head();
@@ -153,7 +165,16 @@ fn render_pass(log: &EnvLog, opts: &LuaOptions, an: &analyze::Analysis, force_r:
     // Print.
     let mut r = Renderer::new(Mode::Print, log, an, opts, Some(plan), Some(&dec));
     r.fallback_bad = bad.clone();
+    r.banned_r = banned.clone();
     r.render_head();
+    // The print pass must follow the plan step for step (tests: always
+    // checked; a cut stops both passes at different places).
+    #[cfg(test)]
+    if r.out.cut_at.is_none() && log.flagged_after_cut.is_empty() {
+        if let Err(e) = r.in_step_with_plan() {
+            panic!("print pass out of step with the plan: {e}");
+        }
+    }
     fold_block_runs(&mut r.out);
     let body_cut = r.out.cut_at;
     if let Some(c) = log.crypto.as_deref().filter(|_| opts.data_trace) {
@@ -320,7 +341,8 @@ fn header_n(log: &EnvLog, opts: &LuaOptions, with_guard: bool, events: u64) -> V
     let (mode, place) = match &log.mode {
         ModeInfo::Sandbox { allow_network, fake_status } => (
             "sandbox".to_string(),
-            if *allow_network { "offline, network allowed".to_string() } else { format!("offline, network off (answered {fake_status})") },
+            // env.rove.wtf runs get the real internet: their requests went out.
+            if *allow_network { "real internet".to_string() } else { format!("offline, network off (answered {fake_status})") },
         ),
         ModeInfo::Client { place_id, place_name, job_prefix, .. } => {
             let mut p = String::from("place ");
@@ -553,5 +575,171 @@ pub fn render_json(log: &EnvLog) -> String {
 
 #[cfg(test)]
 fn render_pass_for_tests(log: &EnvLog, opts: &LuaOptions, an: &analyze::Analysis) -> (LuaOutput, usize, Vec<(usize, usize, u64)>) {
-    render_pass(log, opts, an, false, &HashSet::new())
+    render_pass(log, opts, an, false, &HashSet::new(), &HashSet::new())
+}
+
+/// `R.<field>` names the text uses where nothing set them: never assigned
+/// anywhere, or used at the top level (no indentation: it runs right there)
+/// before the first line that assigns them. Strings and comments are
+/// skipped; `R.x = (R.x or 0) + 1` sets and reads on one line.
+pub(crate) fn unset_r_fields(text: &str) -> HashSet<String> {
+    // (line, top level, field) of each use; first assignment line per field.
+    let mut uses: Vec<(usize, bool, String)> = Vec::new();
+    let mut set_at: HashMap<String, usize> = HashMap::new();
+    let mut long_level: Option<usize> = None;
+    for (ln, line) in text.lines().enumerate() {
+        let toks = r_tokens(line, &mut long_level);
+        if toks.is_empty() {
+            continue;
+        }
+        let top = !line.starts_with('\t');
+        for (field, assigned) in toks {
+            if assigned {
+                set_at.entry(field).or_insert(ln);
+            } else {
+                uses.push((ln, top, field));
+            }
+        }
+    }
+    let mut out = HashSet::new();
+    for (ln, top, f) in uses {
+        match set_at.get(&f) {
+            None => {
+                out.insert(f);
+            }
+            Some(&at) if top && at > ln => {
+                out.insert(f);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The `R.<field>` tokens of one line outside strings and comments, and
+/// whether each is an assignment target (`R.a = …`, `_, R.a = …`,
+/// `local x; x, R.a = …`). `long`: an open `--[[ … ]]` / `[[ … ]]` level
+/// carried between lines.
+fn r_tokens(line: &str, long: &mut Option<usize>) -> Vec<(String, bool)> {
+    let b = line.as_bytes();
+    let mut i = 0;
+    let mut toks: Vec<(String, usize)> = Vec::new();
+    // Byte index of the first `=` that is an assignment at bracket depth 0.
+    let mut assign_at: Option<usize> = None;
+    let mut depth = 0i32;
+    let close_long = |i: usize, lvl: usize| -> Option<usize> {
+        let pat = format!("]{}]", "=".repeat(lvl));
+        line[i..].find(&pat).map(|k| i + k + pat.len())
+    };
+    let long_open = |i: usize| -> Option<(usize, usize)> {
+        // `[`, `=`*, `[` at i: (level, index after it)
+        if b.get(i) != Some(&b'[') {
+            return None;
+        }
+        let mut j = i + 1;
+        while b.get(j) == Some(&b'=') {
+            j += 1;
+        }
+        (b.get(j) == Some(&b'[')).then_some((j - i - 1, j + 1))
+    };
+    if let Some(lvl) = *long {
+        match close_long(0, lvl) {
+            Some(e) => {
+                *long = None;
+                i = e;
+            }
+            None => return Vec::new(),
+        }
+    }
+    while i < b.len() {
+        let c = b[i];
+        match c {
+            b'"' | b'\'' => {
+                i += 1;
+                while i < b.len() && b[i] != c {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+            b'-' if b.get(i + 1) == Some(&b'-') => {
+                if let Some((lvl, after)) = long_open(i + 2) {
+                    match close_long(after, lvl) {
+                        Some(e) => {
+                            i = e;
+                            continue;
+                        }
+                        None => {
+                            *long = Some(lvl);
+                            break;
+                        }
+                    }
+                }
+                break;
+            }
+            b'[' => {
+                if let Some((lvl, after)) = long_open(i) {
+                    match close_long(after, lvl) {
+                        Some(e) => {
+                            i = e;
+                            continue;
+                        }
+                        None => {
+                            *long = Some(lvl);
+                            break;
+                        }
+                    }
+                }
+                depth += 1;
+                i += 1;
+            }
+            b'(' | b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' | b'}' | b']' => {
+                depth -= 1;
+                i += 1;
+            }
+            b'=' => {
+                let prev = if i > 0 { b[i - 1] } else { b' ' };
+                let next = b.get(i + 1).copied().unwrap_or(b' ');
+                if depth == 0 && assign_at.is_none() && next != b'=' && !matches!(prev, b'=' | b'~' | b'<' | b'>') {
+                    assign_at = Some(i);
+                }
+                i += if next == b'=' { 2 } else { 1 };
+            }
+            c if c.is_ascii_alphabetic() || c == b'_' => {
+                let start = i;
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                    i += 1;
+                }
+                let prev_dot = start > 0 && (b[start - 1] == b'.' || b[start - 1] == b':');
+                if &line[start..i] == "R" && !prev_dot && b.get(i) == Some(&b'.') {
+                    let fs = i + 1;
+                    let mut j = fs;
+                    while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+                        j += 1;
+                    }
+                    if j > fs {
+                        toks.push((line[fs..j].to_string(), start));
+                    }
+                    i = j;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    // Targets: before the assignment `=`, after a `local a, b;` prefix,
+    // and only when that part is a plain list of names / fields.
+    let targets_ok = assign_at.is_some_and(|a| {
+        let lhs = &line[..a];
+        let lhs = lhs.rsplit_once(';').map_or(lhs, |(_, r)| r).trim();
+        let lhs = lhs.strip_prefix("local ").unwrap_or(lhs);
+        !lhs.is_empty() && lhs.split(',').all(|t| {
+            let t = t.trim();
+            let t = t.strip_prefix("R.").unwrap_or(t);
+            !t.is_empty() && t.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        })
+    });
+    toks.into_iter().map(|(f, at)| (f, targets_ok && assign_at.is_some_and(|a| at < a))).collect()
 }

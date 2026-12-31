@@ -23,8 +23,21 @@ pub const STD_GLOBALS: &[&str] = &[
     "getgenv", "getrenv", "request", "http", "syn", "crypt", "base64", "WebSocket", "cache", "fs", "filesystem",
 ];
 
+/// Globals that name one object: a local holding that same object may take
+/// the name (`local Workspace = game:GetService("Workspace")`, not
+/// `Workspace_2`). The hint asks for it with a leading `=` (`same_as_global`).
+const SAME_OBJECT_GLOBALS: &[&str] = &["Workspace"];
+
+/// The hint for a value that is the very object the global `name` holds.
+pub fn same_as_global(name: &str) -> String {
+    if SAME_OBJECT_GLOBALS.contains(&name) { format!("={name}") } else { name.to_string() }
+}
+
 pub struct Namer {
     reserved: HashSet<String>,
+    /// The script's own names (globals, parameters, executor names): never
+    /// taken, even by a same-object hint.
+    extra: HashSet<String>,
     used: HashSet<String>,
     next_suffix: HashMap<String, u32>,
 }
@@ -32,10 +45,12 @@ pub struct Namer {
 impl Namer {
     pub fn new<'a>(extra: impl IntoIterator<Item = &'a str>) -> Self {
         let mut reserved: HashSet<String> = STD_GLOBALS.iter().map(|s| s.to_string()).collect();
+        let mut own = HashSet::new();
         for s in extra {
             reserved.insert(s.to_string());
+            own.insert(s.to_string());
         }
-        Self { reserved, used: HashSet::new(), next_suffix: HashMap::new() }
+        Self { reserved, extra: own, used: HashSet::new(), next_suffix: HashMap::new() }
     }
 
     pub fn is_taken(&self, s: &str) -> bool {
@@ -44,6 +59,13 @@ impl Namer {
 
     /// A fresh unique identifier based on `hint`.
     pub fn alloc(&mut self, hint: &str) -> String {
+        if let Some(g) = hint.strip_prefix('=') {
+            if SAME_OBJECT_GLOBALS.contains(&g) && !self.extra.contains(g) && !self.used.contains(g) {
+                self.used.insert(g.to_string());
+                return g.to_string();
+            }
+        }
+        let hint = hint.strip_prefix('=').unwrap_or(hint);
         let base = sanitize(hint);
         let base = if base.is_empty() { "value".to_string() } else { base };
         if !self.is_taken(&base) {
@@ -166,6 +188,13 @@ mod tests {
         assert_eq!(n.alloc("request"), "request_2");
         assert_eq!(n.alloc("game"), "game_2");
         assert_eq!(n.alloc("???"), "value");
+        // The Workspace service itself takes the global's name; anything
+        // else called Workspace does not.
+        assert_eq!(n.alloc("Workspace"), "Workspace_2");
+        assert_eq!(n.alloc(&same_as_global("Workspace")), "Workspace");
+        assert_eq!(n.alloc(&same_as_global("Workspace")), "Workspace_3");
+        let mut m = Namer::new(["Workspace"]);
+        assert_eq!(m.alloc(&same_as_global("Workspace")), "Workspace_2");
         assert_eq!(lower_first("GetChildren"), "children");
         assert_eq!(lower_first("FireServer"), "fireServer");
     }

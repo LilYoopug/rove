@@ -3452,6 +3452,44 @@
    "kind": "surface",
    "group": "metatables",
    "notes": "Review of the env test fixes (31 Dec): a metamethod run 100 times with different keys (every read is a run of __index, none merged by the read dedupe or the 32-per-metatable cap; the reads stay at the top level as statements and fold into one loop; __index's runs that returned different values get a run counter so a replay runs one per call), 30 __newindex writes (one body, shown once), getfenv(2) inside a function (the .lua asks getfenv(): getfenv(2) at its top level is an error), setfenv on a function the script calls itself (called where it is set), a table filled by rawset in a loop (bound once, never re-dumped per call), a newcclosure's runs with their parameter. Replaying the .lua prints the same lines."
+  },
+  "s99-e1-owner-items": {
+   "flags": [
+    "kick",
+    "http"
+   ],
+   "callees": [
+    "DataModel:HttpGet",
+    "Player:Kick"
+   ],
+   "fake_http": {
+    "status": 200,
+    "headers": {},
+    "body": "Auth Error: invalid key given (HWID mismatch)"
+   },
+   "output_contains": [
+    "S99 start Workspace",
+    "S99 parsed false",
+    "S99 end Workspace"
+   ],
+   "lua_regex": [
+    "^local Workspace = game:GetService\\(\"Workspace\"\\)",
+    "^for i = 1, 20 do print\\(\"row\", i, i \\* 3 \\+ 1\\) end -- x20",
+    ":Kick\\(\"Auth Error: invalid key given \\(HWID mismatch\\)\"",
+    "^warn\\(\"Auth Error\", body\\)"
+   ],
+   "lua_not_contains": [
+    "Workspace_2",
+    "R.body",
+    "R.LocalPlayer",
+    "R.HttpService"
+   ],
+   "kind": "surface",
+   "group": "kick",
+   "notes": "Owner items of 31 Dec (envteam E1): the reply body the script kicks with is shown as its text (a short body carries it; never an unset R.body_N or the size+sha256 placeholder), print(\"row\", i, i * 3 + 1) in a loop folds with each number written from the counter, and the Workspace service is `Workspace`, not `Workspace_2`. No R field is used where nothing set it.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   }
  }
 }

@@ -88,6 +88,8 @@ struct RepeatAgg {
     /// loop); None once one did not, or had no values.
     first: Option<EventKind>,
     counted: bool,
+    /// Two instances in a row had different receivers or arguments.
+    varied: bool,
     step: Option<(f64, Vec<usize>)>,
     /// Some of its calls were only counted by the VM (no values).
     vm_counted: bool,
@@ -1514,7 +1516,7 @@ fn body_safe(conv: &mut Conv, run: &mut Run, v: &LValue, body_len: Option<u64>, 
     match v {
         LValue::String(s) if s.as_bytes().len() as u64 == len => {
             let bytes = s.as_bytes();
-            Value::Body { size: len, sha256: super::sha256_hex(&bytes), url }
+            Value::Body { size: len, sha256: super::sha256_hex(&bytes), url, text: None }
         }
         LValue::Table(t) => {
             let mut out = conv.value(run, v);
@@ -1522,7 +1524,7 @@ fn body_safe(conv: &mut Conv, run: &mut Run, v: &LValue, body_len: Option<u64>, 
                 for (k, val) in hash.iter_mut() {
                     if matches!(k, Value::Str { s, .. } if s == "Body") {
                         let bytes = body.as_bytes();
-                        *val = Value::Body { size: bytes.len() as u64, sha256: super::sha256_hex(&bytes), url: url.clone() };
+                        *val = Value::Body { size: bytes.len() as u64, sha256: super::sha256_hex(&bytes), url: url.clone(), text: None };
                     }
                 }
             }
@@ -1681,8 +1683,12 @@ fn submit_inner(run: &mut Run, ev: Event, light: bool, keep: bool) -> (Site, boo
         agg.single = (agg.n == 1 && !light).then(|| ev.clone());
         if agg.n == 1 {
             agg.counted = !light;
+            agg.varied = false;
             agg.first = (!light).then(|| ev.kind.clone());
-        } else if agg.counted {
+        } else if !light && !agg.varied && !agg.light && agg.of.as_ref().is_some_and(|prev| receiver_or_args_differ(prev, &ev.kind)) {
+            agg.varied = true;
+        }
+        if agg.n > 1 && agg.counted {
             agg.counted = !light && agg.of.as_ref().is_some_and(|prev| counted_step(prev, &ev.kind, &mut agg.step));
             if !agg.counted {
                 agg.first = None;
@@ -1784,6 +1790,16 @@ fn fold_count(run: &mut Run, slot: u32, n: u64) {
     run.flush.agg_order += 1;
 }
 
+/// Whether two calls (or writes) of one site differ in what a replay of
+/// the last one would get wrong: the object, the arguments, the value.
+fn receiver_or_args_differ(a: &EventKind, b: &EventKind) -> bool {
+    match (a, b) {
+        (EventKind::Call { self_: sa, args: aa, .. }, EventKind::Call { self_: sb, args: ab, .. }) => sa != sb || aa != ab,
+        (EventKind::NewIndex { target: ta, value: va, .. }, EventKind::NewIndex { target: tb, value: vb, .. }) => ta != tb || va != vb,
+        _ => false,
+    }
+}
+
 fn thousands(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
@@ -1863,7 +1879,8 @@ fn land_repeats(run: &mut Run) {
         // more than 50 identical calls or 20 a second).
         let flags = if is_remote_call(&of) && agg.n + budget > 50 { vec![Flag::RemoteSpam] } else { vec![] };
         let first = agg.first.filter(|_| agg.counted && agg.n >= 2).map(Box::new);
-        let kind = EventKind::Repeat { site, of: Box::new(of), n: agg.n, first_seq: agg.first_seq, last_seq: run.flush.last_seq, first };
+        let varied = agg.varied && first.is_none();
+        let kind = EventKind::Repeat { site, of: Box::new(of), n: agg.n, first_seq: agg.first_seq, last_seq: run.flush.last_seq, first, varied };
         run.flush.events += 1;
         let seq = run.builder.push(Event { seq: 0, t_us: agg.t_us, tid: agg.tid, cat: Category::Other, caller: agg.caller, kind, flags, note: agg.note, waited_us: None, errored: None });
         run.flush.last_seq = seq;
