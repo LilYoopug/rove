@@ -4,7 +4,7 @@
 //! body (`left, right = right, bit32.bxor(left, mix(right, round))`).
 use std::collections::{HashMap, HashSet};
 
-use super::graph::{arith, lop, Graph, Val, T_BOOL, T_NIL, T_NUM, T_STR};
+use super::graph::{arith, lop, Graph, Val, K, NONE, T_BOOL, T_NIL, T_NUM, T_STR};
 use super::lift::{Ex, Lifted, TabOrigin, SK};
 use super::roll::{Gx, Item, Rolled};
 
@@ -799,7 +799,7 @@ impl<'a> Em<'a> {
             let var = if used { self.nm.fresh(hint.as_deref().unwrap_or("i")) } else { "_".to_string() };
             self.lidx.insert(l, (var.clone(), a, b));
             let last = a + b * (li.c as f64 - 1.0);
-            let end = self.trip_bound(a, b, li.c).unwrap_or_else(|| num_text(last));
+            let end = self.trip_bound(a, b, li.c, li.s0).unwrap_or_else(|| num_text(last));
             header = if b == 1.0 { format!("for {var} = {}, {end} do", num_text(a)) } else { format!("for {var} = {}, {end}, {} do", num_text(a), num_text(b)) };
         }
         self.loops.push((li.c, header.clone()));
@@ -918,12 +918,20 @@ impl<'a> Em<'a> {
 
     /// The loop's end as the length of a string the function has (`#data`),
     /// when that length bounds the recorded trip count exactly.
-    fn trip_bound(&mut self, a: f64, b: f64, c: u32) -> Option<String> {
+    fn trip_bound(&mut self, a: f64, b: f64, c: u32, s0: u32) -> Option<String> {
         if b <= 0.0 {
             return None;
         }
         let last = a + b * (c as f64 - 1.0);
         let next = a + b * c as f64;
+        // The VM's own loop, when this one is a numeric for of the function:
+        // its limit says what the end is (a constant stays a constant, even
+        // when a string happened to be that long).
+        match self.vm_limit(c, s0) {
+            Some(Ok(None)) => return None,
+            Some(Ok(Some(t))) => return Some(t),
+            _ => {}
+        }
         let mut cands: Vec<(String, f64)> = Vec::new();
         for (i, v) in self.lf.params.iter().enumerate() {
             if v.tt == T_STR {
@@ -940,6 +948,43 @@ impl<'a> Em<'a> {
             }
         }
         None
+    }
+}
+
+impl Em<'_> {
+    /// The limit of the innermost numeric for loop of the VM around statement
+    /// `s0` that ran `c` times: Ok(None) a constant, Ok(Some("#p")) the length
+    /// of parameter p, Err: something else (the caller guesses as before).
+    fn vm_limit(&self, c: u32, s0: u32) -> Option<Result<Option<String>, ()>> {
+        let st = self.lf.stmts.get(s0 as usize)?;
+        let loops = self.g.forn.get(&st.frame)?;
+        let (_, _, runs) = loops.iter().filter(|(p0, end, runs)| *p0 < st.pc && st.pc < *end && runs.iter().any(|r| r.1 == c)).max_by_key(|e| e.0)?;
+        let mut kind: Option<Result<Option<String>, ()>> = None;
+        for (n, trips) in runs.iter().filter(|r| r.1 == c) {
+            let _ = trips;
+            let nd = self.g.node(*n);
+            let k = match nd.kind {
+                K::Lit => Ok(None),
+                K::Len => {
+                    let x = self.g.arg(*n, 0);
+                    if x != NONE && self.g.node(x).kind == K::Param && self.g.node(x).frame == self.lf.frame {
+                        match self.params.get(self.g.node(x).x as usize) {
+                            Some(pn) => Ok(Some(format!("#{pn}"))),
+                            None => Err(()),
+                        }
+                    } else {
+                        Err(())
+                    }
+                }
+                _ => Err(()),
+            };
+            match &kind {
+                None => kind = Some(k),
+                Some(prev) if *prev == k => {}
+                _ => return Some(Err(())),
+            }
+        }
+        kind
     }
 }
 

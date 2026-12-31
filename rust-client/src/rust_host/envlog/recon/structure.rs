@@ -289,6 +289,52 @@ pub fn describe(g: &Graph, fns_lf: &[(String, Lifted, Rolled)], _loops: &[(Strin
         named = true;
     }
 
+    // xorshift: x ^= x << a; x ^= x >> b; x ^= x << c on one variable, three lines in a row.
+    if !named {
+        for (fi, (fname, _, rl)) in fns_lf.iter().enumerate() {
+            let Some(t) = texts.get(fi) else { continue };
+            let sh: Vec<(usize, char, u32)> = t.lines.iter().enumerate().flat_map(|(i, l)| self_shifts(l).into_iter().map(move |(d, n)| (i, d, n))).collect();
+            let hit = sh.windows(3).find(|w| w[0].1 == 'L' && w[1].1 == 'R' && w[2].1 == 'L' && w[1].0 == w[0].0 + 1 && w[2].0 == w[1].0 + 1);
+            if let Some(w) = hit {
+                let (a, b, c) = (w[0].2, w[1].2, w[2].2);
+                let known = if (a, b, c) == (13, 17, 5) { " (Marsaglia's xorshift32 triple 13, 17, 5)" } else { "" };
+                out.push(format!("algorithm: xorshift PRNG in {fname}: x ^= x << {a}; x ^= x >> {b}; x ^= x << {c}{known}"));
+                if t.lines.join("\n").contains("string.byte(") && t.lines.join("\n").matches("bit32.bxor(").count() >= 4 {
+                    out.push("keystream XOR: each data byte XOR a byte of the generator's state (a stream cipher; the same call decrypts)".into());
+                }
+                let _ = rl;
+                named = true;
+                break;
+            }
+        }
+    }
+
+    // ARX: modular addition, rotation and XOR in a round loop.
+    if !named {
+        for (fi, (fname, lf, rl)) in fns_lf.iter().enumerate() {
+            let Some(t) = texts.get(fi) else { continue };
+            let ft = t.lines.join("\n");
+            let rot = ft.contains("bit32.lrotate(") || ft.contains("bit32.rrotate(");
+            if !(rot && ft.contains("% 4294967296") && ft.contains("bit32.bxor(")) {
+                continue;
+            }
+            let mut rounds = None;
+            for (k, l) in rl.loops.iter().enumerate() {
+                if !t.loops.get(k).is_some_and(|h| h.1.contains('#')) {
+                    rounds = rounds.max(Some(rounds_of(lf, l)));
+                }
+            }
+            let Some(r) = rounds else { continue };
+            let speck = (ft.contains("bit32.rrotate(") && ft.contains(", 8)") && ft.contains("bit32.lrotate(") && ft.contains(", 3)")) || (ft.contains("bit32.lrotate(") && ft.contains(", 24)") && ft.contains(", 3)"));
+            out.push(format!(
+                "ARX (add-rotate-XOR) in {fname}, {r} rounds: modular addition (mod 2^32), rotations and XOR{}",
+                if speck { " (Speck-style rotations by 8 and 3)" } else { "" }
+            ));
+            named = true;
+            break;
+        }
+    }
+
     // base64-style alphabets.
     for (_, lf, _) in fns_lf {
         for s in strings(g, lf) {
@@ -321,12 +367,36 @@ pub fn describe(g: &Graph, fns_lf: &[(String, Lifted, Rolled)], _loops: &[(Strin
     }
 
     // S-box: a captured 256-entry table indexed by data, in a round loop.
-    for (fname, lf, rl) in fns_lf {
+    for (fi, (fname, lf, rl)) in fns_lf.iter().enumerate() {
         let sbox = lf.stmts.iter().any(|s| s.k == SK::TRead && matches!(lf.tables.get(&s.table), Some(super::lift::TabOrigin::Captured)) && !matches!(s.args.first(), Some(Ex::Lit(_))));
         if sbox && captured.iter().any(|c| c.contains("(256 entries)")) {
-            let rounds = rl.loops.iter().map(|l| rounds_of(lf, l)).filter(|c| *c < 64).max();
-            if !out.iter().any(|o| o.contains("AES")) {
-                let sb = captured.iter().find(|c| c.contains("(256 entries)")).cloned().unwrap_or_default();
+            let sb = captured.iter().find(|c| c.contains("(256 entries)")).cloned().unwrap_or_default();
+            let sb_name = sb.split(' ').next().unwrap_or("").to_string();
+            // Rounds: loops whose end is not a length (a loop over the data's
+            // bytes is not a round loop).
+            let ft = texts.get(fi).map(|t| t.lines.join("\n")).unwrap_or_default();
+            let headers: Vec<&String> = texts.get(fi).map(|t| t.loops.iter().map(|l| &l.1).collect()).unwrap_or_default();
+            let mut rounds = None;
+            for (k, l) in rl.loops.iter().enumerate() {
+                let by_len = headers.get(k).is_some_and(|h| h.contains('#'));
+                let r = rounds_of(lf, l);
+                if r < 64 && !by_len {
+                    rounds = rounds.max(Some(r));
+                }
+            }
+            let keyed = !sb_name.is_empty() && (joined.contains(&format!("{sb_name}[bit32.bxor(")) || joined.contains(&format!("{sb_name}[(bit32.bxor(")));
+            if !out.iter().any(|o| o.contains("AES")) && (!keyed || rounds.is_none()) && ft.contains(&format!("{sb_name}[")) && !keyed {
+                // No key mixed into the lookup and no round loop: a plain substitution.
+                let perm = tables.iter().find(|(n, _)| *n == sb_name).is_some_and(|(_, v)| {
+                    let mut seen = [false; 256];
+                    v.len() == 256 && v.iter().all(|x| *x >= 0.0 && *x < 256.0 && *x == x.trunc() && !std::mem::replace(&mut seen[*x as usize], true))
+                });
+                out.push(format!(
+                    "substitution cipher in {fname}: each byte replaced by {sb_name}[byte] ({sb}{}); no key mixing and no rounds (a monoalphabetic substitution)",
+                    if perm { ", a permutation of 0-255, so it inverts" } else { "" }
+                ));
+                named = true;
+            } else if !out.iter().any(|o| o.contains("AES")) {
                 out.push(format!(
                     "substitution-permutation network in {fname}{}: round key mixing (XOR), an S-box ({sb}: a table of 256 entries looked up by data bytes), then a permutation / linear mixing",
                     rounds.map(|r| format!(", {r} rounds")).unwrap_or_default(),
@@ -395,4 +465,31 @@ pub fn rounds_of(lf: &Lifted, li: &super::roll::LoopInfo) -> u32 {
 
 fn li_id(rl: &Rolled, li: &super::roll::LoopInfo) -> u32 {
     rl.loops.iter().position(|l| std::ptr::eq(l, li)).unwrap_or(0) as u32
+}
+
+/// `bit32.bxor(x, bit32.lshift(x, n))` / rshift occurrences in a line: ('L' or 'R', n).
+fn self_shifts(l: &str) -> Vec<(char, u32)> {
+    let mut out = Vec::new();
+    let mut rest = l;
+    while let Some(i) = rest.find("bit32.bxor(") {
+        rest = &rest[i + 11..];
+        let id: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+        if id.is_empty() {
+            continue;
+        }
+        let after = &rest[id.len()..];
+        for (pre, d) in [(", bit32.lshift(", 'L'), (", bit32.rshift(", 'R')] {
+            if let Some(tail) = after.strip_prefix(pre) {
+                if let Some(t2) = tail.strip_prefix(id.as_str()).and_then(|t| t.strip_prefix(", ")) {
+                    let n: String = t2.chars().take_while(|c| c.is_ascii_digit()).collect();
+                    if let Ok(n) = n.parse::<u32>() {
+                        if t2[n.to_string().len()..].starts_with("))") {
+                            out.push((d, n));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
 }

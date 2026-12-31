@@ -62,6 +62,9 @@ pub struct Stmt {
     pub vname: Option<String>,
     /// The recorded values of its results.
     pub vals: Vec<Val>,
+    /// A guard inside a loop closed by a backward jump (it can be a while
+    /// loop's condition; a branch in a numeric for cannot).
+    pub wloop: bool,
 }
 
 impl Stmt {
@@ -748,7 +751,7 @@ pub fn lift(g: &Graph, ix: &Index, root: u32, helpers: &HashMap<u32, u32>, budge
         let args_raw: Vec<NodeId> = g.args_of(n).to_vec();
         let mut mk = |k: SK, op: u8, name: u32, args: Vec<Ex>, table: u32, nres: u8, vals: Vec<Val>, stmts: &mut Vec<Stmt>, stmt_of: &mut HashMap<NodeId, u32>| {
             stmt_of.insert(n, stmts.len() as u32);
-            stmts.push(Stmt { k, op, name, args, table, nres, node: n, proto, pc: nd.pc, frame, aux: 0, neg: 0, vname: vname.clone(), vals });
+            stmts.push(Stmt { k, op, name, args, table, nres, node: n, proto, pc: nd.pc, frame, aux: 0, neg: 0, vname: vname.clone(), vals, wloop: false });
         };
         let table_src = |tid: u32, tables: &HashMap<u32, TabOrigin>, stmt_of: &HashMap<NodeId, u32>| -> Option<Ex> {
             if let Some(TabOrigin::Local(ts)) = tables.get(&tid) {
@@ -808,7 +811,7 @@ pub fn lift(g: &Graph, ix: &Index, root: u32, helpers: &HashMap<u32, u32>, budge
                     });
                 let mut mk = |k: SK, op: u8, name: u32, args: Vec<Ex>, table: u32, nres: u8, vals: Vec<Val>, stmts: &mut Vec<Stmt>, stmt_of: &mut HashMap<NodeId, u32>| {
                     stmt_of.insert(n, stmts.len() as u32);
-                    stmts.push(Stmt { k, op, name, args, table, nres, node: n, proto, pc: nd.pc, frame, aux: 0, neg: 0, vname: vname.clone(), vals });
+                    stmts.push(Stmt { k, op, name, args, table, nres, node: n, proto, pc: nd.pc, frame, aux: 0, neg: 0, vname: vname.clone(), vals, wloop: false });
                 };
                 if let Some(hf) = helper {
                     let hidx = helpers.get(&g.frames[hf as usize].closure).copied().unwrap_or(0);
@@ -881,7 +884,7 @@ pub fn lift(g: &Graph, ix: &Index, root: u32, helpers: &HashMap<u32, u32>, budge
             K::Guard => {
                 let args: Vec<Ex> = (0..args_raw.len()).map(|j| arg_ex(j, &stmt_of, &mut tables, &mut table_names, &mut states)).collect();
                 stmt_of.insert(n, stmts.len() as u32);
-                stmts.push(Stmt { k: SK::Guard, op: nd.op, name: 0, args, table: 0, nres: 0, node: n, proto, pc: nd.pc, frame, aux: nd.x, neg: nd.s, vname: None, vals: vec![] });
+                stmts.push(Stmt { k: SK::Guard, op: nd.op, name: 0, args, table: 0, nres: 0, node: n, proto, pc: nd.pc, frame, aux: nd.x, neg: nd.s, vname: None, vals: vec![], wloop: g.in_back_loop(frame, nd.pc) });
             }
             K::Res => {
                 // A call result kept as such (its call made it a statement): nothing.

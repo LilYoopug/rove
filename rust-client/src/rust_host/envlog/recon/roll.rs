@@ -177,7 +177,7 @@ impl<'a> Ctx<'a> {
             for r in 0..=slack.min(p - 1) {
                 let s0 = st + r;
                 let c = (run - r) / p + 1;
-                if c < 2 || p < 2 || self.lf.stmts[s0 as usize].k != SK::Guard {
+                if c < 2 || p < 2 || self.lf.stmts[s0 as usize].k != SK::Guard || !self.lf.stmts[s0 as usize].wloop {
                     continue;
                 }
                 if let Some(e) = self.exit_guard(s0, s0 + p * c, hi) {
@@ -201,19 +201,19 @@ impl<'a> Ctx<'a> {
         }
         let g = &self.lf.stmts[s0 as usize];
         let e = &self.lf.stmts[end as usize];
-        (e.k == SK::Guard && e.proto == g.proto && e.pc == g.pc && e.aux != g.aux && e.aux != 2 && g.aux != 2).then_some(end)
+        (e.k == SK::Guard && e.proto == g.proto && e.frame == g.frame && e.pc == g.pc && e.aux != g.aux && e.aux != 2 && g.aux != 2).then_some(end)
     }
 
     /// A while loop that ran once: a guard, a body, the same guard the other way.
     fn find_while1(&mut self, lo: u32, hi: u32) -> Option<(u32, u32, u32, bool, Option<u32>)> {
         for s in lo..hi {
             let g = &self.lf.stmts[s as usize];
-            if g.k != SK::Guard || g.aux == 2 || self.dead[s as usize] {
+            if g.k != SK::Guard || g.aux == 2 || !g.wloop || self.dead[s as usize] {
                 continue;
             }
             for e in (s + 1)..hi {
                 let x = &self.lf.stmts[e as usize];
-                if x.k == SK::Guard && x.proto == g.proto && x.pc == g.pc {
+                if x.k == SK::Guard && x.proto == g.proto && x.frame == g.frame && x.pc == g.pc {
                     // (a body besides the condition: a loop of only its test never ends)
                     if x.aux != g.aux && x.aux != 2 && e - s >= 2 {
                         if self.check_only(s, e - s, 1, Some(e)) {

@@ -195,6 +195,14 @@ pub struct Graph {
     pub loc_names: HashMap<u32, String>,
     /// Loop id -> (frame, pc of the FORNPREP / FORNLOOP).
     pub loops: Vec<(u32, u32)>,
+    /// Numeric for loops as the VM ran them, per frame: (FORNPREP pc, pc after
+    /// the FORNLOOP, and per run of the loop: its limit's node and trip count).
+    /// The emitter writes a loop's end from this (`#data` only when the limit
+    /// really was a length; a constant limit stays a constant).
+    pub forn: HashMap<u32, Vec<(u32, u32, Vec<(NodeId, u32)>)>>,
+    /// Backward jumps the VM took, per frame: (pc, target). A while loop's
+    /// condition lies inside one; an `if` in a numeric for does not.
+    pub backs: HashMap<u32, Vec<(u32, u32)>>,
     pub cut: bool,
     pub ops: u64,
     // replay state
@@ -903,7 +911,11 @@ impl Graph {
                 self.frames[f as usize].rets = Some(rets);
                 self.frame_open[f as usize] = false;
             }
-            JUMP | JUMPBACK | JUMPX => {}
+            JUMP | JUMPBACK | JUMPX => {
+                if let Some(t) = jump_target(op, insn, pc) {
+                    self.note_back(f, pc, t);
+                }
+            }
             JUMPIF | JUMPIFNOT | JUMPXEQKNIL | JUMPXEQKB | JUMPXEQKN | JUMPXEQKS | JUMPIFEQ | JUMPIFLE | JUMPIFLT | JUMPIFNOTEQ | JUMPIFNOTLE | JUMPIFNOTLT => {
                 let x = self.rd_reg(f, a, g(0), pc);
                 let mut args = vec![x];
@@ -918,6 +930,7 @@ impl Graph {
                 let gn = self.add(K::Guard, op, f, pc, &args, 2, s, Val::NIL);
                 if let Some(t) = jump_target(op, insn, pc) {
                     self.jump.insert(f, (gn, t));
+                    self.note_back(f, pc, t);
                 }
             }
             ADD | SUB | MUL | DIV | MOD | POW | IDIV | AND | OR => {
@@ -958,6 +971,23 @@ impl Graph {
                 }
             }
             FORNPREP => {
+                // The limit's provenance (no new node: an unseen limit is left out).
+                let addr = self.reg_addr(f, a);
+                let lim = self.shadow.get(&addr).copied().filter(|n| self.nodes[*n as usize].val == g(0));
+                if let (Some(n), Some(lv), Some(st), Some(i0)) = (lim, g(0).as_num(), g(1).as_num(), g(2).as_num()) {
+                    let trips = if st != 0.0 { ((lv - i0) / st).floor() + 1.0 } else { 0.0 };
+                    let trips = if trips.is_finite() && trips > 0.0 && trips < 4e9 { trips as u32 } else { 0 };
+                    let end = (pc as i64 + 1 + id(insn) as i64).max(0) as u32;
+                    let v = self.forn.entry(f).or_default();
+                    match v.iter_mut().find(|e| e.0 == pc) {
+                        Some(e) => {
+                            if e.2.len() < 64 {
+                                e.2.push((n, trips));
+                            }
+                        }
+                        None => v.push((pc, end, vec![(n, trips)])),
+                    }
+                }
                 let lid = self.loop_id(f, pc);
                 let n = self.add(K::LoopIdx, 0, f, pc, &[], lid, 0, g(2));
                 self.wr_reg(f, a + 2, n);
@@ -1025,6 +1055,20 @@ impl Graph {
                 // Unmodelled: forget the frame's registers (their next reads are leaves).
             }
         }
+    }
+
+    fn note_back(&mut self, f: u32, pc: u32, t: u32) {
+        if t <= pc {
+            let v = self.backs.entry(f).or_default();
+            if v.len() < 256 && !v.contains(&(pc, t)) {
+                v.push((pc, t));
+            }
+        }
+    }
+
+    /// Whether `pc` of frame `f` lies inside a loop closed by a backward jump.
+    pub fn in_back_loop(&self, f: u32, pc: u32) -> bool {
+        self.backs.get(&f).is_some_and(|v| v.iter().any(|(from, to)| *to <= pc && pc < *from))
     }
 
     fn loop_id(&mut self, f: u32, pc: u32) -> u32 {
