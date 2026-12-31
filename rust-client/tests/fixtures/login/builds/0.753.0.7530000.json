@@ -1,0 +1,87 @@
+{
+  "version": "0.753.0.7530000",
+  "upload": "version-59e78f132afa431f",
+  "git_hash": "92cf9da274731f0a492255df34c93308eac6fc81",
+  "key_rot13": "2os4s67128n9n7pro93n6no43902q98s2nso425q",
+  "a": 3465382125,
+  "b": 996674051,
+  "c8": 1016444302,
+  "mix_seed": 3718069965,
+  "mix_both": 2884536760,
+  "mix_both_second": 4273022946,
+  "multiplier": 3965126115,
+  "a_byte_mask": 255,
+  "_derived": {
+    "C0_build_seed": 1966058251,
+    "C4_checksum_constant": 1434170839,
+    "K2": 1177613923,
+    "packet146_constant": 1985747247,
+    "mixer": "0x10515105c",
+    "ticket_builder": "0x104ed65fc",
+    "checksum": "0x104ed6aec",
+    "identifier_builder": "0x10515151c",
+    "ab_global": "0x106148080",
+    "gc0": "0x106ea2f80"
+  },
+  "checksum_vectors_sample": [
+    [
+      0,
+      3658779411
+    ],
+    [
+      1,
+      1077747358
+    ],
+    [
+      4294967295,
+      1104011685
+    ],
+    [
+      2147483648,
+      441491548
+    ]
+  ],
+  "build_identifier": "2bf4f67128a9a7ceb93a6ab43902d98f2afb425d!ed8ecdb888b53e898d959deece3cddab.",
+  "protocol_sync_words": [
+    3465382125,
+    1016444302,
+    3718069965,
+    4273022946,
+    996674051
+  ],
+  "ticket_packet": {
+    "join": {
+      "UserId": 123,
+      "ClientTicket": "synthetic-issued-ticket",
+      "SessionId": "synthetic-session"
+    },
+    "packet_hex": "8af6011773796e7468657469632d6973737565642d7469636b6574240000004a326266346636373132386139613763656239336136616234333930326439386632616662343235642165643865636462383838623533653839386439353964656563653363646461622e034f5358013fe7b3e2b108dad3aad407001173796e7468657469632d73657373696f6efeca01c0",
+    "checksum_vectors": [
+      [
+        0,
+        3658779411
+      ],
+      [
+        1,
+        1077747358
+      ],
+      [
+        305419896,
+        1673058272
+      ],
+      [
+        2147483647,
+        2177457895
+      ],
+      [
+        2147483648,
+        441491548
+      ],
+      [
+        4294967295,
+        1104011685
+      ]
+    ],
+    "source": "branch rbx-753-20261229 (390e0b83c) fixture; checksums by emulating the 0.753.0.7530000 client's own function"
+  }
+}

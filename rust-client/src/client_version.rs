@@ -9,6 +9,12 @@
 //! it, else the compiled-in default, so a join never depends on this
 //! succeeding.
 //!
+//! The version Rove presents is always a build baked into it
+//! (`roblox_builds`): Roblox's live version when that build is baked, else the
+//! newest baked one, and the login keys and git hash come from the same build
+//! (`current_build`/`known_build`). The cache keeps what clientsettings said
+//! (`fetched_version`), the presented version is derived from it.
+//!
 //! The real client's User-Agent, the clientsettings address, the fallback and
 //! the refresh times live in `roblox_user_agent.rs`, which the terminal, the
 //! desktop app and rove-web include too, so every Rove program claims the same
@@ -23,6 +29,7 @@ use serde_json::Value;
 // includes this file with `#[path]`.
 #[path = "roblox_user_agent.rs"]
 mod roblox_user_agent;
+pub use roblox_user_agent::roblox_builds::{self, LoginKeys, RobloxBuild};
 pub use roblox_user_agent::{app_user_agent, valid_version, FALLBACK_VERSION};
 use roblox_user_agent::{VERSION_RETRY as FAILURE_TTL, VERSION_TIMEOUT, VERSION_TTL as TTL};
 
@@ -72,10 +79,66 @@ pub fn known_app_user_agent() -> String {
 /// of each asking clientsettings again.
 static READING: Mutex<()> = Mutex::new(());
 
-/// Current best-known version: live if fetched, else the fallback.
+/// The version Rove presents now: Roblox's live one if fetched and baked in,
+/// else the newest baked build's (see `current_build`).
 pub fn current_version() -> String {
+    current_build().version.to_owned()
+}
+
+/// The whole build Rove presents now (version, git hash, login keys), after
+/// reading Roblox's live version if it has gone stale.
+pub fn current_build() -> &'static RobloxBuild {
+    if let Some(build) = pinned() {
+        return build;
+    }
     // Refreshing here keeps `user_agent()` synchronous at the call site.
-    version_in(cache(), &READING, fetch)
+    let live = version_in(cache(), &READING, fetch);
+    presented_for(&live)
+}
+
+/// The build this process logged in as, once it has (`login_build`).
+static PINNED: Mutex<Option<&'static RobloxBuild>> = Mutex::new(None);
+
+fn pinned() -> Option<&'static RobloxBuild> {
+    *PINNED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The build a game login is sent as, the same for every login of this
+/// process: the first one takes the build presented now (`known_build`, the
+/// one the join's User-Agent just named) and pins it, so from then on the
+/// User-Agent, `version()`, RunService:GetRobloxVersion, ClientGitHash, the
+/// session report and any later login (a teleport, a rejoin) all present that
+/// build even when Roblox's live version moves under the session (a refresh
+/// after the TTL, the 60 s retry after a failed first read, or Roblox rolling
+/// the Mac client forward and back as on 29 Dec). A real client is one binary
+/// for its whole run; a session worker is one process per session.
+pub fn login_build() -> &'static RobloxBuild {
+    let mut pinned = PINNED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(build) = *pinned {
+        return build;
+    }
+    let build = known_build_unpinned();
+    *pinned = Some(build);
+    build
+}
+
+/// The build presented while the cache holds `live` (Roblox's version, or the
+/// fallback when none was read), saying once per version on stderr when it
+/// isn't baked in.
+fn presented_for(live: &str) -> &'static RobloxBuild {
+    let build = roblox_builds::presented(Some(live));
+    if build.version != live {
+        static WARNED: Mutex<Option<String>> = Mutex::new(None);
+        let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
+        if warned.as_deref() != Some(live) {
+            *warned = Some(live.to_owned());
+            match roblox_builds::not_baked_warning(Some(live)) {
+                Some(warning) if roblox_builds::forced().is_none() => eprintln!("warning: {warning}"),
+                _ => {}
+            }
+        }
+    }
+    build
 }
 
 /// `current_version` on `cache`: its version while that is good, else the
@@ -110,16 +173,28 @@ fn version_in(cache: &Mutex<Option<Cached>>, reading: &Mutex<()>, read: impl FnO
     version
 }
 
-/// Best-known version without touching the network: the last fetched value,
-/// even a stale one, else the fallback. For callers that must not block, such
-/// as the script-facing `version()`.
+/// The presented version without touching the network: from the last fetched
+/// value, even a stale one, else the fallback. For callers that must not
+/// block, such as the script-facing `version()`.
 pub fn known_version() -> String {
-    cache()
+    known_build().version.to_owned()
+}
+
+/// The whole build Rove presents (version, git hash, login keys) without
+/// touching the network. The login packets take every build value from one
+/// call of this, the same build the User-Agent named.
+pub fn known_build() -> &'static RobloxBuild {
+    pinned().unwrap_or_else(known_build_unpinned)
+}
+
+fn known_build_unpinned() -> &'static RobloxBuild {
+    let live = cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .map(|entry| entry.version.clone())
-        .unwrap_or_else(|| FALLBACK_VERSION.to_owned())
+        .unwrap_or_else(|| FALLBACK_VERSION.to_owned());
+    presented_for(&live)
 }
 
 /// The live version clientsettings last answered (even a stale one), never the
@@ -140,11 +215,13 @@ pub fn invalidate() {
     *cache().lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
-/// Seed the cache directly (tests, or a version learned elsewhere).
+/// Seed the cache directly (tests, or a version learned elsewhere). Also
+/// drops a login's pin (`login_build`): only tests seed after logging in.
 pub fn seed(version: &str) {
     if !valid_version(version) {
         return;
     }
+    *PINNED.lock().unwrap_or_else(|e| e.into_inner()) = None;
     // After a read already under way, which would otherwise land on top.
     let _reading = READING.lock().unwrap_or_else(|e| e.into_inner());
     *cache().lock().unwrap_or_else(|e| e.into_inner()) = Some(Cached {
@@ -155,7 +232,9 @@ pub fn seed(version: &str) {
 }
 
 fn fetch() -> Option<String> {
-    fetch_from(roblox_user_agent::VERSION_URL)
+    // The build presented so far names itself, as the real client's own
+    // requests do (no clientsettings read: that would recurse).
+    fetch_from(roblox_user_agent::VERSION_URL, &known_app_user_agent())
 }
 
 /// How this program's clientsettings reads leave the machine: through the
@@ -169,12 +248,10 @@ pub fn route_through(builder: fn() -> ureq::AgentBuilder) {
     let _ = AGENT_BUILDER.set(builder);
 }
 
-fn fetch_from(url: &str) -> Option<String> {
-    // The fallback version in its own User-Agent: asking for the current one
-    // here would ask clientsettings again.
+fn fetch_from(url: &str, user_agent: &str) -> Option<String> {
     let agent = AGENT_BUILDER.get().map_or_else(ureq::AgentBuilder::new, |builder| builder())
         .timeout(VERSION_TIMEOUT)
-        .user_agent(&app_user_agent(FALLBACK_VERSION))
+        .user_agent(user_agent)
         .build();
     let response = agent.get(url).call().ok()?;
     let body: Value = serde_json::from_reader(response.into_reader()).ok()?;
@@ -255,6 +332,67 @@ pub(crate) mod wire {
 mod tests {
     use super::*;
 
+    /// Roblox's live version picks the whole build presented: a baked build
+    /// as itself, anything else (or nothing read) as the newest baked build,
+    /// never one build's version with another's keys or git hash.
+    #[test]
+    fn the_live_version_picks_one_whole_baked_build() {
+        let _turn = seeding_turn();
+        for (live, presented) in [
+            ("0.751.0.7511608", "0.751.0.7511608"),
+            ("0.753.0.7530000", "0.753.0.7530000"),
+            ("0.754.0.7540001", FALLBACK_VERSION),
+            ("0.750.0.7502041", FALLBACK_VERSION),
+        ] {
+            seed(live);
+            let build = known_build();
+            assert_eq!(build.version, presented, "{live}");
+            assert_eq!(build, roblox_builds::baked(presented).unwrap());
+            assert_eq!(current_build(), build);
+            assert_eq!(known_version(), presented);
+            assert_eq!(current_version(), presented);
+            assert_eq!(known_app_user_agent(), app_user_agent(presented));
+            assert_eq!(user_agent(), app_user_agent(presented));
+            // What Roblox said stays readable for the warnings.
+            assert_eq!(fetched_version().as_deref(), Some(live));
+        }
+        // Nothing read: the newest baked build.
+        *cache().lock().unwrap() = None;
+        *PINNED.lock().unwrap() = None;
+        assert_eq!(known_build(), roblox_builds::NEWEST);
+        assert_eq!(fetched_version(), None);
+    }
+
+    /// Once a login has been sent, the process keeps presenting that build
+    /// whatever Roblox's live version does afterwards (a refresh, a roll
+    /// forward or back): the User-Agent, version() and a later login (a
+    /// teleport) all stay on the build the first login used.
+    #[test]
+    fn a_login_pins_its_build_for_the_rest_of_the_process() {
+        let _turn = seeding_turn();
+        seed("0.751.0.7511608");
+        let first = login_build();
+        assert_eq!(first.version, "0.751.0.7511608");
+        for moved in ["0.753.0.7530000", "0.754.0.7540001", "0.751.0.7511605"] {
+            // Roblox's version moves under the session (what a refresh writes).
+            *cache().lock().unwrap() = Some(Cached { version: moved.to_owned(), fetched: Instant::now(), ok: true });
+            assert_eq!(fetched_version().as_deref(), Some(moved));
+            assert_eq!(known_build(), first, "{moved}");
+            assert_eq!(current_build(), first, "{moved}");
+            assert_eq!(login_build(), first, "{moved}");
+            assert_eq!(known_version(), "0.751.0.7511608");
+            assert_eq!(current_version(), "0.751.0.7511608");
+            assert_eq!(user_agent(), app_user_agent("0.751.0.7511608"));
+            assert_eq!(known_app_user_agent(), app_user_agent("0.751.0.7511608"));
+        }
+        // An unbaked live version before any login: the newest, pinned whole.
+        seed("0.754.0.7540001");
+        assert_eq!(login_build(), roblox_builds::NEWEST);
+        seed("0.751.0.7511608");
+        assert_eq!(known_build().version, "0.751.0.7511608");
+        *PINNED.lock().unwrap() = None;
+    }
+
     #[test]
     fn version_shape_is_strict() {
         assert!(valid_version("0.748.0.7481526"));
@@ -313,17 +451,17 @@ mod tests {
         );
     }
 
-    /// The version check names the fallback version in its own User-Agent
-    /// (asking for the current one would ask clientsettings again); the rest
-    /// of the request is ureq's, as before.
+    /// The version check names the build presented so far in its own
+    /// User-Agent (without asking clientsettings again); the rest of the
+    /// request is ureq's, as before.
     #[test]
-    fn the_version_check_sends_the_real_client_user_agent_with_the_fallback() {
+    fn the_version_check_sends_the_real_client_user_agent_of_the_presented_build() {
         let (base, read) = wire::serve_one(
             "200 OK",
             r#"{"version":"0.752.0.7520001","clientVersionUpload":"version-0000000000000000"}"#,
         );
         assert_eq!(
-            fetch_from(&format!("{base}/v2/client-version/MacPlayer")).as_deref(),
+            fetch_from(&format!("{base}/v2/client-version/MacPlayer"), &app_user_agent("0.751.0.7511608")).as_deref(),
             Some("0.752.0.7520001")
         );
         let request = read.join().unwrap();
@@ -343,16 +481,19 @@ mod tests {
         );
         // Not a version: nothing is taken from the reply.
         let (base, read) = wire::serve_one("200 OK", r#"{"version":"0.752"}"#);
-        assert_eq!(fetch_from(&base), None);
+        assert_eq!(fetch_from(&base, &app_user_agent(FALLBACK_VERSION)), None);
         read.join().unwrap();
     }
 
     #[test]
     fn seed_overrides_and_invalidate_restores_fallback() {
         let _turn = seeding_turn();
-        seed("0.999.0.9990001");
-        assert_eq!(current_version(), "0.999.0.9990001");
-        assert!(user_agent().contains("0.999.0.9990001"));
+        seed("0.753.0.7530000");
+        assert_eq!(current_version(), "0.753.0.7530000");
+        assert!(user_agent().contains("0.753.0.7530000"));
+        seed("0.751.0.7511608");
+        assert_eq!(current_version(), "0.751.0.7511608");
+        assert!(user_agent().contains("0.751.0.7511608"));
         invalidate();
         // Whatever the network did, we get a valid version back.
         assert!(valid_version(&current_version()));

@@ -1,0 +1,52 @@
+{
+  "version": "0.751.0.7511587",
+  "upload": "version-946bb971ab374656",
+  "git_hash": "b255d6d43711c7d38147611b1b20f03862d82c28",
+  "key_rot13": "3939qs8r036pn653qsrr0r4n840s1q4o3rnq56rp",
+  "a": 3037629256,
+  "b": 1320653876,
+  "c8": 1810984499,
+  "mix_seed": 3194095084,
+  "mix_both": 235510415,
+  "mix_both_second": 3718701614,
+  "multiplier": 2680686047,
+  "a_byte_mask": 255,
+  "_derived": {
+    "C0_build_seed": 1966058251,
+    "C4_checksum_constant": 1434170839,
+    "K2": 2563579999,
+    "packet146_constant": 1458497474,
+    "mixer": "0x1051500b4",
+    "ticket_builder": "0x104ed55c8",
+    "checksum": "0x104ed5ab8",
+    "identifier_builder": "0x105150574",
+    "ab_global": "0x106146fc0",
+    "gc0": "0x106ea2f30"
+  },
+  "checksum_vectors_sample": [
+    [
+      0,
+      968722794
+    ],
+    [
+      1,
+      3675050430
+    ],
+    [
+      4294967295,
+      107626918
+    ],
+    [
+      2147483648,
+      3403967920
+    ]
+  ],
+  "build_identifier": "3939df8e036ca653dfee0e4a840f1d4b3ead56ec!4833ec8f8b6e059a0ef16209b56bbe0e.",
+  "protocol_sync_words": [
+    3037629256,
+    1810984499,
+    3194095084,
+    3718701614,
+    1320653876
+  ]
+}

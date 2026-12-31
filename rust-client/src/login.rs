@@ -8,53 +8,15 @@ use serde_json::Value;
 use std::{fmt, str};
 
 pub const MAX_FRAME: usize = 8 * 1024 * 1024;
-const BUILD_SEED: u32 = 1_966_058_251;
 const VERSION: u32 = 36;
 
-/// What the login packets carry that is fixed inside one Roblox client build:
-/// the build's key (stored ROT13-encoded in the client), a stored word `A`
-/// and `B`, the stored word `C8`, and three outputs of the client's bit-mixing
-/// function. They change with every Roblox release, and game servers stop
-/// accepting older builds' values some time after a release (the session is
-/// closed with code 280, "your version of Roblox may be out of date").
-///
-/// Read from RobloxPlayer 0.751.0.7511587 (macOS arm64) with IDA and bounded
-/// Unicorn execution of the client's own mixer and ticket checksum. The two
-/// stored words `BUILD_SEED` (C0) and `CHECKSUM_CONSTANT` (C4) have not changed
-/// between 0.747 and 0.751. The ROT13 key below appears verbatim in the live
-/// 0.751 binary, and the derived C8 matches the client's stored word.
-struct BuildKeys {
-    key_rot13: &'static str,
-    /// The stored word `A`: first in packet 144 and in the build identifier.
-    a: u32,
-    /// The stored word `B`: last in packet 144.
-    b: u32,
-    /// The stored word `C8`.
-    c8: u32,
-    /// mix(C0 * K)
-    mix_seed: u32,
-    /// mix(C0 * C4 * K)
-    mix_both: u32,
-    /// mix(C0 * C4 * K2)
-    mix_both_second: u32,
-    /// The multiplier `K`; the ticket checksum's flags are C0 * (C4 + K).
-    multiplier: u32,
-    /// The mask the identifier applies to each byte of `A`.
-    a_byte_mask: u32,
-}
+// The build-dependent login values (key, A, B, C0, C4, C8, mixes, multiplier)
+// are one `RobloxBuild` each in `roblox_builds.rs`, with the version and git
+// hash of that build. Every function here takes the build it encodes for, so
+// one login never mixes two builds' values: `IssuedJoinAllocation::
+// game_login_packets` passes the build the User-Agent named.
+use crate::client_version::{LoginKeys, RobloxBuild};
 
-const BUILD: BuildKeys = BuildKeys {
-    key_rot13: "3939qs8r036pn653qsrr0r4n840s1q4o3rnq56rp",
-    a: 0xb50e_8b48,
-    b: 0x4eb7_9434,
-    c8: 0x6bf1_6e33,
-    mix_seed: 0xbe62_05ec,
-    mix_both: 0x0e09_9a8f,
-    mix_both_second: 0xdda6_e22e,
-    multiplier: 0x0000_05df,
-    a_byte_mask: 0x0000_00ff,
-};
-const CHECKSUM_CONSTANT: u32 = 0x557b_b5d7;
 const SUPPORTED_BYTECODE: &[u8] = &[6, 9, 13, 14];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -476,15 +438,17 @@ fn json_value(value: &Value, ensure_ascii: bool) -> String {
     }
 }
 
-/// Packet 144 with server-issued identity plus an optional static-reader range.
-/// `user_agent` goes into UserAgentStr (see `player_join_info`).
+/// Packet 144 with server-issued identity plus an optional static-reader range,
+/// as `build` sends it: its User-Agent in UserAgentStr (see
+/// `player_join_info`) and its words at the end.
 pub fn protocol_sync(
     join: &Value,
     join_ticket: Option<&Value>,
     luau_range: Option<(u8, u8)>,
-    user_agent: &str,
+    build: &RobloxBuild,
 ) -> Result<Vec<u8>, LoginCodecError> {
-    let info = player_join_info(join, join_ticket, user_agent)?;
+    let user_agent = crate::client_version::app_user_agent(build.version);
+    let info = player_join_info(join, join_ticket, &user_agent)?;
     if let Some((low, high)) = luau_range {
         if low > high || !(low..=high).all(|version| SUPPORTED_BYTECODE.contains(&version)) {
             return Err(LoginCodecError::new(
@@ -500,7 +464,7 @@ pub fn protocol_sync(
     }
     packet.extend_from_slice(&0u16.to_le_bytes());
     packet.extend_from_slice(&encode_string(&encoded_info)?);
-    for constant in protocol_sync_words(&BUILD) {
+    for constant in protocol_sync_words(&build.login) {
         packet.extend_from_slice(&constant.to_le_bytes());
     }
     Ok(packet)
@@ -508,7 +472,7 @@ pub fn protocol_sync(
 
 /// The words that end packet 144. The client writes `A` once more after a
 /// word whenever the matching bits of `A` are all clear.
-fn protocol_sync_words(build: &BuildKeys) -> Vec<u32> {
+fn protocol_sync_words(build: &LoginKeys) -> Vec<u32> {
     let a = build.a;
     let mut words = vec![a];
     for (bits, word) in [
@@ -583,11 +547,12 @@ pub fn ticket_hash(data: &[u8], seed: u32) -> u32 {
     hash ^ (hash >> 16)
 }
 
-/// Public client checksum permutation used in packet 138.
-pub fn ticket_checksum(mut value: u32) -> u32 {
-    let seed = BUILD_SEED;
-    let constant = CHECKSUM_CONSTANT;
-    let flags = seed.wrapping_mul(constant.wrapping_add(BUILD.multiplier)) & 0xffff;
+/// Public client checksum permutation used in packet 138, as `keys`' build
+/// computes it.
+pub fn ticket_checksum(mut value: u32, keys: &LoginKeys) -> u32 {
+    let seed = keys.c0;
+    let constant = keys.c4;
+    let flags = seed.wrapping_mul(constant.wrapping_add(keys.multiplier)) & 0xffff;
     value = ror32(
         value.wrapping_add(if flags & 1 != 0 { seed } else { constant }),
         if flags & 2 != 0 { 25 } else { 7 },
@@ -632,8 +597,8 @@ pub fn ticket_checksum(mut value: u32) -> u32 {
     value
 }
 
-fn build_identifier() -> String {
-    let mut identifier = String::from(BUILD.key_rot13)
+fn build_identifier(keys: &LoginKeys) -> String {
+    let mut identifier = String::from(keys.key_rot13)
         .chars()
         .map(|character| match character {
             'a'..='m' => ((character as u8) + 13) as char,
@@ -645,11 +610,11 @@ fn build_identifier() -> String {
         .collect::<String>();
     identifier.push('!');
     for shift in [0, 8, 16, 24] {
-        for (index, word) in [BUILD.a, BUILD.c8, BUILD.mix_seed, BUILD.mix_both]
+        for (index, word) in [keys.a, keys.c8, keys.mix_seed, keys.mix_both]
             .iter()
             .enumerate()
         {
-            let mask = if index == 0 { BUILD.a_byte_mask } else { 0xff };
+            let mask = if index == 0 { keys.a_byte_mask } else { 0xff };
             identifier.push_str(&format!("{:02x}", (word >> shift) & mask));
         }
     }
@@ -676,17 +641,17 @@ fn issued_user_id(join: &Value) -> Result<i64, LoginCodecError> {
     ))
 }
 
-/// Packet 138 for the ordinary non-RakNet transport.
-pub fn ticket_packet(join: &Value) -> Result<Vec<u8>, LoginCodecError> {
+/// Packet 138 for the ordinary non-RakNet transport, as `build` sends it.
+pub fn ticket_packet(join: &Value, build: &RobloxBuild) -> Result<Vec<u8>, LoginCodecError> {
     let user_id = issued_user_id(join)?;
     let ticket = issued_string(join, "ClientTicket")?;
     let session_id = issued_string(join, "SessionId")?;
-    let checksum = ticket_checksum(ticket_hash(ticket.as_bytes(), 1));
+    let checksum = ticket_checksum(ticket_hash(ticket.as_bytes(), 1), &build.login);
     let mut packet = vec![0x8a];
     packet.extend_from_slice(&encode_signed(user_id));
     packet.extend_from_slice(&encode_string(ticket)?);
     packet.extend_from_slice(&VERSION.to_le_bytes());
-    packet.extend_from_slice(&encode_string(&build_identifier())?);
+    packet.extend_from_slice(&encode_string(&build_identifier(&build.login))?);
     packet.extend_from_slice(&encode_string("OSX")?);
     packet.extend_from_slice(&encode_string("?")?);
     packet.extend_from_slice(&encode_unsigned(u64::from(checksum))?);
@@ -709,16 +674,22 @@ pub fn server_id_packet() -> Vec<u8> {
 
 /// Native packet 146. The nonce is generated afresh from the same OS-backed
 /// source as join-attempt UUIDs; its first four bytes have no UUID bit masks.
-pub fn verification_packet() -> Result<Vec<u8>, LoginCodecError> {
+pub fn verification_packet(build: &RobloxBuild) -> Result<Vec<u8>, LoginCodecError> {
     let id = crate::allocation::new_join_attempt_id()
         .map_err(|_| LoginCodecError::new("Could not generate verification nonce"))?;
     let nonce = u32::from_str_radix(&id[..8], 16)
         .map_err(|_| LoginCodecError::new("Invalid generated verification nonce"))?;
-    Ok(verification_with_nonce(nonce))
+    Ok(verification_with_nonce(nonce, &build.login))
 }
-fn verification_with_nonce(nonce: u32) -> Vec<u8> {
-    // The client's own mix: A's low half over mix(C0 * K)'s, then mix(C0 * C4 * K2).
-    let constant = ((BUILD.a << 16) | (BUILD.mix_seed & 0xffff)) ^ BUILD.mix_both_second;
+
+/// The word packet 146 xors the nonce with: the client's own mix, A's low
+/// half over mix(C0 * K)'s, then mix(C0 * C4 * K2).
+fn verification_constant(keys: &LoginKeys) -> u32 {
+    ((keys.a << 16) | (keys.mix_seed & 0xffff)) ^ keys.mix_both_second
+}
+
+fn verification_with_nonce(nonce: u32, keys: &LoginKeys) -> Vec<u8> {
+    let constant = verification_constant(keys);
     let value = (u64::from(nonce) << 32) | u64::from(nonce ^ constant);
     let mut packet = vec![146];
     packet.extend(encode_signed(value as i64));
@@ -748,66 +719,198 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn native_verification_nonce_vectors_match_existing_codec() {
-        // 0x56eee7c2 is what the 0.751 client's own function returns (IDA plus
-        // bounded emulation); the packet is the nonce over itself xor that value.
-        for nonce in [0u32, 1, 0x8000_0000, u32::MAX] {
-            let value = (u64::from(nonce) << 32) | u64::from(nonce ^ 0x56ee_e7c2);
-            let mut expected = vec![146];
-            expected.extend(encode_signed(value as i64));
-            assert_eq!(verification_with_nonce(nonce), expected);
-        }
-        assert_eq!(verification_packet().unwrap()[0], 146);
+    fn build(version: &str) -> &'static RobloxBuild {
+        crate::client_version::roblox_builds::baked(version).unwrap()
     }
 
-    /// The build's values as the 0.751.0.7511587 client produces them: its
-    /// identifier, the words ending packet 144 and its ticket checksum (the
-    /// expected outputs came from running the client's own functions).
+    /// What the build-keys tool read from each baked client (extract.py, by
+    /// running the client's own functions), with its version, upload and git
+    /// hash: tests/fixtures/login/builds/<version>.json.
+    fn extracted() -> Vec<Value> {
+        [
+            include_str!("../tests/fixtures/login/builds/0.751.0.7511587.json"),
+            include_str!("../tests/fixtures/login/builds/0.751.0.7511605.json"),
+            include_str!("../tests/fixtures/login/builds/0.751.0.7511608.json"),
+            include_str!("../tests/fixtures/login/builds/0.753.0.7530000.json"),
+        ]
+        .iter()
+        .map(|text| serde_json::from_str(text).unwrap())
+        .collect()
+    }
+
+    fn word(value: &Value) -> u32 {
+        u32::try_from(value.as_u64().unwrap()).unwrap()
+    }
+
+    /// Every baked build is exactly what the tool read from that client: each
+    /// stored value, the identifier, the words ending packet 144, the
+    /// packet-146 constant and the ticket checksum's outputs.
+    #[test]
+    fn every_baked_build_matches_its_extracted_client_values() {
+        let extracted = extracted();
+        let builds = crate::client_version::roblox_builds::BUILDS;
+        assert_eq!(extracted.len(), builds.len(), "one fixture per baked build");
+        for (values, build) in extracted.iter().zip(builds) {
+            let keys = &build.login;
+            assert_eq!(values["version"], build.version);
+            assert_eq!(values["upload"], build.upload);
+            assert_eq!(values["git_hash"], build.git_hash);
+            assert_eq!(values["key_rot13"], keys.key_rot13);
+            for (name, value) in [
+                ("a", keys.a),
+                ("b", keys.b),
+                ("c8", keys.c8),
+                ("mix_seed", keys.mix_seed),
+                ("mix_both", keys.mix_both),
+                ("mix_both_second", keys.mix_both_second),
+                ("a_byte_mask", keys.a_byte_mask),
+            ] {
+                assert_eq!(word(&values[name]), value, "{} {name}", build.version);
+            }
+            // Only its low half reaches the checksum (C0 * (C4 + K) & 0xffff).
+            assert_eq!(word(&values["multiplier"]) & 0xffff, keys.multiplier & 0xffff, "{}", build.version);
+            let derived = &values["_derived"];
+            assert_eq!(word(&derived["C0_build_seed"]), keys.c0);
+            assert_eq!(word(&derived["C4_checksum_constant"]), keys.c4);
+            assert_eq!(word(&derived["packet146_constant"]), verification_constant(keys), "{}", build.version);
+            assert_eq!(values["build_identifier"], build_identifier(keys));
+            // The tool lists packet 144's five words, A C8 mix(C0*K)
+            // mix(C0*C4*K2) B, in order; the client writes A again after each
+            // of the last four whose bits of A are all clear.
+            let words: Vec<u32> = values["protocol_sync_words"].as_array().unwrap().iter().map(word).collect();
+            assert_eq!(words, [keys.a, keys.c8, keys.mix_seed, keys.mix_both_second, keys.b], "{}", build.version);
+            let mut sent = vec![words[0]];
+            for (bits, next) in [0xc, 0x50, 0xa0, 0x900].into_iter().zip(&words[1..]) {
+                if words[0] & bits == 0 {
+                    sent.push(words[0]);
+                }
+                sent.push(*next);
+            }
+            assert_eq!(protocol_sync_words(keys), sent, "{}", build.version);
+            for pair in values["checksum_vectors_sample"].as_array().unwrap() {
+                assert_eq!(ticket_checksum(word(&pair[0]), keys), word(&pair[1]), "{}", build.version);
+            }
+        }
+    }
+
+    #[test]
+    fn native_verification_nonce_vectors_match_existing_codec() {
+        // What each client's own function returns (IDA plus bounded
+        // emulation); the packet is the nonce over itself xor that value.
+        for (version, constant) in [("0.751.0.7511608", 0x56ee_e7c2u32), ("0.753.0.7530000", 0x765c_192f)] {
+            for nonce in [0u32, 1, 0x8000_0000, u32::MAX] {
+                let value = (u64::from(nonce) << 32) | u64::from(nonce ^ constant);
+                let mut expected = vec![146];
+                expected.extend(encode_signed(value as i64));
+                assert_eq!(verification_with_nonce(nonce, &build(version).login), expected);
+            }
+            assert_eq!(verification_packet(build(version)).unwrap()[0], 146);
+        }
+    }
+
+    /// The build's values as the 0.751 clients produce them: its identifier,
+    /// the words ending packet 144 and its ticket checksum (the expected
+    /// outputs came from running the client's own functions). These are the
+    /// values Rove sent before builds were baked side by side.
     #[test]
     fn login_values_match_the_0_751_client() {
-        assert_eq!(
-            build_identifier(),
-            "3939df8e036ca653dfee0e4a840f1d4b3ead56ec!4833ec8f8b6e059a0ef16209b56bbe0e."
-        );
-        assert_eq!(
-            protocol_sync_words(&BUILD),
-            vec![
-                0xb50e_8b48,
-                0x6bf1_6e33,
-                0xbe62_05ec,
-                0xb50e_8b48,
-                0xdda6_e22e,
-                0x4eb7_9434
-            ]
-        );
-        for (input, output) in [
-            (0u32, 968_722_794u32),
-            (1, 3_675_050_430),
-            (0x1234_5678, 728_825_920),
-        ] {
-            assert_eq!(ticket_checksum(input), output);
+        for version in ["0.751.0.7511587", "0.751.0.7511605", "0.751.0.7511608"] {
+            let keys = &build(version).login;
+            assert_eq!(
+                build_identifier(keys),
+                "3939df8e036ca653dfee0e4a840f1d4b3ead56ec!4833ec8f8b6e059a0ef16209b56bbe0e."
+            );
+            assert_eq!(
+                protocol_sync_words(keys),
+                vec![0xb50e_8b48, 0x6bf1_6e33, 0xbe62_05ec, 0xb50e_8b48, 0xdda6_e22e, 0x4eb7_9434]
+            );
+            for (input, output) in [(0u32, 968_722_794u32), (1, 3_675_050_430), (0x1234_5678, 728_825_920)] {
+                assert_eq!(ticket_checksum(input, keys), output);
+            }
+            assert_eq!(keys.multiplier, 0x0000_05df);
         }
         // The rule that repeats A: Rove's previous build (A = 0x85cb1f5e) sent it twice.
-        let previous = BuildKeys {
+        let previous = LoginKeys {
             a: 0x85cb_1f5e,
             c8: 0xbf90_7b98,
             mix_seed: 0x8ab1_a79e,
             mix_both_second: 0x1149_6016,
             b: 0xcbef_fe78,
-            ..BUILD
+            ..build("0.751.0.7511608").login
         };
         assert_eq!(
             protocol_sync_words(&previous),
-            vec![
-                0x85cb_1f5e,
-                0xbf90_7b98,
-                0x8ab1_a79e,
-                0x85cb_1f5e,
-                0x1149_6016,
-                0xcbef_fe78
-            ]
+            vec![0x85cb_1f5e, 0xbf90_7b98, 0x8ab1_a79e, 0x85cb_1f5e, 0x1149_6016, 0xcbef_fe78]
         );
+    }
+
+    /// The 0.753.0.7530000 client's values: A & 0xc != 0, so packet 144
+    /// ends with five words, and its ticket packet matches the vectors made
+    /// from the client's own checksum.
+    #[test]
+    fn login_values_match_the_0_753_client() {
+        let build = build("0.753.0.7530000");
+        let keys = &build.login;
+        assert_eq!(
+            build_identifier(keys),
+            "2bf4f67128a9a7ceb93a6ab43902d98f2afb425d!ed8ecdb888b53e898d959deece3cddab."
+        );
+        assert_eq!(
+            protocol_sync_words(keys),
+            vec![0xce8d_88ed, 0x3c95_b58e, 0xdd9d_3ecd, 0xfeb1_27e2, 0x3b68_0a03]
+        );
+        let fixture = extracted().pop().unwrap();
+        assert_eq!(fixture["version"], build.version);
+        let ticket = &fixture["ticket_packet"];
+        for pair in ticket["checksum_vectors"].as_array().unwrap() {
+            assert_eq!(ticket_checksum(word(&pair[0]), keys), word(&pair[1]));
+        }
+        assert_eq!(
+            ticket_packet(&ticket["join"], build).unwrap(),
+            unhex(ticket["packet_hex"].as_str().unwrap())
+        );
+    }
+
+    /// One login takes every build value from one build: its User-Agent in
+    /// packet 144, its words, identifier, checksum and packet-146 constant,
+    /// and nothing of any other baked build's (where the two differ).
+    #[test]
+    fn a_login_never_mixes_two_builds_values() {
+        let vector = fixture();
+        let join = &vector["protocol_sync"]["input_join"];
+        let ticket = &vector["protocol_sync"]["join_ticket"];
+        let issued = &vector["ticket"]["join"];
+        let contains = |haystack: &[u8], needle: &[u8]| haystack.windows(needle.len()).any(|w| w == needle);
+        let tail = |keys: &LoginKeys| -> Vec<u8> {
+            protocol_sync_words(keys).iter().flat_map(|w| w.to_le_bytes()).collect()
+        };
+        let builds = crate::client_version::roblox_builds::BUILDS;
+        for build in builds {
+            let sync = protocol_sync(join, Some(ticket), Some((13, 14)), build).unwrap();
+            let login = ticket_packet(issued, build).unwrap();
+            let agent = crate::client_version::app_user_agent(build.version);
+            assert!(contains(&sync, agent.as_bytes()), "{}", build.version);
+            assert!(sync.ends_with(&tail(&build.login)), "{}", build.version);
+            assert!(contains(&login, build_identifier(&build.login).as_bytes()));
+            for other in builds.iter().filter(|other| other.version != build.version) {
+                assert!(!contains(&sync, crate::client_version::app_user_agent(other.version).as_bytes()));
+                if other.login != build.login {
+                    assert!(!sync.ends_with(&tail(&other.login)), "{} vs {}", build.version, other.version);
+                    assert!(!contains(&login, build_identifier(&other.login).as_bytes()));
+                    assert_ne!(ticket_packet(issued, other).unwrap(), login);
+                    assert_ne!(verification_constant(&other.login), verification_constant(&build.login));
+                }
+            }
+        }
+        // Packet 144 for 0.753 is the 0.751.0.7511605 packet with that
+        // build's User-Agent (the same length) and its five closing words.
+        let old = unhex(vector["protocol_sync"]["packet_hex"].as_str().unwrap());
+        let (from, to) = (REAL_CLIENT_AGENT.as_bytes(), crate::client_version::app_user_agent("0.753.0.7530000"));
+        let at = old.windows(from.len()).position(|w| w == from).unwrap();
+        let mut expected = old[..old.len() - 24].to_vec();
+        expected[at..at + from.len()].copy_from_slice(to.as_bytes());
+        expected.extend(tail(&build("0.753.0.7530000").login));
+        assert_eq!(protocol_sync(join, Some(ticket), Some((13, 14)), build("0.753.0.7530000")).unwrap(), expected);
     }
 
     #[test]
@@ -822,13 +925,14 @@ mod tests {
         assert_eq!(compact["CreatorType"], 1);
         assert_eq!(compact["CreatorId"], 9000000001_u64);
         assert_eq!(compact["PlaceVersion"], 823);
+        let real = build("0.751.0.7511605");
         assert_eq!(
-            protocol_sync(&join, None, Some((13, 14)), REAL_CLIENT_AGENT).unwrap(),
-            protocol_sync(&compact, None, Some((13, 14)), REAL_CLIENT_AGENT).unwrap()
+            protocol_sync(&join, None, Some((13, 14)), real).unwrap(),
+            protocol_sync(&compact, None, Some((13, 14)), real).unwrap()
         );
         assert_eq!(
-            ticket_packet(&join).unwrap(),
-            ticket_packet(&compact).unwrap()
+            ticket_packet(&join, real).unwrap(),
+            ticket_packet(&compact, real).unwrap()
         );
         assert!(compact.get("NetStackTokenValue").is_none());
         assert!(compact.get("ExtraLargeUnrelatedObject").is_none());
@@ -887,17 +991,19 @@ mod tests {
         let vector = fixture();
         let join = &vector["protocol_sync"]["input_join"];
         let ticket = &vector["protocol_sync"]["join_ticket"];
-        let packet = protocol_sync(join, Some(ticket), Some((13, 14)), REAL_CLIENT_AGENT).unwrap();
+        // The 0.751.0.7511605 client's packet, byte for byte.
+        let real = build("0.751.0.7511605");
+        let packet = protocol_sync(join, Some(ticket), Some((13, 14)), real).unwrap();
         assert_eq!(
             packet,
             unhex(vector["protocol_sync"]["packet_hex"].as_str().unwrap())
         );
         assert_eq!(&packet[..10], &[0x90, 1, 36, 0, 0, 0, 13, 14, 0, 0]);
-        let default = protocol_sync(&json!({"UserId":123}), None, None, REAL_CLIENT_AGENT).unwrap();
+        let default = protocol_sync(&json!({"UserId":123}), None, None, real).unwrap();
         assert_eq!(&default[..8], &[0x90, 1, 36, 0, 0, 0, 0, 0]);
-        assert!(protocol_sync(&json!({}), None, None, REAL_CLIENT_AGENT).is_ok());
+        assert!(protocol_sync(&json!({}), None, None, real).is_ok());
         for range in [(6, 9), (7, 7), (9, 13), (14, 13)] {
-            assert!(protocol_sync(join, None, Some(range), REAL_CLIENT_AGENT).is_err());
+            assert!(protocol_sync(join, None, Some(range), real).is_err());
         }
         let fields = player_join_info(join, Some(ticket), REAL_CLIENT_AGENT).unwrap();
         let find = |key: &str| {
@@ -922,21 +1028,23 @@ mod tests {
         let vector = fixture();
         let ticket = &vector["ticket"];
         assert_eq!(ticket_hash(b"", 0), 0x02cc_5d05);
+        // The 0.751 builds' packet, byte for byte.
+        let build = build("0.751.0.7511608");
         for pair in ticket["checksum_vectors"].as_array().unwrap() {
             assert_eq!(
-                ticket_checksum(pair[0].as_u64().unwrap() as u32),
+                ticket_checksum(pair[0].as_u64().unwrap() as u32, &build.login),
                 pair[1].as_u64().unwrap() as u32
             );
         }
         assert_eq!(
-            build_identifier(),
+            build_identifier(&build.login),
             ticket["build_identifier"].as_str().unwrap()
         );
         assert_eq!(
-            ticket_packet(&ticket["join"]).unwrap(),
+            ticket_packet(&ticket["join"], build).unwrap(),
             unhex(ticket["packet_hex"].as_str().unwrap())
         );
-        assert!(ticket_packet(&json!({"UserId":1,"ClientTicket":"t"})).is_err());
+        assert!(ticket_packet(&json!({"UserId":1,"ClientTicket":"t"}), build).is_err());
         assert_eq!(
             server_id_packet(),
             unhex(vector["server_id"]["packet_hex"].as_str().unwrap())

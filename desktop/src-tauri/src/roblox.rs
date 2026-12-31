@@ -85,9 +85,11 @@ impl VersionCache {
     }
 }
 
-/// The best-known version without waiting: the last one read, else the fallback.
+/// The version presented without waiting: from the last one read, else the
+/// fallback; always a build baked into this Rove (`presented_version`), the
+/// same the session worker presents and logs in as.
 fn known_version() -> String {
-    VERSION.known()
+    roblox_user_agent::presented_version(Some(&VERSION.known())).to_owned()
 }
 
 pub struct Rbx {
@@ -760,10 +762,12 @@ impl Rbx {
     }
 
     /// The User-Agent of every request this sends to Roblox: the real
-    /// client's, with Roblox's live version (read first when it isn't known
-    /// or has gone stale, like the session worker's).
+    /// client's, with the version presented for Roblox's live one (read first
+    /// when it isn't known or has gone stale, like the session worker's): that
+    /// version when its build is baked into Rove, else the newest baked one.
     async fn user_agent(&self) -> String {
-        roblox_user_agent::app_user_agent(&self.live_version().await)
+        let live = self.live_version().await;
+        roblox_user_agent::app_user_agent(roblox_user_agent::presented_version(Some(&live)))
     }
 
     async fn live_version(&self) -> String {
@@ -771,12 +775,13 @@ impl Rbx {
     }
 
     /// clientsettings' live version, straight from Roblox. This request names
-    /// the fallback version: asking for the current one would read it again.
+    /// the build presented so far: asking for the current one would read it
+    /// again.
     async fn read_version(&self, url: &str) -> Option<String> {
         let reply = self
             .http
             .get(url)
-            .header(reqwest::header::USER_AGENT, roblox_user_agent::app_user_agent(roblox_user_agent::FALLBACK_VERSION))
+            .header(reqwest::header::USER_AGENT, roblox_user_agent::app_user_agent(&known_version()))
             .timeout(roblox_user_agent::VERSION_TIMEOUT)
             .send()
             .await
@@ -1828,10 +1833,10 @@ mod tests {
         );
     }
 
-    /// The version read itself names the fallback version (asking for the
-    /// current one would read it again), and takes only a version.
+    /// The version read itself names the build presented so far (asking for
+    /// the current one would read it again), and takes only a version.
     #[tokio::test]
-    async fn the_version_read_sends_the_real_client_user_agent_with_the_fallback() {
+    async fn the_version_read_sends_the_real_client_user_agent_of_the_presented_build() {
         let rbx = Rbx::new();
         let (port, read) = serve_one(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 76\r\nConnection: close\r\n\r\n{\"version\":\"0.752.0.7520001\",\"clientVersionUpload\":\"version-00000000000000\"}",
@@ -1840,10 +1845,10 @@ mod tests {
         assert_eq!(rbx.read_version(&url).await.as_deref(), Some("0.752.0.7520001"));
         let head = read.join().unwrap();
         assert_eq!(head[0], "GET /v2/client-version/MacPlayer HTTP/1.1");
-        assert!(
-            head.contains(&"user-agent: Roblox/DarwinRobloxApp/0.751.0.7511608 (GlobalDist; RobloxDirectDownload)".to_owned()),
-            "{head:?}"
-        );
+        let agents: Vec<String> = roblox_user_agent::roblox_builds::baked_versions()
+            .map(|version| format!("user-agent: {}", roblox_user_agent::app_user_agent(version)))
+            .collect();
+        assert!(head.iter().any(|line| agents.contains(line)), "{head:?}");
         assert_eq!(roblox_user_agent::VERSION_URL, "https://clientsettings.roblox.com/v2/client-version/MacPlayer");
         let (port, read) = serve_one("HTTP/1.1 200 OK\r\nContent-Length: 19\r\nConnection: close\r\n\r\n{\"version\":\"0.752\"}");
         assert_eq!(rbx.read_version(&format!("http://127.0.0.1:{port}/")).await, None);
