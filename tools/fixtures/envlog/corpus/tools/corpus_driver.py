@@ -273,6 +273,9 @@ def run_envlog(entry, name, source, args, outdir):
             "allow_network": False, "fake_http": fake_http(entry),
             "max_seconds": seconds, "idle_seconds": entry["idle_seconds"], "detail": entry["detail"],
         }
+        # ROVE_CORPUS_TRACE=off|normal|deep: the data trace option for every script (envtoggle).
+        if os.environ.get("ROVE_CORPUS_TRACE"):
+            envlog["trace"] = os.environ["ROVE_CORPUS_TRACE"]
         w.send({"op": "execute", "source": source, "envlog": envlog})
         is_ev = lambda m: m.get("kind") == "live_event" and m.get("event") == "envlog" \
             and (m.get("data") or {}).get("run") == run_id

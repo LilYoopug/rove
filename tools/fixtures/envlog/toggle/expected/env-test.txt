@@ -1,0 +1,80 @@
+Rove env log: test.lua (1762 B, sha256 30ecbbd4c0c9)
+76 events, 2 threads, # s, ended: stopped
+Flags: env x1
+
+#1          # ms  t1   L2         read print = builtin print
+#2          # ms  t1   L2         call print("[ENV TEST] Starting")
+#3          # ms  t1   L5         read getfenv = builtin getfenv
+#4          # ms  t1   L5         call getfenv() -> table (0 entries)
+#5          # ms  t1   L6         set getfenv()["ENV_LOGGER_TEST"] = "Hello World"  {env}
+#6          # ms  t1   L7         read print = builtin print
+#7          # ms  t1   L7         read getfenv()["ENV_LOGGER_TEST"] = "Hello World"
+#8          # ms  t1   L7         call print("Hello World")
+#9          # ms  t1   L10        read math.sqrt = builtin math.sqrt
+#10         # ms  t1   L11        read string.upper = builtin string.upper
+#11         # ms  t1   L14        read table.insert = builtin table.insert
+#12         # ms  t1   L15        read print = builtin print
+#13         # ms  t1   L15        call print(12, "ENV LOGGER", 40)
+#14         # ms  t1   L18        read game = game (DataModel)
+#15         # ms  t1   L18        call game (DataModel):GetService("Players") -> Players (Players)
+#16         # ms  t1   L19        read game = game (DataModel)
+#17         # ms  t1   L19        call game (DataModel):GetService("Workspace") -> Workspace (Workspace)
+#18         # ms  t1   L20        read game = game (DataModel)
+#19         # ms  t1   L20        call game (DataModel):GetService("RunService") -> Run Service (RunService)
+#20         # ms  t1   L22        read print = builtin print
+#21         # ms  t1   L22        read Players (Players).Name = "Players"
+#22         # ms  t1   L22        call print("Players")
+#23         # ms  t1   L23        read print = builtin print
+#24         # ms  t1   L23        read Workspace (Workspace).Name = "Workspace"
+#25         # ms  t1   L23        call print("Workspace")
+#26         # ms  t1   L24        read print = builtin print
+#27         # ms  t1   L24        call Run Service (RunService):IsClient() -> true
+#28         # ms  t1   L24        call print(true)
+#29         # ms  t1   L27        read Instance.new = builtin Instance.new
+#30         # ms  t1   L27        call Instance.new("Part") -> Workspace.EnvLoggerTest (Part)
+#31         # ms  t1   L28        set Workspace.EnvLoggerTest (Part).Name = "EnvLoggerTest"
+#32         # ms  t1   L29        read Vector3.new = builtin Vector3.new
+#33         # ms  t1   L29        set Workspace.EnvLoggerTest (Part).Size = Vector3(4, 4, 4)
+#34         # ms  t1   L30        read Vector3.new = builtin Vector3.new
+#35         # ms  t1   L30        set Workspace.EnvLoggerTest (Part).Position = Vector3(0, 10, 0)
+#36         # ms  t1   L31        set Workspace.EnvLoggerTest (Part).Anchored = true
+#37         # ms  t1   L32        set Workspace.EnvLoggerTest (Part).Transparency = 0.5
+#38         # ms  t1   L33        set Workspace.EnvLoggerTest (Part).Parent = Workspace (Workspace)
+#39         # ms  t1   L36        read print = builtin print
+#40         # ms  t1   L36        read Workspace.EnvLoggerTest (Part).Name = "EnvLoggerTest"
+#41         # ms  t1   L36        call print("EnvLoggerTest")
+#42         # ms  t1   L37        read print = builtin print
+#43         # ms  t1   L37        read Workspace.EnvLoggerTest (Part).Position = Vector3(0, 10, 0)
+#44         # ms  t1   L37        call print(Vector3(0, 10, 0))
+#45         # ms  t1   L38        read print = builtin print
+#46         # ms  t1   L38        read Workspace.EnvLoggerTest (Part).Parent = Workspace (Workspace)
+#47         # ms  t1   L38        call print(Workspace (Workspace))
+#48         # ms  t1   L41        read setmetatable = builtin setmetatable
+#49         # ms  t1   L41        call setmetatable(table (0 entries), table (3 entries)) -> table (1 entry)
+#50         # ms  t1   L58        read print = builtin print
+#51         # ms  t1   L58        read table (1 entry).UnknownKey = "TestValue"
+#52         # ms  t1   L43        read print = builtin print
+#53         # ms  t1   L43        call print("__index:", "UnknownKey")
+#54         # ms  t1   L58        call print("TestValue")
+#55         # ms  t1   L59        set table (1 entry).TestKey = 123
+#56         # ms  t1   L48        read print = builtin print
+#57         # ms  t1   L48        call print("__newindex:", "TestKey", 123)
+#58         # ms  t1   L49        read rawset = builtin rawset
+#59         # ms  t1   L49        call rawset(table (0 entries), "TestKey", 123)
+#60         # ms  t1   L60        call value #16("TestArgument")
+#61         # ms  t1   L53        read print = builtin print
+#62         # ms  t1   L53        call print("__call:", "TestArgument")
+#63         # ms  t1   L63        read pcall = builtin pcall
+#64         # ms  t1   L63        call pcall(script function, line 63) -> false, "LocalScript:64: Intentional test error"
+#65         # ms  t1   L64        read error = builtin error
+#66         # ms  t1   L64        call error("Intentional test error")  !! errored: error
+#67         # ms  t1   L67        read print = builtin print
+#68         # ms  t1   L67        call print(false, "LocalScript:64: Intentional test error")
+#69         # ms  t1   L70        read task.spawn = builtin task.spawn
+#70         # ms  t2   L71        read print = builtin print
+#71         # ms  t2   L71        call print("Spawned task")
+#72         # ms  t2   -          thread finished
+#73         # ms  t1   L70        call task.spawn(script function, line 70)
+#74         # ms  t1   L70        task.spawn thread 2: script function, line 70
+#75         # ms  t1   L74        read task.wait = builtin task.wait
+#76         # ms  t1   L74        call task.wait(0.1)  (still running when the log ended (stopped))

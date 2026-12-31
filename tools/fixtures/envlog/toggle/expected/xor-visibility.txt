@@ -1,0 +1,17 @@
+Rove env log: test.lua (878 B, sha256 5ba038dda14f)
+14 events, 1 thread, # s, ended: stopped
+
+#1           # ms  t1   L17        read table.concat = builtin table.concat
+#2           # ms  t1   L24        read string.format = builtin string.format
+#3           # ms  t1   L27        read table.concat = builtin table.concat
+#4           # ms  t1   L34        read print = builtin print
+#5           # ms  t1   L34        call print("Original:", "hi")
+#6           # ms  t1   L35        read print = builtin print
+#7           # ms  t1   L35        call print("Key:", "rove")
+#8           # ms  t1   L36        read print = builtin print
+#9           # ms  t1   L36        call print("Encrypted:", "1a06")
+#10          # ms  t1   L37        read print = builtin print
+#11          # ms  t1   L37        call print("Decrypted:", "hi")
+#12          # ms  t1   L38        read print = builtin print
+#13          # ms  t1   L38        call print("Success:", true)
+#14          # ms  t1   -          thread finished

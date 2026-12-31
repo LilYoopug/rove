@@ -46,6 +46,9 @@ pub struct LuaOptions {
     pub executor_names: Vec<String>,
     /// Line 2 `do return end -- Rove: this file is a log; delete this line to run it`.
     pub guard: bool,
+    /// The data trace and the crypto section (envcrypto), when the log has
+    /// them; false = the .lua of before envcrypto (the page's "Data trace: off").
+    pub data_trace: bool,
 }
 
 impl Default for LuaOptions {
@@ -57,6 +60,7 @@ impl Default for LuaOptions {
             date_utc: String::new(),
             executor_names: Vec::new(),
             guard: true,
+            data_trace: true,
         }
     }
 }
@@ -146,7 +150,7 @@ fn render_pass(log: &EnvLog, opts: &LuaOptions, an: &analyze::Analysis, force_r:
     r.render_head();
     fold_block_runs(&mut r.out);
     let body_cut = r.out.cut_at;
-    if let Some(c) = log.crypto.as_deref() {
+    if let Some(c) = log.crypto.as_deref().filter(|_| opts.data_trace) {
         trace::inline(&mut r.out, log, c);
     }
     // The .lua's own cut is where the body stopped: said there, before the
@@ -191,7 +195,7 @@ fn render_pass(log: &EnvLog, opts: &LuaOptions, an: &analyze::Analysis, force_r:
         }
     }
     let cut_at = body_cut;
-    if let Some(c) = log.crypto.as_deref() {
+    if let Some(c) = log.crypto.as_deref().filter(|_| opts.data_trace) {
         r.blank_line();
         for line in trace::section(c) {
             r.comment_line(&line);

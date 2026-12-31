@@ -124,6 +124,11 @@ fn line(out: &mut String, e: &Event) {
 }
 
 pub fn render(log: &EnvLog) -> String {
+    render_with(log, true)
+}
+
+/// `data_trace` false: the text of before envcrypto (no data trace, no crypto section).
+pub fn render_with(log: &EnvLog, data_trace: bool) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "Rove env log: {} ({} B, sha256 {})", log.script.name, log.script.size, &log.script.sha256[..log.script.sha256.len().min(12)]);
     let state = match &log.state {
@@ -173,7 +178,7 @@ pub fn render(log: &EnvLog) -> String {
             }
         }
     }
-    if let Some(c) = log.crypto.as_deref() {
+    if let Some(c) = log.crypto.as_deref().filter(|_| data_trace) {
         crypto_text(&mut out, c);
     }
     out

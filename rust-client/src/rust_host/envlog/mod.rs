@@ -23,6 +23,8 @@ mod tests;
 mod identity_tests;
 #[cfg(test)]
 mod crypto_tests;
+#[cfg(test)]
+mod toggle_tests;
 
 use crate::envlog::{builder::EnvLogBuilder, model::*, redact::SecretMatcher};
 use mlua::{Function, Lua, Table, Thread, Value};
@@ -109,7 +111,7 @@ pub struct Options {
     pub caps: Caps,
     /// The real-network guard of a sandbox run with `allow_network`.
     pub net: NetCaps,
-    /// The data trace (crypto.rs): "normal" or "deep".
+    /// The data trace (crypto.rs): "normal", "deep" or "off" (none).
     pub trace: String,
     /// Library functions only counted / always traced in full.
     pub quiet: Vec<String>,
@@ -201,6 +203,8 @@ pub(crate) struct Finished {
     /// The rendered .lua, made once on first request (a finished log does
     /// not change; chunked reads and the line map come from one render).
     pub lua: Option<std::rc::Rc<crate::envlog::LuaOutput>>,
+    /// The same without the data trace (the page's "Data trace: off" view).
+    pub lua_plain: Option<std::rc::Rc<crate::envlog::LuaOutput>>,
     pub json: Option<std::rc::Rc<String>>,
 }
 
@@ -392,8 +396,12 @@ fn client_place(lua: &Lua) -> (Option<i64>, Option<String>) {
     (place_id, job_prefix)
 }
 
-fn start_inner(lua: &Lua, function: &Function, env: &Table, source: &str, opts: Options) -> Result<(), String> {
+fn start_inner(lua: &Lua, function: &Function, env: &Table, source: &str, mut opts: Options) -> Result<(), String> {
     let e = |e: mlua::Error| e.to_string();
+    // The data trace: "off", "normal" (default) or "deep"; anything else is "normal".
+    if !matches!(opts.trace.as_str(), "off" | "normal" | "deep") {
+        opts.trace = "normal".into();
+    }
     // The prelude's keys (Execute's prelude, instances.rs), set as it does:
     // in getgenv(), falling back to _G, before the run starts.
     // (The genv the VM was built with: no Luau call a script could hook.)
@@ -1038,7 +1046,7 @@ pub(crate) fn stop(lua: &Lua, reason: &str) -> Option<String> {
         while f.len() >= MAX_FINISHED {
             f.pop_front();
         }
-        f.push_back(Finished { log, ended: Instant::now(), lua: None, json: None });
+        f.push_back(Finished { log, ended: Instant::now(), lua: None, lua_plain: None, json: None });
     });
     Some(id)
 }
@@ -1611,17 +1619,23 @@ fn find_log<R>(id: &str, f: impl FnOnce(&EnvLog, Option<&EnvLogBuilder>) -> R) -
     })
 }
 
-fn lua_options() -> crate::envlog::LuaOptions {
-    crate::envlog::LuaOptions { executor_names: EXECUTOR_NAMES.with(|e| e.borrow().clone()), ..Default::default() }
+fn lua_options(data_trace: bool) -> crate::envlog::LuaOptions {
+    crate::envlog::LuaOptions { executor_names: EXECUTOR_NAMES.with(|e| e.borrow().clone()), data_trace, ..Default::default() }
+}
+
+/// A read's view option: `trace: "off"` leaves the data trace and the
+/// crypto section out of the .lua / .txt (the log keeps them).
+fn view_trace(args: &Json) -> bool {
+    args.get("trace").and_then(Json::as_str) != Some("off")
 }
 
 /// The run's .lua: rendered from the live snapshot while it runs (a
-/// preview), once and kept for a finished run.
-fn lua_output(id: &str) -> Option<std::rc::Rc<crate::envlog::LuaOutput>> {
+/// preview), once per view and kept for a finished run.
+fn lua_output(id: &str, data_trace: bool) -> Option<std::rc::Rc<crate::envlog::LuaOutput>> {
     let live = RUN.with(|r| {
         let r = r.try_borrow().ok()?;
         let run = r.as_ref().filter(|run| run.opts.run == id)?;
-        Some(std::rc::Rc::new(crate::envlog::render(run.builder.snapshot(), &lua_options())))
+        Some(std::rc::Rc::new(crate::envlog::render(run.builder.snapshot(), &lua_options(data_trace))))
     });
     if live.is_some() {
         return live;
@@ -1629,10 +1643,13 @@ fn lua_output(id: &str) -> Option<std::rc::Rc<crate::envlog::LuaOutput>> {
     FINISHED.with(|fin| {
         let mut fin = fin.borrow_mut();
         let x = fin.iter_mut().find(|x| x.log.run == id)?;
-        if x.lua.is_none() {
-            x.lua = Some(std::rc::Rc::new(crate::envlog::render(&x.log, &lua_options())));
+        // A log with no data trace renders the same either way.
+        let plain = !data_trace && x.log.crypto.is_some();
+        let slot = if plain { &mut x.lua_plain } else { &mut x.lua };
+        if slot.is_none() {
+            *slot = Some(std::rc::Rc::new(crate::envlog::render(&x.log, &lua_options(!plain))));
         }
-        x.lua.clone()
+        slot.clone()
     })
 }
 
@@ -1703,7 +1720,10 @@ pub(crate) fn live_request(lua: &Lua, verb: &str, args: &Json) -> Result<Json, S
             })
             .ok_or_else(missing)
         }
-        "summary" => find_log(run, |log, _| summary(log)).ok_or_else(missing),
+        "summary" => {
+            let data_trace = view_trace(args);
+            find_log(run, |log, _| if data_trace { summary(log) } else { summary_base(log) }).ok_or_else(missing)
+        }
         "get" => {
             let seq = args.get("seq").and_then(Json::as_u64).unwrap_or(0);
             find_log(run, |log, _| {
@@ -1714,7 +1734,7 @@ pub(crate) fn live_request(lua: &Lua, verb: &str, args: &Json) -> Result<Json, S
         }
         "lua" => {
             let offset = args.get("offset").and_then(Json::as_u64).unwrap_or(0) as usize;
-            let out = lua_output(run).ok_or_else(missing)?;
+            let out = lua_output(run, view_trace(args)).ok_or_else(missing)?;
             let mut reply = chunked(&out.text, offset);
             reply["cut_at_seq"] = json!(out.cut_at_seq);
             if offset == 0 {
@@ -1741,7 +1761,8 @@ pub(crate) fn live_request(lua: &Lua, verb: &str, args: &Json) -> Result<Json, S
                 }
                 return Ok(json!({"enc":"zstd+b64","data":base64::engine::general_purpose::STANDARD.encode(compressed),"bytes":end - start,"offset":start,"complete":complete,"total_bytes":text.len()}));
             }
-            find_log(run, |log, _| chunked(&crate::envlog::text_out::render(log), offset))
+            let data_trace = view_trace(args);
+            find_log(run, |log, _| chunked(&crate::envlog::text_out::render_with(log, data_trace), offset))
             .ok_or_else(missing)
         }
         "stop" => {

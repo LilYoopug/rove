@@ -3,9 +3,11 @@
 //! drains its rows at each flush and builds the [`CryptoLog`] at the end of
 //! the run (`envlog::crypto` names the algorithms).
 //!
-//! Options (the `envlog` start object): `trace` = `"normal"` (default) or
-//! `"deep"` (bigger budgets, every quiet builtin traced too), `quiet` = names
-//! only counted, `loud` = names always traced.
+//! Options (the `envlog` start object): `trace` = `"normal"` (default),
+//! `"deep"` (bigger budgets, every quiet builtin traced too) or `"off"` (no
+//! data trace at all: no tap, light builtins counted as quiet calls again,
+//! no crypto section, the log of before envcrypto), `quiet` = names only
+//! counted, `loud` = names always traced.
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_int, CStr, CString};
@@ -248,6 +250,9 @@ fn light_default(name: &str) -> bool {
 
 /// Whether the library function `name` is a light call of the data trace.
 pub(crate) fn is_light(name: &str, opts: &Options) -> bool {
+    if trace_off(opts) {
+        return false;
+    }
     if opts.quiet.iter().any(|q| q == name) {
         return false;
     }
@@ -257,8 +262,19 @@ pub(crate) fn is_light(name: &str, opts: &Options) -> bool {
     light_default(name) || (opts.trace == "deep" && !name.contains("Instance"))
 }
 
+/// `trace: "off"`: the run has no data trace (no tap is made).
+pub(crate) fn trace_off(opts: &Options) -> bool {
+    opts.trace == "off"
+}
+
 /// The run starts: the tap is configured before any proto is marked.
 pub(crate) fn start(lua: &Lua, opts: &Options) {
+    if trace_off(opts) {
+        // No tap: the VM takes none of the data-trace paths (all gated on
+        // `E->tap`), drain/finish find no state and no report is made.
+        STATE.with(|s| *s.borrow_mut() = None);
+        return;
+    }
     let deep = opts.trace == "deep";
     let cfg = if deep {
         TapCfg { light_site: 256, light_total: 60_000, fn_site: 256, fn_total: 40_000, write_site: 64, write_total: 20_000, snap_elems: 256, buf_head: 1024, writes: 1, deep: 1, pad: [0; 6] }
