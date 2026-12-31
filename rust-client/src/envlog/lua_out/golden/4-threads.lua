@@ -3,6 +3,7 @@ do return end -- Rove: this file is a log; delete this line to run it
 -- Script threads.lua: 2.0 KB, sha256 ab12cd34ef56. 18 events, 6 threads, 3.2 s, ended: script finished.
 -- Flags: none
 -- Read it top to bottom: each statement is something the script did, in order. "L12" is the line in the script, "!!" marks what to check, and remote code and bodies show as size + sha256.
+-- Replaying it (delete the guard line) makes the logged calls again, in this order. It cannot reproduce what the log did not see: work inside functions that made no logged call, values computed between calls, and remote or obfuscated code (only its size and sha256); a function's body shows its logged runs where it was handed over.
 
 local heartbeatConn = game:GetService("RunService").Heartbeat:Connect(function(dt) -- L4
 	-- L6 reads Workspace.CurrentCamera.CFrame --> CFrame(0, 10, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1)

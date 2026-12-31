@@ -450,6 +450,12 @@ pub fn digit_run(s: &str) -> Option<(&str, i64, &str)> {
 /// of plain string literals that hold one run of them: the values a loop
 /// can count with.
 fn slots_of(code: &str) -> Vec<Slot> {
+    slots_in(code, false)
+}
+
+/// `slots_of`; `whole`: comments too, and a string's last run of digits
+/// when it has several ("LocalScript:3: 12"), for whole blocks of lines.
+fn slots_in(code: &str, whole: bool) -> Vec<Slot> {
     let b = code.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -460,6 +466,9 @@ fn slots_of(code: &str) -> Vec<Slot> {
             i += 1;
             let mut plain = true;
             while i < b.len() && b[i] != c {
+                if whole && b[i] == b'\n' {
+                    break;
+                }
                 if b[i] == b'\\' {
                     plain = false;
                     i += 2;
@@ -467,11 +476,17 @@ fn slots_of(code: &str) -> Vec<Slot> {
                     i += 1;
                 }
             }
+            if whole && i < b.len() && b[i] == b'\n' {
+                // An apostrophe in a comment: no string.
+                i = open + 1;
+                continue;
+            }
             let close = i;
             i += 1;
             if plain && close < b.len() {
                 let body = &code[open + 1..close];
-                if let Some((pre, v, _)) = digit_run(body) {
+                let run = if whole { last_digit_run(body) } else { digit_run(body) };
+                if let Some((pre, v, _)) = run {
                     let start = open + 1 + pre.len();
                     let len = v.to_string().len();
                     out.push(Slot { range: start..start + len, v, in_str: Some((open, close)) });
@@ -490,7 +505,12 @@ fn slots_of(code: &str) -> Vec<Slot> {
                 i += 1;
             }
         } else if c == b'-' && i + 1 < b.len() && b[i + 1] == b'-' {
-            break;
+            if !whole {
+                break;
+            }
+            i += 2;
+        } else if c == b'\n' {
+            i += 1;
         } else if c.is_ascii_alphabetic() || c == b'_' {
             while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
                 i += 1;
@@ -510,6 +530,210 @@ fn slots_of(code: &str) -> Vec<Slot> {
         }
     }
     out
+}
+
+/// The last run of digits of a string (no leading zero, under 10^14):
+/// (text before, its value, text after).
+fn last_digit_run(s: &str) -> Option<(&str, i64, &str)> {
+    let b = s.as_bytes();
+    let end = b.iter().rposition(u8::is_ascii_digit)? + 1;
+    let start = b[..end].iter().rposition(|c| !c.is_ascii_digit()).map_or(0, |p| p + 1);
+    if (b[start] == b'0' && end - start > 1) || end - start > 14 {
+        return None;
+    }
+    Some((&s[..start], s[start..end].parse().ok()?, &s[end..]))
+}
+
+/// One line of the .lua for `fold_blocks`: its text, the seqs the line map
+/// gives it, and the top-level ranges that start / end on it.
+#[derive(Clone, Debug)]
+pub struct Line {
+    pub text: String,
+    pub seqs: Vec<u64>,
+    pub starts: Vec<u64>,
+    pub ends: Vec<u64>,
+}
+
+fn indent_of(t: &str) -> usize {
+    t.bytes().take_while(|b| *b == b'\t').count()
+}
+
+/// A statement's lines: the head, then deeper ones and the `end…` lines
+/// at its own depth that close its bodies.
+fn statements(lines: &[Line], depth: usize) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let start = i;
+        i += 1;
+        while i < lines.len() {
+            let t = &lines[i].text;
+            let d = indent_of(t);
+            if d > depth || (d == depth && t[d..].starts_with("end") && !t[d..].starts_with("end_") && !t[d..].as_bytes().get(3).is_some_and(|c| c.is_ascii_alphanumeric())) {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        out.push(start..i);
+    }
+    out
+}
+
+/// The same block of lines (a pcall with a body, a callback) over and over
+/// with only its numbers counting (`error(2)`, `error(4)`, ...): one `for`
+/// loop around its first turn, its numbers written as the counter.
+/// Whole statements of two or more lines, MIN_BLOCK_TURNS turns or more;
+/// inner blocks fold first.
+pub fn fold_blocks(lines: Vec<Line>, depth: usize) -> Vec<Line> {
+    if lines.len() < 2 * MIN_BLOCK_TURNS || depth > 64 {
+        return lines;
+    }
+    let ranges = statements(&lines, depth);
+    // Inner blocks first: each statement's deeper lines.
+    let mut stmts: Vec<Vec<Line>> = Vec::with_capacity(ranges.len());
+    for r in ranges {
+        let st = &lines[r];
+        if st.len() < 2 * MIN_BLOCK_TURNS + 1 {
+            stmts.push(st.to_vec());
+            continue;
+        }
+        let mut v: Vec<Line> = Vec::with_capacity(st.len());
+        let mut k = 0;
+        while k < st.len() {
+            if indent_of(&st[k].text) > depth {
+                let from = k;
+                while k < st.len() && indent_of(&st[k].text) > depth {
+                    k += 1;
+                }
+                v.extend(fold_blocks(st[from..k].to_vec(), depth + 1));
+            } else {
+                v.push(st[k].clone());
+                k += 1;
+            }
+        }
+        stmts.push(v);
+    }
+    let tmpls: Vec<Option<Tmpl>> = stmts
+        .iter()
+        .map(|st| {
+            (st.len() >= 2).then(|| {
+                let text = st.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
+                block_tmpl(text)
+            })
+        })
+        .collect();
+    let mut out: Vec<Line> = Vec::with_capacity(lines.len());
+    let mut i = 0;
+    while i < stmts.len() {
+        // The longest run from i whose turns step by one fixed amount.
+        let mut n = 1;
+        let mut moving: Option<(Vec<bool>, Vec<i64>)> = None;
+        if let Some(a) = &tmpls[i] {
+            while i + n < stmts.len() {
+                let Some(b) = &tmpls[i + n] else { break };
+                let prev = tmpls[i + n - 1].as_ref().unwrap();
+                let Some(d) = block_diff(prev, b) else { break };
+                match &moving {
+                    None => moving = Some((d.iter().map(|x| *x != 0).collect(), d)),
+                    Some((_, d0)) if *d0 == d => {}
+                    _ => break,
+                }
+                n += 1;
+            }
+            let _ = a;
+        }
+        let step = moving.as_ref().and_then(|(m, d)| d.iter().zip(m).find(|(_, m)| **m).map(|(x, _)| *x)).unwrap_or(0);
+        let one_step = moving.as_ref().is_some_and(|(m, d)| d.iter().zip(m).all(|(x, m)| !*m || *x == step));
+        if n < MIN_BLOCK_TURNS || !one_step {
+            out.extend(stmts[i].drain(..));
+            i += 1;
+            continue;
+        }
+        let (mask, _) = moving.unwrap();
+        let t = tmpls[i].as_ref().unwrap();
+        let text = &t.item.code;
+        let var = if step == 0 { "_" } else { ["i", "_i", "_turn", "_n"].into_iter().find(|v| !has_name(text, v)).unwrap_or("_n") };
+        let base = t.slots.iter().zip(&mask).find(|(_, m)| **m).map(|(s, _)| s.v).unwrap_or(1);
+        let header = if step == 0 {
+            format!("for _ = 1, {n} do -- x{n}")
+        } else {
+            let last = base + step * (n as i64 - 1);
+            let range = if step == 1 { format!("{base}, {last}") } else { format!("{base}, {last}, {step}") };
+            format!("for {var} = {range} do -- x{n}, the same block each time with {var} counting")
+        };
+        let ind = "\t".repeat(depth);
+        let first = &stmts[i];
+        let code = if step == 0 { text.clone() } else { counted_code(t, &mask, var, base) };
+        // Ranges and line seqs: the loop is the first turn's statement (a
+        // top-level range starts at its header and ends at its `end`).
+        let head = Line { text: format!("{ind}{header}"), seqs: first[0].seqs.clone(), starts: first[0].starts.clone(), ends: Vec::new() };
+        let ends = first[0].starts.clone();
+        out.push(head);
+        for (k, l) in code.split('\n').enumerate() {
+            let src = &first[k.min(first.len() - 1)];
+            out.push(Line { text: format!("\t{l}"), seqs: if k == 0 { Vec::new() } else { src.seqs.clone() }, starts: Vec::new(), ends: Vec::new() });
+        }
+        out.push(Line { text: format!("{ind}end"), seqs: Vec::new(), starts: Vec::new(), ends });
+        i += n;
+    }
+    out
+}
+
+/// Block turns that fold into a loop.
+const MIN_BLOCK_TURNS: usize = 3;
+
+fn block_tmpl(text: String) -> Tmpl {
+    let slots: Vec<Slot> = slots_in(&text, true)
+        .into_iter()
+        // A measured wait is no counter.
+        .filter(|s| !text[..s.range.start].ends_with("waited "))
+        .collect();
+    let mut segs = Vec::with_capacity(slots.len() + 1);
+    let mut at = 0;
+    for s in &slots {
+        segs.push(text[at..s.range.start].to_string());
+        at = s.range.end;
+    }
+    segs.push(blank_waits(&text[at..]));
+    let segs: Vec<String> = segs.into_iter().map(|s| blank_waits(&s)).collect();
+    Tmpl { item: Item { code: text, comment: String::new(), seq: 0 }, segs, slots, base: String::new(), wait_at: None, waited: None }
+}
+
+/// Without its measured waits (`; waited 3 ms`: they differ every turn,
+/// and the first turn may have one where the others have none).
+fn blank_waits(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(k) = rest.find("waited ") {
+        let after = &rest[k + 7..];
+        let n = after.bytes().take_while(|b| b.is_ascii_digit() || *b == b'.').count();
+        let unit = [" ms", " µs", " s"].into_iter().find(|u| after[n..].starts_with(u));
+        match (n > 0, unit) {
+            (true, Some(u)) => {
+                let head = &rest[..k];
+                let head = head.strip_suffix("; ").or_else(|| head.strip_suffix(' ')).unwrap_or(head);
+                out.push_str(head);
+                rest = &after[n + u.len()..];
+            }
+            _ => {
+                out.push_str(&rest[..k + 7]);
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn block_diff(a: &Tmpl, b: &Tmpl) -> Option<Vec<i64>> {
+    if a.segs != b.segs || a.slots.len() != b.slots.len() {
+        return None;
+    }
+    if !b.slots.iter().all(|s| s.in_str.is_none() || s.v.abs() < 100_000_000_000_000) {
+        return None;
+    }
+    Some(a.slots.iter().zip(&b.slots).map(|(x, y)| y.v - x.v).collect())
 }
 
 /// Whether `code` uses the name `n` (outside strings).

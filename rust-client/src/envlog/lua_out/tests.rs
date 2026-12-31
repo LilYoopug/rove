@@ -53,7 +53,7 @@ impl B {
             t_us: self.seq * 1000,
             tid,
             cat: Category::Other,
-            caller: Caller { chunk: 0, line, func: None, linedefined: 0, closure: None, within: None },
+            caller: Caller { chunk: 0, line, func: None, linedefined: 0, closure: None, within: None, hook: None },
             kind,
             flags: vec![],
             note: None,
@@ -445,7 +445,7 @@ pub fn example_spam_cut() -> EnvLog {
         t_us: 80_000_000,
         tid: 1,
         cat: Category::Files,
-        caller: Caller { chunk: 0, line: 12, func: None, linedefined: 0, closure: None, within: None },
+        caller: Caller { chunk: 0, line: 12, func: None, linedefined: 0, closure: None, within: None, hook: None },
         kind: call(exec("writefile"), None, vec![s("log.txt"), s("clicked 9000 times")], None),
         flags: vec![Flag::FileWrite],
         note: None,
@@ -1424,4 +1424,63 @@ fn empty_functions_say_whether_they_ran() {
     assert!(t.lines().find(|l| l.contains("pcall(")).is_some_and(|l| l.contains("the function ran, with no logged calls")), "{t}");
     assert!(after("task.delay(").contains("never ran"), "{t}");
     assert!(after("task.spawn(").contains("no logged calls") && !after("task.spawn(").contains("never ran"), "{t}");
+}
+
+fn block_lines(text: &str) -> Vec<super::collapse::Line> {
+    text.lines().map(|l| super::collapse::Line { text: l.to_string(), seqs: vec![], starts: vec![], ends: vec![] }).collect()
+}
+
+fn joined(v: &[super::collapse::Line]) -> String {
+    v.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n")
+}
+
+#[test]
+fn a_block_repeated_with_counting_numbers_folds_into_one_loop() {
+    // pcall(function() error(i) end) for i = 2, 400, 2 (the obfuscated test's
+    // loop): every turn's error inside its pcall, the values counting.
+    let mut src = String::from("print(\"before\") -- L1\n");
+    for i in (2..=400).step_by(2) {
+        src.push_str(&format!(
+            "pcall(function(...) -- L3 --> false, \"LocalScript:3: {i}\"; the obfuscator's note\n\tpcall(function(...) -- L3 waited {} ms\n\t\terror({i}) -- L3 !! errored: error\n\tend)\nend)\n",
+            i % 7
+        ));
+    }
+    src.push_str("print(\"after\") -- L9\n");
+    let out = joined(&super::collapse::fold_blocks(block_lines(&src), 0));
+    assert_eq!(out.lines().count(), 1 + 7 + 1, "{out}");
+    assert!(out.contains("for i = 2, 400, 2 do -- x200"), "{out}");
+    assert!(out.contains("\t\t\terror(i) -- L3 !! errored: error"), "{out}");
+    assert!(out.contains("--> false, \"LocalScript:3: \" .. i;"), "{out}");
+    assert!(out.starts_with("print(\"before\")") && out.ends_with("print(\"after\") -- L9"), "{out}");
+    assert!(super::check::compile(&out).is_ok(), "{out}");
+}
+
+#[test]
+fn blocks_that_differ_in_more_than_a_count_stay_as_they_are() {
+    let src = "f(function() -- L1\n\tprint(1)\nend)\nf(function() -- L1\n\tprint(2)\nend)\nf(function() -- L1\n\twarn(3)\nend)\n";
+    let out = joined(&super::collapse::fold_blocks(block_lines(src), 0));
+    assert_eq!(out, src.trim_end());
+    // Two turns are not a loop yet; three are.
+    let two = "f(function() -- L1\n\tprint(1)\nend)\nf(function() -- L1\n\tprint(2)\nend)";
+    assert_eq!(joined(&super::collapse::fold_blocks(block_lines(two), 0)), two);
+}
+
+/// Renders an exported log again (ENVLOG_JSON=path, writes path.lua and
+/// path.raw.lua, the second without the compile fallback): for working on
+/// the renderer against a real run.
+#[test]
+#[ignore]
+fn render_exported_log() {
+    let Ok(path) = std::env::var("ENVLOG_JSON") else { return };
+    let text = std::fs::read_to_string(&path).unwrap();
+    let log = crate::envlog::json_out::parse(&text).unwrap();
+    let opts = LuaOptions::default();
+    let out = render(&log, &opts);
+    std::fs::write(format!("{path}.lua"), &out.text).unwrap();
+    let an = analyze::analyze(&log, &opts.executor_names);
+    let (raw, _, _) = render_pass(&log, &opts, &an, false, &Default::default());
+    std::fs::write(format!("{path}.raw.lua"), &raw.text).unwrap();
+    if let Err((line, msg)) = check::compile(&raw.text) {
+        std::fs::write(format!("{path}.err"), format!("{line:?}: {msg}")).unwrap();
+    }
 }

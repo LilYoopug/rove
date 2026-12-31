@@ -572,3 +572,95 @@ fn summary_busiest_lines_have_the_shape_the_page_reads() {
         assert!(r["seq"].as_u64().is_some(), "{r}");
     }
 }
+
+fn lua_of(log: &EnvLog) -> String {
+    crate::envlog::lua_out::render(log, &Default::default()).text
+}
+
+#[test]
+fn getfenv_is_the_scripts_own_env_and_clearing_a_key_is_no_persistence() {
+    // The owner's env test: getfenv() is not getgenv(); env.X = nil after
+    // setting it leaves nothing behind.
+    let src = "local env = getfenv() env.ENV_LOGGER_TEST = 'Hello' print(env.ENV_LOGGER_TEST) env.ENV_LOGGER_TEST = nil \
+        getgenv().MINE = 1 local _ = getgenv().MINE getgenv().MINE = nil return 1";
+    let (_, log) = run_logged(src);
+    let writes: Vec<&EnvTable> = log.events.iter().filter_map(|e| match &e.kind {
+        EventKind::EnvWrite { table, .. } => Some(table),
+        _ => None,
+    }).collect();
+    assert!(writes.len() >= 4, "{}", dump(&log));
+    assert!(matches!(writes[0], EnvTable::Fenv { .. }) && matches!(writes[1], EnvTable::Fenv { .. }), "{}", dump(&log));
+    assert!(matches!(writes[2], EnvTable::Genv), "{}", dump(&log));
+    assert!(log.events.iter().all(|e| !e.flags.contains(&Flag::Persistence)), "{}", dump(&log));
+    let lua = lua_of(&log);
+    assert!(lua.contains("local env = getfenv()") && lua.contains("env.ENV_LOGGER_TEST = \"Hello\"") && lua.contains("env.ENV_LOGGER_TEST = nil"), "{lua}");
+    assert!(!lua.contains("getgenv().ENV_LOGGER_TEST"), "{lua}");
+}
+
+#[test]
+fn a_guard_read_before_the_first_write_still_flags_persistence() {
+    let (_, log) = run_logged("if not getgenv().Loaded then getgenv().Loaded = true end return 1");
+    assert!(log.events.iter().any(|e| e.flags.contains(&Flag::Persistence)), "{}", dump(&log));
+}
+
+#[test]
+fn setmetatable_arguments_are_as_they_were_at_the_call() {
+    // The table is filled and given its metatable after the call; the log
+    // shows it as it was handed over, and the metatable as the second argument.
+    let src = "local p = setmetatable({}, {__index = function(self, key) print('idx', key) return 'v' end, \
+        __newindex = function(self, key, value) print('set', key, value) rawset(self, key, value) end}) \
+        p.TestKey = 123 print(p.Unknown) return 1";
+    let (_, log) = run_logged(src);
+    let sm = calls(&log, "setmetatable");
+    assert_eq!(sm.len(), 1, "{}", dump(&log));
+    let EventKind::Call { args, .. } = &sm[0].kind else { unreachable!() };
+    assert!(matches!(&args[0], Value::Table { array, hash, mt: None, .. } if array.is_empty() && hash.is_empty()), "{}", dump(&log));
+    assert!(matches!(&args[1], Value::Table { hash, .. } if hash.len() == 2), "{}", dump(&log));
+    // Metamethod runs: what ran inside them is theirs.
+    let inside = |text: &str| calls(&log, "print").into_iter().find(|e| matches!(&e.kind, EventKind::Call { args, .. } if matches!(args.first(), Some(Value::Str { s, .. }) if s == text))).map(|e| e.caller.within);
+    assert!(inside("idx").flatten().is_some() && inside("set").flatten().is_some(), "{}", dump(&log));
+    assert!(log.events.iter().any(|e| matches!(&e.kind, EventKind::NewIndex { target: Value::Table { .. }, key, .. } if key == "TestKey")), "{}", dump(&log));
+    let lua = lua_of(&log);
+    assert!(lua.contains("\tprint(\"idx\", key)") && lua.contains("\treturn \"v\"") && lua.contains("\tprint(\"set\", key, value)"), "{lua}");
+    assert!(lua.contains("\nprint(proxy.Unknown)") && lua.contains("\nproxy.TestKey = 123"), "{lua}");
+    assert!(!lua.contains("(cycle)") && !lua.contains("setmetatable(setmetatable("), "{lua}");
+}
+
+#[test]
+fn every_error_of_a_pcall_loop_past_the_budget_stays_inside_its_pcall() {
+    // 400 > the 256 budget of each site: every pcall that ran something is
+    // kept with its error inside, and the .lua folds them into one loop.
+    let src = "for i = 2, 800, 2 do pcall(function() error(i) end) end return 1";
+    let (_, log) = run_logged(src);
+    let errs = calls(&log, "error");
+    assert_eq!(errs.len(), 400, "{}", dump(&log));
+    assert!(errs.iter().all(|e| e.caller.within.is_some()), "{}", dump(&log));
+    assert_eq!(calls(&log, "pcall").len(), 400, "{}", dump(&log));
+    let lua = lua_of(&log);
+    assert!(lua.contains("for i = 2, 800, 2 do -- x400") && lua.contains("\t\terror(i) -- L1"), "{lua}");
+}
+
+#[test]
+fn a_hooks_body_holds_what_ran_while_it_ran_in_other_functions() {
+    let src = "local function helper(w) print('inside', w) end local target = function() return 'locked' end \
+        local old old = hookfunction(target, function(...) helper(old(...)) return 'unlocked' end) \
+        print('after', target()) return 1";
+    let (_, log) = run_logged(src);
+    let hook_vid = log.events.iter().find_map(|e| match &e.kind {
+        EventKind::Call { callee: Callee::Executor { name, .. }, args, .. } if name == "hookfunction" => match args.get(1) {
+            Some(Value::Func { vid, .. }) => Some(*vid),
+            _ => None,
+        },
+        _ => None,
+    }).expect("hookfunction call");
+    let p = calls(&log, "print").into_iter().find(|e| matches!(&e.kind, EventKind::Call { args, .. } if matches!(args.first(), Some(Value::Str { s, .. }) if s == "inside"))).expect("print");
+    assert_eq!(p.caller.hook, Some(hook_vid), "{}", dump(&log));
+}
+
+#[test]
+fn a_method_called_through_its_value_is_that_method() {
+    let src = "local hg = game.HttpGet local body = hg(game, 'https://example.com/') return 1";
+    let (_, log) = run_logged(src);
+    assert!(log.events.iter().any(|e| matches!(&e.kind, EventKind::Call { callee: Callee::Method { class, method, .. }, .. } if class == "DataModel" && method == "HttpGet")), "{}", dump(&log));
+    assert!(lua_of(&log).contains("game:HttpGet(\"https://example.com/\")"), "{}", lua_of(&log));
+}

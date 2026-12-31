@@ -33,6 +33,8 @@ pub struct EnvLogBuilder {
     chat_times: std::collections::VecDeque<u64>,
     /// getgenv() guard: env keys read, for "already loaded" checks.
     env_reads: std::collections::HashSet<String>,
+    /// Env keys the script set (a later read of them is no guard).
+    env_written: std::collections::HashSet<String>,
     /// §7.4 identity set: hwid, LocalPlayer UserId (6+ digits), Name and
     /// DisplayName (3+ chars), at most 64 values.
     identity: Vec<String>,
@@ -114,6 +116,7 @@ impl EnvLogBuilder {
             touch_times: std::collections::VecDeque::new(),
             chat_times: std::collections::VecDeque::new(),
             env_reads: std::collections::HashSet::new(),
+            env_written: std::collections::HashSet::new(),
             identity: Vec::new(),
         }
     }
@@ -315,18 +318,26 @@ impl EnvLogBuilder {
                     _ => {}
                 }
             }
-            EventKind::EnvRead { key, .. } => {
-                if let Value::Str { s, .. } = key {
-                    if self.env_reads.len() < 10_000 {
+            EventKind::EnvRead { key, table, .. } => {
+                // Only a first contact counts: a key the script set itself
+                // and then reads back is no guard.
+                if let (Value::Str { s, .. }, true) = (key, shared_env(table)) {
+                    if self.env_reads.len() < 10_000 && !self.env_written.contains(s) {
                         self.env_reads.insert(s.clone());
                     }
                 }
             }
-            EventKind::EnvWrite { key, .. } => {
-                // getgenv().Loaded guard: read the key, then set it.
-                if let Value::Str { s, .. } = key {
-                    if self.env_reads.contains(s) {
+            EventKind::EnvWrite { key, table, value } => {
+                // getgenv().Loaded guard: read the key (not set yet), then set
+                // it to something, in an env other scripts share. Clearing a
+                // key (= nil) leaves nothing behind; the script's own
+                // getfenv() table dies with it.
+                if let (Value::Str { s, .. }, true) = (key, shared_env(table)) {
+                    if self.env_reads.contains(s) && !matches!(value, Value::Nil) {
                         adds.push(Flag::Persistence);
+                    }
+                    if self.env_written.len() < 10_000 {
+                        self.env_written.insert(s.clone());
                     }
                 }
             }
@@ -521,4 +532,9 @@ fn value_key(v: &Value) -> String {
         Value::Instance { iref, name, .. } => format!("{iref} {name}"),
         other => serde_json::to_string(other).unwrap_or_default(),
     }
+}
+
+/// An env table other scripts see too (what a persistence guard lives in).
+fn shared_env(t: &EnvTable) -> bool {
+    matches!(t, EnvTable::Genv | EnvTable::Renv | EnvTable::G | EnvTable::Shared)
 }

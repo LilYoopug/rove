@@ -3316,6 +3316,97 @@
    "kind": "surface",
    "group": "callbacks",
    "notes": "s60 whose main thread ends in while true do task.wait(1) end: root_done stays false, so on a334046d7 the run never goes idle and never simulates."
+  },
+  "s67-owner-env-test": {
+   "flags": [
+    "env"
+   ],
+   "flags_absent": [
+    "persistence"
+   ],
+   "categories": [
+    "globals"
+   ],
+   "output_contains": [
+    "[ENV TEST] Starting",
+    "__index: UnknownKey",
+    "__newindex: TestKey 123",
+    "__call: TestArgument",
+    "[ENV TEST] Finished"
+   ],
+   "lua_regex": [
+    "^local env = getfenv\\(\\)",
+    "^env\\.ENV_LOGGER_TEST = \"Hello World\"",
+    "^env\\.ENV_LOGGER_TEST = nil -- L87 env$",
+    "^local proxy = setmetatable\\(\\{\\}, \\{",
+    "^local __index = function\\(self, key\\)[^\\n]*\\n\\tprint\\(\"__index:\", key\\)[^\\n]*\\n\\treturn \"TestValue\"\\nend",
+    "\\n\\tprint\\(\"__newindex:\", key, value\\)[^\\n]*\\n\\trawset\\(self, key, value\\)",
+    "^local __call = function\\(self, \\.\\.\\.\\)[^\\n]*\\n\\tprint\\(\"__call:\", \\.\\.\\.\\)",
+    "^print\\(proxy\\.UnknownKey\\) -- L58",
+    "^proxy\\.TestKey = 123 -- L59",
+    "^proxy\\(\"TestArgument\"\\) -- L60",
+    "^pcall\\(function\\(\\)[^\\n]*\\n\\terror\\(\"Intentional test error\"\\)"
+   ],
+   "lua_not_regex": [
+    "^print\\(\"__index:\"",
+    "^print\\(\"__newindex:\"",
+    "^rawset\\(",
+    "getgenv\\(\\)\\.ENV_LOGGER_TEST"
+   ],
+   "lua_not_contains": [
+    "(cycle)",
+    "setmetatable(setmetatable(",
+    "persistence",
+    "script function __index, line 42 ]] end"
+   ],
+   "kind": "surface",
+   "group": "metatables",
+   "notes": "The owner's environment logger test (30 Dec), as pasted. getfenv() is the script's own env, not getgenv(): `local env = getfenv()` then env.X writes. setmetatable's arguments as they were at the call (no metatable folded around its first one, the real metatable as its second). Clearing a key the script set (env.X = nil) is no persistence. The metamethods show what ran inside them, with their parameters (print(\"__index:\", key); return \"TestValue\"), and their triggers stay at the top level: print(proxy.UnknownKey), proxy.TestKey = 123, proxy(\"TestArgument\"). The caught error sits inside its pcall."
+  },
+  "s68-ob-shapes": {
+   "flags": [
+    "hook",
+    "http"
+   ],
+   "callees": [
+    "hookfunction",
+    "DataModel:HttpGet"
+   ],
+   "output_contains": [
+    "OB_10 errors done",
+    "OB_31 inside hook, was locked",
+    "OB_32 unlocked",
+    "OB_08 Folder",
+    "OB_17 disconnected",
+    "OB_05 Missing!",
+    "OB_35 end"
+   ],
+   "lua_regex": [
+    "^for i = 2, 800, 2 do -- x400",
+    "\\n\\tpcall\\(function\\(\\.\\.\\.\\)[^\\n]*\\n\\t\\tpcall\\(function\\(\\)[^\\n]*raised again right after as \"LPH:3: [^\\n]*\\n\\t\\t\\terror\\(i\\)",
+    "^hookfunction\\(function\\([^\\n]*, function\\([^\\n]*\\n(\\t[^\\n]*\\n)*?\\tprint\\(\"OB_31 inside hook, was\", \"locked\"\\)",
+    "game:HttpGet\\(\"https://example\\.com/\"\\)",
+    "^R\\.folder\\w* = Instance\\.new\\(\"Folder\"\\)|\\tR\\.folder\\w* = Instance\\.new\\(\"Folder\"\\)",
+    "^R\\.folder\\w*\\.Name = \"OB_07\"",
+    "\\tR\\.conn\\w*:Disconnect\\(\\)",
+    "^R\\.conn\\w* = ",
+    "^local proxy = setmetatable\\(\\{\\}, \\{__index = "
+   ],
+   "lua_not_regex": [
+    "^error\\(",
+    "^\\t*error\\(\"LPH:3:",
+    "^print\\(\"OB_31"
+   ],
+   "lua_not_contains": [
+    "httpget(game",
+    "(cycle)",
+    "nil-parented Folder",
+    "(nil --[[ connection",
+    "setmetatable(setmetatable("
+   ],
+   "kind": "hostile",
+   "group": "obfuscation",
+   "notes": "The owner's OB_ test findings (30 Dec) in plain Luau: 400 pcalls of a wrapper that raises the caught error again as 'LPH:3: ...' fold into one loop with each error once, inside its pcall, its value counting; the hook's body holds what its helper printed; game.HttpGet(game, url) is game:HttpGet(url); the Folder made inside a pcall'd function and the Heartbeat connection disconnected in a callback shown before it are bound (R fields), never nil; the metatable is the real one."
   }
  }
 }

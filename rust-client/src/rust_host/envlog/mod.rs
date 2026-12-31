@@ -684,7 +684,9 @@ fn collect_names(lua: &Lua, env: &Table, run: &mut Run) -> mlua::Result<()> {
     if let Some(t) = &shared {
         watch(t, EnvTable::Shared, run)?;
     }
-    watch(env, EnvTable::Genv, run)?;
+    // The script's own function environment (getfenv()): its table, not
+    // getgenv() (unless the two are one table: genv is watched first).
+    watch(env, EnvTable::Fenv { vid: 0 }, run)?;
 
     // Executor functions are the ones Rove marked (the C check behind
     // isexecutorclosure, called directly).
@@ -748,6 +750,7 @@ fn collect_names(lua: &Lua, env: &Table, run: &mut Run) -> mlua::Result<()> {
                     match canonical(&key) {
                         "pcall" | "xpcall" | "ypcall" => fold.push((f.clone(), 2)),
                         "rawget" | "rawset" | "rawequal" => fold.push((f.clone(), 1)),
+                        "setmetatable" => fold.push((f.clone(), 6)),
                         _ => {}
                     }
                     add(key, &f, run);
@@ -760,7 +763,11 @@ fn collect_names(lua: &Lua, env: &Table, run: &mut Run) -> mlua::Result<()> {
         unsafe { lua.exec_raw::<()>((f,), |state| raw::rove_envlog_quiet_fn(state, -1))? };
     }
     for (f, cls) in fold {
-        unsafe { lua.exec_raw::<()>((f,), |state| raw::rove_envlog_fold_fn(state, -1, cls))? };
+        if cls == 6 {
+            unsafe { lua.exec_raw::<()>((f,), |state| raw::rove_envlog_setmt_fn(state, -1))? };
+        } else {
+            unsafe { lua.exec_raw::<()>((f,), |state| raw::rove_envlog_fold_fn(state, -1, cls))? };
+        }
     }
     crypto::register(lua, light)?;
     // A slot folds once the Rust side folds it too (`call_seen` past

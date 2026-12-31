@@ -411,6 +411,33 @@ e("s66-lt-root-loop", "surface", "callbacks",
   "s60 whose main thread ends in while true do task.wait(1) end: root_done stays false, so on a334046d7 the run never goes idle and never simulates.",
   **dict(LT_COMMON, max_seconds=20, end_reasons=["time_limit", "idle"]))
 
+# ---------------------------------------------------------------- owner's env test and OB_ test (30 Dec)
+e("s67-owner-env-test", "surface", "metatables",
+  "The owner's environment logger test (30 Dec), as pasted. getfenv() is the script's own env, not getgenv(): `local env = getfenv()` then env.X writes. setmetatable's arguments as they were at the call (no metatable folded around its first one, the real metatable as its second). Clearing a key the script set (env.X = nil) is no persistence. The metamethods show what ran inside them, with their parameters (print(\"__index:\", key); return \"TestValue\"), and their triggers stay at the top level: print(proxy.UnknownKey), proxy.TestKey = 123, proxy(\"TestArgument\"). The caught error sits inside its pcall.",
+  flags=["env"], flags_absent=["persistence"], categories=["globals"],
+  output_contains=["[ENV TEST] Starting", "__index: UnknownKey", "__newindex: TestKey 123", "__call: TestArgument", "[ENV TEST] Finished"],
+  lua_regex=[r'^local env = getfenv\(\)', r'^env\.ENV_LOGGER_TEST = "Hello World"', r'^env\.ENV_LOGGER_TEST = nil -- L87 env$',
+             r'^local proxy = setmetatable\(\{\}, \{',
+             r'^local __index = function\(self, key\)[^\n]*\n\tprint\("__index:", key\)[^\n]*\n\treturn "TestValue"\nend',
+             r'\n\tprint\("__newindex:", key, value\)[^\n]*\n\trawset\(self, key, value\)',
+             r'^local __call = function\(self, \.\.\.\)[^\n]*\n\tprint\("__call:", \.\.\.\)',
+             r'^print\(proxy\.UnknownKey\) -- L58', r'^proxy\.TestKey = 123 -- L59', r'^proxy\("TestArgument"\) -- L60',
+             r'^pcall\(function\(\)[^\n]*\n\terror\("Intentional test error"\)'],
+  lua_not_regex=[r'^print\("__index:"', r'^print\("__newindex:"', r'^rawset\(', r'getgenv\(\)\.ENV_LOGGER_TEST'],
+  lua_not_contains=["(cycle)", "setmetatable(setmetatable(", "persistence", "script function __index, line 42 ]] end"])
+e("s68-ob-shapes", "hostile", "obfuscation",
+  "The owner's OB_ test findings (30 Dec) in plain Luau: 400 pcalls of a wrapper that raises the caught error again as 'LPH:3: ...' fold into one loop with each error once, inside its pcall, its value counting; the hook's body holds what its helper printed; game.HttpGet(game, url) is game:HttpGet(url); the Folder made inside a pcall'd function and the Heartbeat connection disconnected in a callback shown before it are bound (R fields), never nil; the metatable is the real one.",
+  flags=["hook", "http"], callees=["hookfunction", "DataModel:HttpGet"],
+  output_contains=["OB_10 errors done", "OB_31 inside hook, was locked", "OB_32 unlocked", "OB_08 Folder", "OB_17 disconnected", "OB_05 Missing!", "OB_35 end"],
+  lua_regex=[r'^for i = 2, 800, 2 do -- x400',
+             r'\n\tpcall\(function\(\.\.\.\)[^\n]*\n\t\tpcall\(function\(\)[^\n]*raised again right after as "LPH:3: [^\n]*\n\t\t\terror\(i\)',
+             r'^hookfunction\(function\([^\n]*, function\([^\n]*\n(\t[^\n]*\n)*?\tprint\("OB_31 inside hook, was", "locked"\)',
+             r'game:HttpGet\("https://example\.com/"\)', r'^R\.folder\w* = Instance\.new\("Folder"\)|\tR\.folder\w* = Instance\.new\("Folder"\)',
+             r'^R\.folder\w*\.Name = "OB_07"', r'\tR\.conn\w*:Disconnect\(\)', r'^R\.conn\w* = ',
+             r'^local proxy = setmetatable\(\{\}, \{__index = '],
+  lua_not_regex=[r'^error\(', r'^\t*error\("LPH:3:', r'^print\("OB_31'],
+  lua_not_contains=["httpget(game", "(cycle)", "nil-parented Folder", "(nil --[[ connection", "setmetatable(setmetatable("])
+
 # envcrypto (30 Dec): the data trace's crypto scripts (c00-c09, plain, one-line and VM-shaped),
 # their entries in crypto_entries.json. Every other script must name no algorithm (no false
 # positives); "unknown algorithm" structure notes are allowed.

@@ -100,6 +100,7 @@ fn env_name(t: &EnvTable) -> String {
         EnvTable::G => "_G".into(),
         EnvTable::Shared => "shared".into(),
         EnvTable::Metatable { of } => format!("getrawmetatable({})", summarize(of, 40)),
+        EnvTable::Fenv { .. } => "getfenv()".into(),
     }
 }
 
