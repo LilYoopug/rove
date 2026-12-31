@@ -118,7 +118,7 @@ thread_local! {
     static DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
 
-/// The reconstruction's time is up (ROVE_RECON_MS, default 1000 ms of wall time for all of it; deep 8x).
+/// The reconstruction's time is up (ROVE_RECON_MS, default 2500 ms of wall time for all of it; deep 8x).
 pub(crate) fn over() -> bool {
     DEADLINE.with(|d| d.get().is_some_and(|t| Instant::now() > t))
 }
@@ -130,7 +130,7 @@ fn remaining() -> Duration {
 }
 
 fn set_deadline(mult: u64) {
-    let ms: u64 = std::env::var("ROVE_RECON_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(1000 * mult);
+    let ms: u64 = std::env::var("ROVE_RECON_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(2500 * mult);
     DEADLINE.with(|d| d.set(Some(Instant::now() + Duration::from_millis(ms))));
 }
 
@@ -446,7 +446,7 @@ fn rebuild(g: &Graph, ix: &Index, closure: u32, frames: &[u32], secret: &dyn Fn(
     let mut helpers: HashMap<u32, u32> = HashMap::new();
     let mut hlist: Vec<Helper> = Vec::new();
     for (hc, _) in closures.iter().take(24) {
-        let hframes: Vec<u32> = inner.iter().copied().filter(|x| g.frames[*x as usize].closure == *hc && g.frames[*x as usize].rets.is_some()).take(32).collect();
+        let hframes: Vec<u32> = inner.iter().copied().filter(|x| g.frames[*x as usize].closure == *hc && g.frames[*x as usize].rets.is_some()).take(12).collect();
         if hframes.is_empty() {
             continue;
         }
@@ -485,7 +485,7 @@ fn rebuild(g: &Graph, ix: &Index, closure: u32, frames: &[u32], secret: &dyn Fn(
     }
     // The root's invocations.
     let mut lifted: Vec<Lifted> = Vec::new();
-    for f in frames.iter().take(32) {
+    for f in frames.iter().take(12) {
         if let Some(lf) = lift(g, ix, *f, &helpers, 4_000_000) {
             lifted.push(lf);
         }
