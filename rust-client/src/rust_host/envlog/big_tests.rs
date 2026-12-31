@@ -100,8 +100,19 @@ fn a_big_run_keeps_every_event_and_reads_in_pages() {
     let lua = s.test_lua().unwrap();
     let live = super::live_request(lua, "lua_page", &json!({"run": id})).unwrap();
     assert_eq!(live["live"], true, "{}", live["live"]);
+    // envmore: the running run's summary has its insights so far (every event, spilled or not).
+    let live_summary = super::live_request(lua, "summary", &json!({"run": id})).unwrap();
+    assert!(live_summary["insights"]["functions"].as_array().is_some_and(|f| !f.is_empty()), "{}", live_summary["insights"]);
     super::stop(lua, "stopped");
     assert!(dir.join("done").exists());
+    // ... and the ended one (summary.json and the plain view's), with the run's end.
+    for f in ["summary.json", "summary.plain.json"] {
+        let Ok(raw) = std::fs::read(dir.join(f)) else { continue };
+        let sum: Json = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(sum["insights"]["end"]["cause"], "stopped", "{f}: {}", sum["insights"]);
+        assert!(sum["insights"]["verdict"]["level"].is_string(), "{f}");
+    }
+    assert!(std::fs::read_to_string(dir.join("foot.lua")).unwrap().contains("===== leaks / checks / executor api ====="));
     let meta: Json = serde_json::from_slice(&std::fs::read(dir.join("meta.json")).unwrap()).unwrap();
     let total = meta["total"].as_u64().unwrap();
     assert!(total >= 160_000, "{meta}");
