@@ -619,17 +619,29 @@ pub fn lift(g: &Graph, ix: &Index, root: u32, helpers: &HashMap<u32, u32>, budge
         let pending: Vec<u32> = table_needed.iter().copied().filter(|t| !seen_tables_done.contains(t)).collect();
         if !pending.is_empty() {
             let whole = tables_used_whole(g, &canon, &needed, first, &st);
+            // (in id order; a table whose writes are not data yet is looked at again next round:
+            // what becomes needed meanwhile may make them data)
+            let mut pending = pending;
+            pending.sort_unstable();
             for t in pending {
-                seen_tables_done.insert(t);
-                let Some(ns) = by_table.get(&t) else { continue };
+                let Some(ns) = by_table.get(&t) else {
+                    seen_tables_done.insert(t);
+                    continue;
+                };
+                let data = memory.contains(&t) || param_tables.contains_key(&t) || table_escapes(g, t, &rets) || whole.contains(&t) || stored.contains(&t);
+                if data {
+                    seen_tables_done.insert(t);
+                }
                 for &n in ns {
                     let nd = g.node(n);
                     // A write of a forwarded-away table (a VM register) is not data.
-                    if nd.kind == K::TWrite && !memory.contains(&t) && !param_tables.contains_key(&t) && !table_escapes(g, t, &rets) && !whole.contains(&t) && !stored.contains(&t) {
+                    if nd.kind == K::TWrite && !data {
                         continue;
                     }
-                    work.push(n);
-                    more = true;
+                    if !needed[idx(n)] {
+                        work.push(n);
+                        more = true;
+                    }
                 }
             }
         }
