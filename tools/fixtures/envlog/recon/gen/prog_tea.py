@@ -1,0 +1,20 @@
+# r03 TEA (one block) for mkvm2.py
+M = P(vararg=True)
+key = M.local("key", M.newt())
+for i, w in enumerate((0x01234567, 0x89ABCDEF, 0xFEDCBA98, 0x76543210), 1):
+    M.si(key, M.k(i), M.k(w))
+T = P(params=["v0", "v1", "k"])
+T.local("sum", T.k(0))
+B = lambda *a: T.lib("bit32", *a)
+kk = lambda n: T.gi(T.v("k"), T.k(n))
+def rnd():
+    T.set("sum", T.mod(T.add(T.v("sum"), T.k(0x9E3779B9)), T.k(4294967296)))
+    v0, v1, s = T.v("v0"), T.v("v1"), T.v("sum")
+    T.set("v0", T.mod(T.add(v0, B("bxor", T.add(B("lshift", v1, T.k(4)), kk(1)), T.add(v1, s), T.add(B("rshift", v1, T.k(5)), kk(2)))), T.k(4294967296)))
+    v0 = T.v("v0")
+    T.set("v1", T.mod(T.add(v1, B("bxor", T.add(B("lshift", v0, T.k(4)), kk(3)), T.add(v0, s), T.add(B("rshift", v0, T.k(5)), kk(4)))), T.k(4294967296)))
+T.loop("i", 1, 32, rnd)
+T.ret(T.v("v0"), T.v("v1"))
+tf = M.local("tea_encrypt", M.clos(T))
+a, b = M.call(tf, M.k(0x61747461), M.k(0x636B2061), key, n=2)
+M.pr("RECON_R03", M.lib("string", "format", M.k("%08X%08X"), a, b))

@@ -265,11 +265,21 @@ pub(crate) fn section(c: &CryptoLog) -> Vec<String> {
         thousands(c.kept),
         thousands(c.total)
     ));
+    // A structure the reconstruction named (Feistel, SPN, ARX, ...) says more than
+    // "unknown" when nothing else named the algorithm (the JSON keeps the finding).
+    let named_by_recon = if c.findings.iter().all(|f| f.algorithm == "unknown algorithm" || f.algorithm.contains("encoding")) { recon_named(c) } else { None };
     if c.findings.is_empty() && !c.structure.is_empty() {
-        v.push("algorithm: unknown algorithm (no known constant matched and no recorded call reproduced a known transform; the structure seen is below)".into());
+        match &named_by_recon {
+            Some((n, st, l)) => v.push(format!("algorithm: {l} (no known constant matched; named from the reconstruction of {n} below, {st})")),
+            None => v.push("algorithm: unknown algorithm (no known constant matched and no recorded call reproduced a known transform; the structure seen is below)".into()),
+        }
     }
     for f in &c.findings {
-        v.push(format!("algorithm: {} ({} confidence{})", f.algorithm, f.confidence, if f.verified { ", verified: the recorded inputs reproduce the recorded outputs" } else { "" }));
+        if let (true, Some((n, st, l))) = (f.algorithm == "unknown algorithm", &named_by_recon) {
+            v.push(format!("algorithm: {l} (named from the reconstruction of {n} below, {st}; no known constant matched)"));
+        } else {
+            v.push(format!("algorithm: {} ({} confidence{})", f.algorithm, f.confidence, if f.verified { ", verified: the recorded inputs reproduce the recorded outputs" } else { "" }));
+        }
         for e in &f.evidence {
             v.push(format!("  evidence: {e}"));
         }
@@ -365,4 +375,41 @@ pub(crate) fn section(c: &CryptoLog) -> Vec<String> {
         v.push(format!("not traced: {} calls past the trace's line cap", thousands(c.dropped)));
     }
     v
+}
+
+/// The reconstructed algorithms (envrecon): a header of comments, then the
+/// runnable `do ... end` block of each.
+pub(crate) fn recon(r: &mut super::blocks::Renderer, c: &CryptoLog) {
+    if let Some(n) = &c.recon_note {
+        r.comment_line(n);
+    }
+    let total = c.recon.len();
+    for (i, a) in c.recon.iter().enumerate() {
+        r.blank_line();
+        r.comment_line(&format!("===== reconstructed algorithm {} of {}: {} ({}: {}) =====", i + 1, total, a.name, a.status, a.detail));
+        for s in &a.structure {
+            r.comment_line(&format!("structure: {s}"));
+        }
+        for n in &a.notes {
+            r.comment_line(n);
+        }
+        r.comment_line(&format!(
+            "rebuilt from {} recorded operations (the VM's dataflow, not the source text); {}",
+            thousands(a.ops),
+            if a.status == "verified" { "the block replays the recorded calls and asserts each gives what the script got" } else { "the block defines the functions; what the replays gave is listed in it" }
+        ));
+        for l in &a.code {
+            r.raw_line(l);
+        }
+    }
+}
+
+/// The first structure the reconstruction named: (function, status, line).
+fn recon_named(c: &CryptoLog) -> Option<(String, String, String)> {
+    c.recon.iter().filter(|a| a.status == "verified").chain(c.recon.iter().filter(|a| a.status != "verified")).find_map(|a| {
+        a.structure
+            .iter()
+            .find(|l| !l.starts_with("no known algorithm") && !l.starts_with("loop:") && !l.starts_with("state:") && !l.starts_with("stream") && !l.starts_with("keystream"))
+            .map(|l| (a.name.clone(), a.status.clone(), l.strip_prefix("algorithm: ").unwrap_or(l).to_string()))
+    })
 }

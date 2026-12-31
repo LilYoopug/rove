@@ -266,6 +266,7 @@ struct RoveEnvlog
     std::vector<const void*> freed;
     struct RoveTap* tap = nullptr; // the data trace (vm_envlog_tap.h), when the run has one
     uint64_t tap_floor = 0;        // the clock's floor: just past the last data-trace row
+    struct RoveRecon* recon = nullptr; // the reconstruction trace (vm_envlog_recon.h), when on
 };
 
 extern "C" bool rove_envlog_ops[256] = {};
@@ -1219,6 +1220,7 @@ static void materialize(RoveEnvlog* E, lua_State* L, RoveThread* t)
 }
 
 #include "vm_envlog_tap.h"
+#include "vm_envlog_recon.h"
 
 static void rec_call(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instruction* pc, StkId base)
 {
@@ -1763,6 +1765,7 @@ extern "C" void rove_envlog_end(lua_State* L)
     for (auto& entry : E->chunk_of)
         const_cast<Proto*>(entry.first)->execflags &= ~PEF_ROVE_ENVLOG;
     tap_free(E);
+    recon_free(E);
     g->rovepins = nullptr;
     delete E;
 }
@@ -2118,6 +2121,8 @@ extern "C" void rove_envlog_freethread(global_State* g, lua_State* L1)
 extern "C" void rove_envlog_freeobj(global_State* g, GCObject* o)
 {
     RoveEnvlog* E = g->rovepins;
+    if (E && E->recon)
+        recon_freeobj(E->recon, o);
     if (!E || E->ided.empty())
         return;
     if (E->ided.erase(o))

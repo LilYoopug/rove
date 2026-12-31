@@ -3020,6 +3020,12 @@ impl<'a> Renderer<'a> {
         self.push_line(String::new(), None);
     }
 
+    /// A line of code written as it is (a reconstruction's Lua).
+    pub fn raw_line(&mut self, text: &str) {
+        self.flush_pending();
+        self.push_line(text.to_string(), None);
+    }
+
     /// Flagged events after the cut, flat, at the top level.
     pub fn render_flat(&mut self, events: &[Event]) {
         self.flat = true;
