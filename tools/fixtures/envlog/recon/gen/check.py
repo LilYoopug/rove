@@ -4,7 +4,7 @@
 #   <outdir>/<script>/envlog.lua, from gen/runall.sh (a worker run)
 import json, sys, os, re
 exp = json.load(open(sys.argv[1])); out = sys.argv[2]
-short = {"r00-feistel": "feistel", "r01-xor-visibility": "xor", "r02-rc4": "rc4", "r03-tea": "tea", "r06-lcg-stream": "lcg"}
+short = {"r00-feistel": "feistel", "r01-xor-visibility": "xor", "r02-rc4": "rc4", "r03-tea": "tea", "r06-lcg-stream": "lcg", "r12-feistel16": "feistel16"}
 fails = 0; total = 0
 for name, e in exp.items():
     if name.startswith("_"): continue
@@ -34,6 +34,8 @@ for name, e in exp.items():
         for k in ("alg", "structure", "captured"):
             for sub in e.get(v + "_" + k, e.get(k, [])):
                 if sub not in text: probs.append("%s missing %r" % (k, sub))
+        for sub in e.get(v + "_absent", e.get("absent", [])):
+            if sub in text: probs.append("must not say %r" % sub)
         for sub in e.get("also", []):
             if sub not in log: probs.append("log missing %r" % sub)
         if e.get("inverse") and "recovers the inputs" not in r: probs.append("no checked inverse")

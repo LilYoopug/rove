@@ -18,4 +18,9 @@ Run: `gen/runall.sh <worker> <outdir> scripts/*.luau` (uses ~/relcheck/envfix3/r
 not, the structure / algorithm substrings, the checked Feistel inverse). The unit test
 `rust_host::envlog::recon::tests::recon_files` (ROVE_RECON_FILES=a:b ROVE_RECON_OUT=dir) writes
 `<script>.recon` + `<script>.lua` that check.py reads the same way.
+`gen/gencheck.py <outdir>` (review, 31 Dec): runs every reconstructed block standalone in a plain
+`luau` (ROVE_LUAU), then on fresh inputs it never saw, against the original script's function on the
+same inputs (math.random patched to the recorded draws); a verified block that does not generalise
+fails it. r11-r14 (ARX with rotates, a 16-round Feistel incl. its mkvm form, an xorshift32
+keystream, a shuffled substitution table) were written by the review without looking at the lifter.
 Baseline (crypto build efee5bda5): every variant prints the same outputs as its plain form.
