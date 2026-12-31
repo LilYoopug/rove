@@ -719,6 +719,8 @@ pub(crate) fn finish(lua: &Lua, run: &mut Run) {
         total,
         dropped: all.dropped,
         counted,
+        recon: Vec::new(),
+        recon_note: None,
     };
     // Strings the logged events carried (the lineage's ends).
     let mut events: Vec<EventString> = Vec::new();
@@ -745,7 +747,14 @@ pub(crate) fn finish(lua: &Lua, run: &mut Run) {
     #[cfg(not(feature = "rust-host"))]
     let block: Option<model::BlockFn> = None;
     model::analyze(&mut log, &protos, &events, block);
-    if log.total == 0 && log.buffers.is_empty() && log.findings.is_empty() && log.counted.is_empty() {
+    // envrecon: the algorithms rebuilt from the VM's dataflow.
+    let names: HashMap<usize, String> = run.names.iter().map(|(k, v)| (*k, v.name.clone())).collect();
+    let secrets = &run.secrets;
+    let secret = |b: &[u8]| !secrets.scan(b).is_empty() || secrets.holds_piece(b);
+    let (recon, note) = super::recon::finish(lua, &names, &secret);
+    log.recon = recon;
+    log.recon_note = note;
+    if log.total == 0 && log.buffers.is_empty() && log.findings.is_empty() && log.counted.is_empty() && log.recon.is_empty() {
         // Nothing went through the data trace: no section, no summary field.
         return;
     }

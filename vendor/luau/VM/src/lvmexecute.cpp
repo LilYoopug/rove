@@ -164,7 +164,7 @@ LUAU_FASTFLAG(LuauRuntimeFeedback)
     { \
         if (SingleStep) \
             dtab = (L->global->cb.debugstep || ((L->rovecalls & ROVE_THREAD_ENVLOG) && (cl->l.p->execflags & PEF_ROVE_ENVLOG) && \
-                                                   (L->rovecalls & ROVE_THREAD_ENVPENDING) && int(L->ci - L->base_ci) <= L->rovependingci)) \
+                                                   (rove_envrecon_on || ((L->rovecalls & ROVE_THREAD_ENVPENDING) && int(L->ci - L->base_ci) <= L->rovependingci)))) \
                        ? kStepAll \
                    : ((L->rovecalls & ROVE_THREAD_ENVLOG) && (cl->l.p->execflags & PEF_ROVE_ENVLOG)) ? kHookTable \
                                                                                                      : kDispatchTable; \
@@ -191,6 +191,10 @@ extern "C" lua_CFunction rove_default_namecall = nullptr;
 extern "C" bool rove_envlog_ops[256];
 extern "C" void rove_envlog_op(lua_State* L, const Instruction* pc);
 extern "C" bool rove_is_builtin_index(lua_CFunction fn);
+// Rove env logger, reconstruction trace (vm_envlog_recon.h): while a run
+// records one, every op of the script's code reaches its hook first.
+extern "C" bool rove_envrecon_on;
+extern "C" void rove_envlog_recon_op(lua_State* L, const Instruction* pc);
 
 // Rove: the C function a hookfunction'd C closure runs (set by rust-runtime-sys
 // vm_closures.cpp), and the call that swaps a hooked method for its original.
@@ -396,6 +400,8 @@ reentry:
             // Rove env logger: the run's threads in the script's own code
             // (rust-runtime-sys vm_envlog.cpp). A plain call: no hook frame,
             // no lua_Debug, nothing a script can observe.
+            if (rove_envrecon_on && (L->rovecalls & ROVE_THREAD_ENVLOG) && (cl->l.p->execflags & PEF_ROVE_ENVLOG))
+                VM_PROTECT(rove_envlog_recon_op(L, pc));
             if ((L->rovecalls & ROVE_THREAD_ENVLOG) && (cl->l.p->execflags & PEF_ROVE_ENVLOG) &&
                 (rove_envlog_ops[LUAU_INSN_OP(*pc)] ||
                     ((L->rovecalls & ROVE_THREAD_ENVPENDING) && int(L->ci - L->base_ci) <= L->rovependingci)))

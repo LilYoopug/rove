@@ -13,5 +13,9 @@ algorithm substrings). r09 is the negative test (a branch seen only one way must
 `feistel-recon.luau` / `rc4-recon.luau`: hand-written mocks of the emitted reconstruction; both run in
 the worker and reproduce the recorded outputs.
 
-Run: `gen/runall.sh <worker> <outdir> scripts/*.luau` (uses ~/relcheck/envfix3/repro/run.py).
+Run: `gen/runall.sh <worker> <outdir> scripts/*.luau` (uses ~/relcheck/envfix3/repro/run.py), then
+`gen/check.py expected.json <outdir>`: every variant's reconstruction against expected.json (verified or
+not, the structure / algorithm substrings, the checked Feistel inverse). The unit test
+`rust_host::envlog::recon::tests::recon_files` (ROVE_RECON_FILES=a:b ROVE_RECON_OUT=dir) writes
+`<script>.recon` + `<script>.lua` that check.py reads the same way.
 Baseline (crypto build efee5bda5): every variant prints the same outputs as its plain form.

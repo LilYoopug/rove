@@ -1,16 +1,239 @@
 {
-  "_doc": "envrecon corpus expectations (31 Dec). Variants: plain (tests/plain), 1l (obf.py oneline), vm (obf.py vm: XOR-encrypted source in a buffer, loadstring'd, builtins through tables), mkvm (mkvm2.py: every script function a closure of one interpreter proto, registers in tables). verify = the log's reconstruction must say verified for that variant; no_verify = it must NOT say verified (status partial or none). structure/alg/rounds: substrings the reconstruction header must contain. Outputs are compared with the run's own recorded outputs (r00 uses math.random).",
-  "r00-feistel":        {"variants": ["plain", "1l", "vm", "mkvm"], "verify": ["plain", "1l", "vm", "mkvm"], "structure": ["Feistel network", "12 rounds", "8-bit halves"], "captured": ["keys", "math.random"], "inverse": true},
-  "r01-xor-visibility": {"variants": ["plain", "1l", "vm", "mkvm"], "verify": ["plain", "1l", "vm", "mkvm"], "alg": ["repeating-key XOR"], "structure": ["stream", "key[(i - 1) % #key + 1]"], "also": ["hex encoding"]},
-  "r02-rc4":            {"variants": ["plain", "1l", "vm", "mkvm"], "verify": ["plain", "1l", "vm", "mkvm"], "alg": ["RC4"], "structure": ["KSA", "PRGA", "for n = 1, #data"]},
-  "r03-tea":            {"variants": ["plain", "1l", "vm", "mkvm"], "verify": ["plain", "1l", "vm", "mkvm"], "alg": ["TEA"], "structure": ["32 rounds", "0x9E3779B9"]},
-  "r04-xtea":           {"variants": ["plain", "1l", "vm"], "verify": ["plain", "1l", "vm"], "alg": ["XTEA"], "structure": ["32 rounds", "bit32.band(sum, 3)"]},
-  "r05-toy-spn":        {"variants": ["plain", "1l", "vm"], "verify": ["plain"], "structure": ["substitution-permutation network", "4 rounds", "S-box", "256 entries"]},
-  "r06-lcg-stream":     {"variants": ["plain", "1l", "vm", "mkvm"], "verify": ["plain", "1l", "vm", "mkvm"], "alg": ["LCG", "214013", "2531011"], "structure": ["keystream XOR"]},
-  "r06b-lcg-methods":   {"variants": ["plain", "1l", "vm"], "verify": ["plain"], "alg": ["LCG", "1664525", "1013904223"], "structure": ["state", "self.state"]},
-  "r07-custom-b64":     {"variants": ["plain", "1l", "vm"], "verify": [], "alg": ["base64", "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA9876543210-_"]},
-  "r08-aes128":         {"variants": ["plain", "1l", "vm"], "verify": [], "alg": ["AES-128"], "structure": ["10 rounds", "key expansion", "0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1B, 0x36"]},
-  "r09-branch-trap":    {"variants": ["plain", "1l", "vm"], "no_verify": ["plain", "1l", "vm"], "structure": ["branch", "only one way"]},
-  "r10-stateful-nonce": {"variants": ["plain", "1l", "vm"], "verify": ["plain", "1l", "vm"], "structure": ["state", "nonce", "in order"]},
-  "_perf": {"~/relcheck/envfix3/OWNER-obfuscated_test.lua": "baseline 10.3 s run (13.8 s wall, idle 2) on efee5bda5 under load 34; recon may add at most ~1 s", "~/luraph-agents/sam-obfuscated.lua": "baseline 3.5 s run (6.7 s wall); recon may add at most ~1 s"}
+ "_doc": "envrecon corpus expectations (31 Dec). Variants: plain (tests/plain), 1l (obf.py oneline), vm (obf.py vm: XOR-encrypted source in a buffer, loadstring'd, builtins through tables), mkvm (mkvm2.py: every script function a closure of one interpreter proto, registers in tables). verify = the log's reconstruction must say verified for that variant; no_verify = it must NOT say verified (status partial or none). structure/alg/rounds: substrings the reconstruction header must contain. Outputs are compared with the run's own recorded outputs (r00 uses math.random). <variant>_structure (e.g. mkvm_structure) replaces structure for that variant: mkvm keeps no debug names, so name-dependent strings (for n = 1, #data) cannot appear there.",
+ "r00-feistel": {
+  "variants": [
+   "plain",
+   "1l",
+   "vm",
+   "mkvm"
+  ],
+  "verify": [
+   "plain",
+   "1l",
+   "vm",
+   "mkvm"
+  ],
+  "structure": [
+   "Feistel network",
+   "12 rounds",
+   "8-bit halves"
+  ],
+  "captured": [
+   "keys",
+   "math.random"
+  ],
+  "inverse": true
+ },
+ "r01-xor-visibility": {
+  "variants": [
+   "plain",
+   "1l",
+   "vm",
+   "mkvm"
+  ],
+  "verify": [
+   "plain",
+   "1l",
+   "vm",
+   "mkvm"
+  ],
+  "alg": [
+   "repeating-key XOR"
+  ],
+  "structure": [
+   "stream",
+   "key[(i - 1) % #key + 1]"
+  ],
+  "also": [
+   "hex encoding"
+  ]
+ },
+ "r02-rc4": {
+  "variants": [
+   "plain",
+   "1l",
+   "vm",
+   "mkvm"
+  ],
+  "verify": [
+   "plain",
+   "1l",
+   "vm",
+   "mkvm"
+  ],
+  "alg": [
+   "RC4"
+  ],
+  "structure": [
+   "KSA",
+   "PRGA",
+   "for n = 1, #data"
+  ],
+  "mkvm_structure": [
+   "KSA",
+   "PRGA"
+  ]
+ },
+ "r03-tea": {
+  "variants": [
+   "plain",
+   "1l",
+   "vm",
+   "mkvm"
+  ],
+  "verify": [
+   "plain",
+   "1l",
+   "vm",
+   "mkvm"
+  ],
+  "alg": [
+   "TEA"
+  ],
+  "structure": [
+   "32 rounds",
+   "0x9E3779B9"
+  ]
+ },
+ "r04-xtea": {
+  "variants": [
+   "plain",
+   "1l",
+   "vm"
+  ],
+  "verify": [
+   "plain",
+   "1l",
+   "vm"
+  ],
+  "alg": [
+   "XTEA"
+  ],
+  "structure": [
+   "32 rounds",
+   "bit32.band(sum, 3)"
+  ]
+ },
+ "r05-toy-spn": {
+  "variants": [
+   "plain",
+   "1l",
+   "vm"
+  ],
+  "verify": [
+   "plain"
+  ],
+  "structure": [
+   "substitution-permutation network",
+   "4 rounds",
+   "S-box",
+   "256 entries"
+  ]
+ },
+ "r06-lcg-stream": {
+  "variants": [
+   "plain",
+   "1l",
+   "vm",
+   "mkvm"
+  ],
+  "verify": [
+   "plain",
+   "1l",
+   "vm",
+   "mkvm"
+  ],
+  "alg": [
+   "LCG",
+   "214013",
+   "2531011"
+  ],
+  "structure": [
+   "keystream XOR"
+  ]
+ },
+ "r06b-lcg-methods": {
+  "variants": [
+   "plain",
+   "1l",
+   "vm"
+  ],
+  "verify": [
+   "plain"
+  ],
+  "alg": [
+   "LCG",
+   "1664525",
+   "1013904223"
+  ],
+  "structure": [
+   "state",
+   "self.state"
+  ]
+ },
+ "r07-custom-b64": {
+  "variants": [
+   "plain",
+   "1l",
+   "vm"
+  ],
+  "verify": [],
+  "alg": [
+   "base64",
+   "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA9876543210-_"
+  ]
+ },
+ "r08-aes128": {
+  "variants": [
+   "plain",
+   "1l",
+   "vm"
+  ],
+  "verify": [],
+  "alg": [
+   "AES-128"
+  ],
+  "structure": [
+   "10 rounds",
+   "key expansion",
+   "0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1B, 0x36"
+  ]
+ },
+ "r09-branch-trap": {
+  "variants": [
+   "plain",
+   "1l",
+   "vm"
+  ],
+  "no_verify": [
+   "plain",
+   "1l",
+   "vm"
+  ],
+  "structure": [
+   "branch",
+   "only one way"
+  ]
+ },
+ "r10-stateful-nonce": {
+  "variants": [
+   "plain",
+   "1l",
+   "vm"
+  ],
+  "verify": [
+   "plain",
+   "1l",
+   "vm"
+  ],
+  "structure": [
+   "state",
+   "nonce",
+   "in order"
+  ]
+ },
+ "_perf": {
+  "~/relcheck/envfix3/OWNER-obfuscated_test.lua": "baseline 10.3 s run (13.8 s wall, idle 2) on efee5bda5 under load 34; recon may add at most ~1 s",
+  "~/luraph-agents/sam-obfuscated.lua": "baseline 3.5 s run (6.7 s wall); recon may add at most ~1 s"
+ }
 }

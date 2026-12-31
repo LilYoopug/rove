@@ -366,3 +366,26 @@ pub(crate) fn section(c: &CryptoLog) -> Vec<String> {
     }
     v
 }
+
+/// The reconstructed algorithms (envrecon): a header of comments, then the
+/// runnable `do ... end` block of each.
+pub(crate) fn recon(r: &mut super::blocks::Renderer, c: &CryptoLog) {
+    if let Some(n) = &c.recon_note {
+        r.comment_line(n);
+    }
+    let total = c.recon.len();
+    for (i, a) in c.recon.iter().enumerate() {
+        r.blank_line();
+        r.comment_line(&format!("===== reconstructed algorithm {} of {}: {} ({}: {}) =====", i + 1, total, a.name, a.status, a.detail));
+        for s in &a.structure {
+            r.comment_line(&format!("structure: {s}"));
+        }
+        for n in &a.notes {
+            r.comment_line(n);
+        }
+        r.comment_line(&format!("rebuilt from {} recorded operations (the VM's dataflow, not the source text); run this block to replay the recorded calls", thousands(a.ops)));
+        for l in &a.code {
+            r.raw_line(l);
+        }
+    }
+}

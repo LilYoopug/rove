@@ -278,6 +278,35 @@ pub struct CryptoLog {
     /// Fast calls of untraced builtins, by name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub counted: Vec<(String, u64)>,
+    /// Algorithms rebuilt from the run's VM dataflow (envrecon), runnable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recon: Vec<ReconAlg>,
+    /// What the reconstruction trace saw (ops, cut), when it ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recon_note: Option<String>,
+}
+
+/// One reconstructed algorithm (envrecon): Lua that reproduces what a script
+/// function computed, rebuilt from the values the VM recorded (not from the
+/// source text), and how it was checked.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReconAlg {
+    /// The function's name (debug info) or what it is called by.
+    pub name: String,
+    /// "verified" (every recorded call reproduced, nothing unseen) or "partial".
+    pub status: String,
+    /// The header's detail: what reproduced what, or what differed.
+    pub detail: String,
+    /// Named structure and algorithm lines.
+    pub structure: Vec<String>,
+    /// Why it is partial, and other remarks.
+    pub notes: Vec<String>,
+    /// The reconstruction: a `do ... end` block, runnable on its own.
+    pub code: Vec<String>,
+    /// Recorded operations it was rebuilt from.
+    pub ops: u64,
+    pub calls: u32,
+    pub matched: u32,
 }
 
 /// The constants of one proto (code-order numbers, long strings).
