@@ -658,7 +658,7 @@ mod integration_tests {
         snapshot["services"] = json!({"Workspace":"workspace"});
         snapshot["script_sources"] = first;
         let mut vm = crate::runtime_owner::Runtime::new(snapshot, 64).unwrap();
-        let result = vm.execute_control("return require(workspace.m19)".into(), 5000).unwrap();
+        let result = vm.execute_control("return require(workspace.m19)".into(), 2000).unwrap();
         crate::runtime_owner::successful(&result).unwrap();
         assert_eq!(result["values"][0].as_f64(), Some(19.0), "{result}");
     }
