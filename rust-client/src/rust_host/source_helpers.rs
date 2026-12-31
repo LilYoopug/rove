@@ -45,6 +45,8 @@ struct LocalState {
     folders: HashSet<String>,
     assets: HashMap<String, (String, u64)>,
     console: Vec<(String, String)>,
+    /// Lines past the console's per-drain cap (counted, said once at the next drain).
+    console_dropped: u64,
     clipboard: Option<String>,
     fflags: HashMap<String, FFlagValue>,
     game_get_objects: Option<mlua::RegistryKey>,
@@ -411,10 +413,42 @@ fn err(message: impl Into<String>) -> mlua::Error {
     mlua::Error::RuntimeError(message.into())
 }
 
+/// Lines kept between two drains; past it a line is dropped and counted (memory stays bounded,
+/// and the script goes on: real Roblox never errors on a print).
+const CONSOLE_MAX: usize = 4096;
+/// The longest console line kept; a longer one is cut with a note.
+const CONSOLE_LINE_MAX: usize = 16 * 1024;
+
+/// Queues one console line, or counts it as dropped when the queue is full.
+fn console_push(state: &mut LocalState, level: &str, text: String) {
+    if state.console.len() >= CONSOLE_MAX {
+        state.console_dropped += 1;
+        return;
+    }
+    let text = if text.len() > CONSOLE_LINE_MAX {
+        let mut end = CONSOLE_LINE_MAX;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}… (line cut: {} bytes in all)", &text[..end], text.len())
+    } else {
+        text
+    };
+    state.console.push((level.to_owned(), text));
+}
+
 /// Drains captured print/warn records for an optional local UI adapter.
 pub fn drain_console(lua: &Lua) -> Vec<(String, String)> {
     lua.app_data_mut::<Rc<RefCell<LocalState>>>()
-        .map(|state| std::mem::take(&mut state.borrow_mut().console))
+        .map(|state| {
+            let mut state = state.borrow_mut();
+            let mut out = std::mem::take(&mut state.console);
+            if state.console_dropped > 0 {
+                out.push(("warn".to_owned(), format!("-- {} console lines dropped (more than {CONSOLE_MAX} at once)", state.console_dropped)));
+                state.console_dropped = 0;
+            }
+            out
+        })
         .unwrap_or_default()
 }
 
@@ -3870,12 +3904,9 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
             lua.create_function(move |lua, args: Variadic<Value>| {
                 let text = tostring_all(lua, args)?;
                 let mut state = state.borrow_mut();
-                if state.console.len() >= 4096 {
-                    return Err(err("console event limit exceeded"));
-                }
                 // Luau strings can contain arbitrary bytes. Only the text UI
                 // needs UTF-8; MessageOut must retain the original bytes.
-                state.console.push((level.to_owned(), String::from_utf8_lossy(&text).into_owned()));
+                console_push(&mut state, level, String::from_utf8_lossy(&text).into_owned());
                 drop(state);
                 if let Some(world) = world.upgrade() { message_out(lua, &world, &text, level == "warn")?; }
                 Ok(())
@@ -3894,10 +3925,7 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
                 super::scheduler::thread_identity(lua)
             );
             let mut state = identity_console.borrow_mut();
-            if state.console.len() >= 4096 {
-                return Err(err("console event limit exceeded"));
-            }
-            state.console.push(("info".to_owned(), text.clone()));
+            console_push(&mut state, "info", text.clone());
             drop(state);
             if let Some(world) = identity_world.upgrade() { message_out(lua, &world, text.as_bytes(), false)?; }
             Ok(())
@@ -4394,10 +4422,7 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
                     None => text_str.to_owned(),
                 };
                 let mut st = state_msgbox.borrow_mut();
-                if st.console.len() >= 4096 {
-                    return Err(err("console event limit exceeded"));
-                }
-                st.console.push(("info".to_owned(), formatted));
+                console_push(&mut st, "info", formatted);
                 Ok(1i64)
             },
         )?,

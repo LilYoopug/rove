@@ -1412,7 +1412,7 @@ impl Vm {
             } else {
                 format!("{text}\n")
             };
-            let room = (64usize * 1024).saturating_sub(output.len());
+            let room = OUTPUT_ROOM.saturating_sub(output.len());
             let mut take = line.len().min(room);
             while !line.is_char_boundary(take) {
                 take -= 1;
@@ -1430,7 +1430,7 @@ impl Vm {
                     if let Some(Json::String(text)) = fields.remove("output") {
                         if !text.is_empty() {
                             let line = format!("[Actor {id}] {text}");
-                            let room = (64usize * 1024).saturating_sub(output.len());
+                            let room = OUTPUT_ROOM.saturating_sub(output.len());
                             let mut take = line.len().min(room);
                             while !line.is_char_boundary(take) {
                                 take -= 1;
@@ -1739,3 +1739,8 @@ mod tests;
 #[cfg(test)]
 #[path = "session_actor_fairness_tests.rs"]
 mod actor_fairness_tests;
+
+/// A frame reply's console text, at most: the whole reply must stay under the dashboard's
+/// 64 KiB event limit (past it the reply is replaced by a notice and every line of that frame
+/// is lost, E2 #28), so a frame with more output is cut and says so (`output_truncated`).
+const OUTPUT_ROOM: usize = 48 * 1024;
