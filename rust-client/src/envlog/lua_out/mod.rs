@@ -206,6 +206,7 @@ fn render_pass(log: &EnvLog, opts: &LuaOptions, an: &analyze::Analysis, force_r:
         for line in trace::section(c) {
             r.comment_line(&line);
         }
+        trace::recon(&mut r, c);
     }
     r.blank_line();
     let foot = footer(log);

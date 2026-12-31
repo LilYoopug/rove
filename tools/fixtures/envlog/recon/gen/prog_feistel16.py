@@ -1,0 +1,22 @@
+# r12 (review, unseen): Feistel, 16 rounds, 16-bit halves, key K[(round*3)%4+1]
+M = P(vararg=True)
+KT = M.local("K", M.newt())
+for i, w in enumerate((0x1F2E, 0x3D4C, 0x5B6A, 0x7988), 1):
+    M.si(KT, M.k(i), M.k(w))
+FP = P(params=["r", "round"])
+B = lambda *a: FP.lib("bit32", *a)
+k = FP.local("k", FP.gi(FP.v("K"), FP.add(FP.mod(FP.mul(FP.v("round"), FP.k(3)), FP.k(4)), FP.k(1))))
+t = FP.local("t", B("band", FP.add(FP.mul(FP.v("r"), FP.k(31)), k), FP.k(0xFFFF)))
+FP.set("t", B("bxor", t, B("rshift", t, FP.k(7))))
+FP.ret(B("band", B("bxor", t, B("lshift", t, FP.k(2))), FP.k(0xFFFF)))
+Ff = M.local("F", M.clos(FP))
+E = P(params=["L", "R"])
+def body():
+    tmp = E.local("tmp", E.v("L"))
+    E.set("L", E.v("R"))
+    E.set("R", E.lib("bit32", "bxor", tmp, E.call(E.v("F"), E.v("R"), E.v("round"))))
+E.loop("round", 0, 15, body)
+E.ret(E.v("L"), E.v("R"))
+Ef = M.local("feistel16", M.clos(E))
+a, b = M.call(Ef, M.k(0x6665), M.k(0x6973), n=2)
+M.pr("U2", M.lib("string", "format", M.k("%04x%04x"), a, b))

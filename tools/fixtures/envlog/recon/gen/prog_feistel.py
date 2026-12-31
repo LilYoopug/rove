@@ -1,0 +1,27 @@
+# r00 Feistel (owner's test) for mkvm2.py
+M = P(vararg=True)
+keys = M.local("keys", M.newt())
+for i in (1, 2, 3):
+    M.si(keys, M.k(i), M.lib("math", "random", M.k(0), M.k(65535)))
+mix = P(params=["value", "round"])
+v, r = mix.v("value"), mix.v("round")
+k = mix.local("k", mix.gi(mix.v("keys"), mix.add(mix.mod(mix.sub(r, mix.k(1)), mix.ln(mix.v("keys"))), mix.k(1))))
+x = mix.local("x", mix.mod(mix.add(mix.add(mix.mul(v, mix.k(197)), k), mix.mul(r, mix.k(313))), mix.k(65536)))
+mix.set("x", mix.lib("bit32", "bxor", x, mix.lib("bit32", "rshift", x, mix.k(5))))
+mix.set("x", mix.lib("bit32", "bxor", x, mix.lib("bit32", "lshift", x, mix.k(3))))
+mix.ret(mix.mod(x, mix.k(256)))
+mixf = M.local("mix", M.clos(mix))
+enc = P(params=["left", "right"])
+def body():
+    t = enc.local("tmp", enc.v("left"))
+    enc.set("left", enc.v("right"))
+    enc.set("right", enc.lib("bit32", "bxor", t, enc.call(enc.v("mix"), enc.v("right"), enc.v("round"))))
+enc.loop("round", 1, 12, body)
+enc.ret(enc.lib("string", "char", enc.v("left"), enc.v("right")))
+encf = M.local("encrypt", M.clos(enc))
+ct = M.local("encrypted", M.call(encf, M.k(104), M.k(105)))
+out = M.local("output", M.newt())
+def hexb():
+    M.si(out, M.v("i"), M.lib("string", "format", M.k("%02X"), M.lib("string", "byte", ct, M.v("i"))))
+M.loop("i", 1, 2, hexb)
+M.pr("Ciphertext:", M.lib("table", "concat", out))

@@ -810,7 +810,7 @@ static void freeobj(lua_State* L, GCObject* o, lua_Page* page)
     if (LUAU_UNLIKELY(L->global->rovepins != NULL))
     {
         uint8_t tt = o->gch.tt;
-        if (tt == LUA_TFUNCTION || tt == LUA_TTABLE || tt == LUA_TUSERDATA)
+        if (tt == LUA_TFUNCTION || tt == LUA_TTABLE || tt == LUA_TUSERDATA || tt == LUA_TSTRING || tt == LUA_TBUFFER)
             rove_envlog_freeobj(L->global, o);
     }
     switch (o->gch.tt)

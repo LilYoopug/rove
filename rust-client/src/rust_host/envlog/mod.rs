@@ -17,6 +17,7 @@ pub(crate) mod convert;
 pub(crate) mod crypto;
 pub(crate) mod flush;
 pub(crate) mod raw;
+pub(crate) mod recon;
 pub(crate) mod simulate;
 #[cfg(test)]
 mod tests;
@@ -122,6 +123,8 @@ pub struct Options {
     /// envbig: where the log goes past its first window (no event cap, no .lua cut). Without
     /// it (an older rove-web, the CLI) the old cap and cut stay.
     pub spill: Option<crate::envlog::spill::SpillOpts>,
+    /// The reconstruction trace (recon/): "on" (default in sandbox runs), "off", "deep".
+    pub recon: String,
 }
 
 impl Default for Options {
@@ -142,6 +145,7 @@ impl Default for Options {
             quiet: Vec::new(),
             loud: Vec::new(),
             spill: None,
+            recon: "on".into(),
         }
     }
 }
@@ -502,6 +506,10 @@ fn start_inner(lua: &Lua, function: &Function, env: &Table, source: &str, mut op
     run.flush.source = Some(source.to_owned());
     crypto::start(lua, &run.opts);
     collect_names(lua, env, &mut run).map_err(e)?;
+    let recon_mode = if run.opts.trace == "deep" && run.opts.recon == "on" { "deep".to_string() } else { run.opts.recon.clone() };
+    if let Some(mult) = recon::wanted(&run.opts.mode, &recon_mode, source.len()) {
+        recon::start(lua, mult);
+    }
     // Mark the root tree (chunk 0); calls into it are not events.
     unsafe {
         lua.exec_raw::<()>((function.clone(),), |state| {
@@ -1871,6 +1879,15 @@ fn summary(log: &EnvLog) -> Json {
     // Optional (envcrypto): the page ignores fields it does not know.
     if let Some(c) = log.crypto.as_deref() {
         out["crypto"] = crypto::summary(c);
+        // Optional (envrecon): the reconstructed algorithms, by name and status.
+        if !c.recon.is_empty() && out["crypto"].is_object() {
+            out["crypto"]["recon"] = Json::Array(
+                c.recon
+                    .iter()
+                    .map(|a| serde_json::json!({"name": a.name, "status": a.status, "detail": a.detail, "structure": a.structure, "calls": a.calls, "matched": a.matched}))
+                    .collect(),
+            );
+        }
     }
     out
 }
