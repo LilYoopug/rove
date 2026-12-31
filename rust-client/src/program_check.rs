@@ -9,7 +9,14 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{fmt, fs, io::Read, path::Path};
 
+/// Largest packet-155 ProgramCheck program.
 const MAX_PROGRAM: usize = 128 * 1024;
+/// Largest signed game script: the bound for any script
+/// (`bytecode_format::MAX_BYTES`). Places ship signed scripts well past the
+/// ProgramCheck bound, all with the V1 envelope: on 29 Dec Blox Fruits sent 37
+/// over 128 KiB in one session (largest 1,337,299 bytes) and place 10449761463
+/// sent 50 (largest 3,637,692 bytes).
+pub const MAX_SIGNED_SCRIPT: usize = crate::bytecode_format::MAX_BYTES;
 const TRAILER: usize = 24;
 const COEFFICIENTS: usize = 8257;
 const TABLE_HASH: &str = "0b6cdf37e5817b29638fe705319618df725ffd2aafc0491d768ab6f162f42c3c";
@@ -153,8 +160,17 @@ impl PublicTrust {
             .into_boxed_slice();
         Ok(Self { coefficients })
     }
+    /// Verify a ProgramCheck program (bounded by the packet-155 limit).
     pub fn verify(&self, original: &[u8]) -> Result<()> {
-        if !(0x118..=MAX_PROGRAM).contains(&original.len()) {
+        self.verify_within(original, MAX_PROGRAM)
+    }
+    /// Verify a signed game script: the same signature check, with the
+    /// script size bound.
+    pub fn verify_script(&self, original: &[u8]) -> Result<()> {
+        self.verify_within(original, MAX_SIGNED_SCRIPT)
+    }
+    fn verify_within(&self, original: &[u8], limit: usize) -> Result<()> {
+        if !(0x118..=limit).contains(&original.len()) {
             return Err(ProgramError("signed-program-size-outside-bounds"));
         }
         if original[0] == 0 {
@@ -478,6 +494,70 @@ mod tests {
             trust.verify(&original).unwrap_err().0,
             "signature-verification-failed"
         );
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    /// A V1-signed program of `len` bytes and a trust whose public map gives
+    /// its digest for the all-zero signature: the signature check runs in
+    /// full, only with a table made for this body.
+    pub(crate) fn signed(len: usize) -> (Vec<u8>, PublicTrust) {
+        let mut original: Vec<u8> = (0..len).map(|i| (i % 251) as u8 | 1).collect();
+        let at = len - TRAILER;
+        original[at..].fill(0);
+        original[at + 16..at + 20].copy_from_slice(&0x74171870u32.to_le_bytes());
+        original[at + 20..].copy_from_slice(&[0x32, 0xc4, 0x6a, 1]);
+        let digest = blake3::hash(&original[..at]);
+        let mut constant = [0u8; 16];
+        constant[..12].copy_from_slice(&digest.as_bytes()[4..16]);
+        let mut coefficients = vec![0u128; COEFFICIENTS];
+        coefficients[0] = u128::from_le_bytes(constant);
+        (original, PublicTrust { coefficients: coefficients.into_boxed_slice() })
+    }
+
+}
+
+#[cfg(test)]
+mod script_size_tests {
+    use super::*;
+    use super::test_support::signed;
+
+    #[test]
+    fn a_signed_script_just_over_the_program_check_limit_runs_and_tampering_still_fails() {
+        let (mut original, trust) = signed(MAX_PROGRAM + 1);
+        trust.verify_script(&original).unwrap();
+        // ProgramCheck programs keep their own 128 KiB bound.
+        assert_eq!(trust.verify(&original).unwrap_err().0, "signed-program-size-outside-bounds");
+        original[100] ^= 2;
+        assert_eq!(trust.verify_script(&original).unwrap_err().0, "signature-verification-failed");
+    }
+
+    #[test]
+    fn the_largest_measured_script_verifies_and_the_script_bound_still_holds() {
+        let (original, trust) = signed(3_637_692);
+        trust.verify_script(&original).unwrap();
+        let (original, trust) = signed(MAX_SIGNED_SCRIPT);
+        trust.verify_script(&original).unwrap();
+        let (original, trust) = signed(MAX_SIGNED_SCRIPT + 1);
+        assert_eq!(trust.verify_script(&original).unwrap_err().0, "signed-program-size-outside-bounds");
+    }
+
+    #[test]
+    fn another_envelope_or_version_is_still_refused_for_scripts() {
+        let (original, trust) = signed(MAX_PROGRAM + 1);
+        let at = original.len() - TRAILER;
+        let mut other = original.clone();
+        other[at + 20] ^= 0x10;
+        assert_eq!(trust.verify_script(&other).unwrap_err().0, "unrecognized-signature-envelope");
+        let mut v2 = original.clone();
+        v2[at + 23] = 2;
+        assert_eq!(trust.verify_script(&v2).unwrap_err().0, "unsupported-signature-version");
+        let mut tag = original;
+        tag[at + 16] ^= 1;
+        assert_eq!(trust.verify_script(&tag).unwrap_err().0, "signature-envelope-tag-mismatch");
     }
 }
 

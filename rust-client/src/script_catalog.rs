@@ -13,14 +13,15 @@ use std::{
     path::Path,
 };
 const MAX_CODE: usize = crate::bytecode_format::MAX_BYTES;
-// Initial snapshots are validated against 16 MiB by runtime_sources and lifecycle
-// (and 8 MiB overall by Vm::new); live delta updates bypass the initial snapshot cap
-// and store bytecode zstd-compressed in world::CatalogEntry, allowing up to 64 MiB
-// of cumulative uncompressed catalog accounting while keeping any single delta JSON
-// comfortably under World::apply_delta_in_place's 32 MiB json_fits bound.
-const MAX_INITIAL_CATALOG: usize = 16 * 1024 * 1024;
-const MAX_CATALOG: usize = 64 * 1024 * 1024;
-const MAX_DELTA_JSON: usize = 24 * 1024 * 1024;
+// One budget for the whole session catalog, initial frame and later updates
+// alike, counted as raw bytecode and source (the VM keeps bytecode zstd
+// compressed in world::CatalogEntry, so it holds less). The catalog travels
+// beside the world delta and the snapshot, so their JSON bounds don't count it
+// (World::apply_delta_in_place, Vm::new). A place's scripts arrive in a few big
+// receipts, so no update has a bound of its own: one used to (24 MiB of JSON),
+// and the scripts past it never ran. Blox Fruits needed about 66 MB for 8265
+// scripts on 29 Dec, past the old 64 MiB; twice that leaves room.
+pub(crate) const MAX_CATALOG: usize = 128 * 1024 * 1024;
 const BLOCKED_RESERVE: usize = 16384 * 64;
 
 struct ByteCount(usize);
@@ -143,7 +144,7 @@ fn prepared(
     if !short {
         trust
             .ok_or("public_trust_unavailable")?
-            .verify(original)
+            .verify_script(original)
             .map_err(|e| e.to_string())?;
     }
     let normalized = bytecode_format::normalize(original, Some(203)).map_err(|e| e.to_string())?;
@@ -226,14 +227,19 @@ fn prepare(props: &Value, trust: Option<&PublicTrust>, allow_small: bool) -> Val
                 break;
             }
             count += 1;
+            let mut unpacked_failure = None;
             if let Ok(unpacked) = unpack_container(&raw) {
-                if let Ok(v) = prepared(&unpacked, &raw, field, trust, allow_small) {
-                    return v;
+                match prepared(&unpacked, &raw, field, trust, allow_small) {
+                    Ok(v) => return v,
+                    Err(e) => unpacked_failure = Some(e),
                 }
             }
             match prepared(&raw, &raw, field, trust, false) {
                 Ok(v) => return v,
-                Err(e) => failure = json!({"reason":e,"origin":field,"input_sha256":hash(&raw)}),
+                // A container that unpacked is refused for what its program
+                // failed, not for its packed bytes read as a program (that
+                // read as an "unrecognized-signature-envelope").
+                Err(e) => failure = json!({"reason":unpacked_failure.unwrap_or(e),"origin":field,"input_sha256":hash(&raw)}),
             }
         }
     }
@@ -257,6 +263,9 @@ pub(crate) struct Catalog {
     trust: Option<PublicTrust>,
     allow_small: bool,
     kept: HashMap<String, Kept>,
+    /// Scripts held back because the budget was full, with the bytes each
+    /// needs: prepared again once removals make room for them.
+    waiting: HashMap<String, usize>,
     bytes: usize,
     preparations: u64,
 }
@@ -270,6 +279,7 @@ impl Catalog {
             .ok(),
             allow_small,
             kept: HashMap::new(),
+            waiting: HashMap::new(),
             bytes: 0,
             preparations: 0,
         }
@@ -288,6 +298,7 @@ impl Catalog {
         if initial {
             // A new VM starts empty: describe every script again.
             self.kept = HashMap::new();
+            self.waiting = HashMap::new();
             self.bytes = 0;
             view.for_each_node(|n| {
                 if matches!(n.class_name(), "Script" | "LocalScript" | "ModuleScript") {
@@ -313,22 +324,50 @@ impl Catalog {
                 }
             }
         }
+        // Held-back scripts get another try when the budget has room for them
+        // (removals in this update are counted when they come up below).
+        let mut retry = BTreeSet::new();
+        if !initial && !self.waiting.is_empty() {
+            let freed: usize = ids
+                .iter()
+                .filter(|id| view.lookup_node(id).is_none())
+                .filter_map(|id| self.kept.get(id).map(|k| k.size))
+                .sum();
+            let room = (MAX_CATALOG - BLOCKED_RESERVE).saturating_sub(self.bytes.saturating_sub(freed));
+            // Most frames have no room: then skip copying and sorting the ids.
+            let smallest = self.waiting.values().copied().min().unwrap_or(usize::MAX);
+            let mut waiting: Vec<_> = if smallest <= room {
+                self.waiting.iter().map(|(id, need)| (id.clone(), *need)).collect()
+            } else {
+                Vec::new()
+            };
+            waiting.sort();
+            let mut claimed = 0usize;
+            for (id, need) in waiting {
+                if claimed + need <= room {
+                    claimed += need;
+                    retry.insert(id.clone());
+                    ids.insert(id);
+                }
+            }
+        }
         let mut upsert = Map::new();
         let mut removed = Vec::new();
-        // Reserve wrapper overhead for `{"$catalog_delta":true,"upsert":{},"remove":[]}`
-        // plus exact removed-id JSON bytes and worst-case remaining blocked-entry JSON bytes
-        // (`59` bytes value + up to `256` bytes id + `5` bytes punctuation = `320` bytes/entry).
-        let mut delta_json_bytes = 64usize;
-        let mut remaining = ids.len();
-        for id in ids {
-            remaining -= 1;
+        // Removals first, so the room they free is there for the held-back
+        // scripts retried in this same update, whatever their ids sort as.
+        let (gone, present): (Vec<_>, Vec<_>) = ids.into_iter().partition(|id| {
+            view.lookup_node(id)
+                .filter(|n| matches!(n.class_name(), "Script" | "LocalScript" | "ModuleScript"))
+                .is_none()
+        });
+        for id in gone.into_iter().chain(present) {
             let node = view
                 .lookup_node(&id)
                 .filter(|n| matches!(n.class_name(), "Script" | "LocalScript" | "ModuleScript"));
             let Some(node) = node else {
+                self.waiting.remove(&id);
                 if let Some(k) = self.kept.remove(&id) {
                     self.bytes -= k.size;
-                    delta_json_bytes += id.len() + 3;
                     removed.push(Value::String(id));
                 }
                 continue;
@@ -341,7 +380,7 @@ impl Catalog {
             let props = Value::Object(props_map);
             let digest = json_sha256(&(raw.created_sequence(), &props, node.name().ok()))
                 .map_err(|e| e.to_string())?;
-            if self.kept.get(&id).map(|k| k.digest) == Some(digest) {
+            if self.kept.get(&id).map(|k| k.digest) == Some(digest) && !retry.contains(&id) {
                 continue;
             }
             if !self.kept.contains_key(&id) && self.kept.len() >= 16384 {
@@ -352,25 +391,22 @@ impl Catalog {
             entry["class_name"] = json!(node.class_name());
             let old = self.kept.remove(&id).map_or(0, |k| k.size);
             self.bytes -= old;
-            let (mut size, raw_json) = entry_sizes(&entry);
-            let mut entry_json = raw_json + id.len() + 6;
-            let limit = if initial { MAX_INITIAL_CATALOG } else { MAX_CATALOG };
-            let delta_reserve = remaining.saturating_mul(320);
-            if self.bytes + size > limit - BLOCKED_RESERVE
-                || (!initial && delta_json_bytes + entry_json + delta_reserve > MAX_DELTA_JSON)
-            {
+            let mut size = stored_len(&entry);
+            self.waiting.remove(&id);
+            if self.bytes + size > MAX_CATALOG - BLOCKED_RESERVE {
+                self.waiting.insert(id.clone(), size);
                 entry = json!({"reason":"catalog_size_limit","class_name":node.class_name()});
-                let (blocked_size, blocked_json) = entry_sizes(&entry);
-                size = blocked_size;
-                entry_json = blocked_json + id.len() + 6;
+                size = stored_len(&entry);
             }
             self.bytes += size;
-            delta_json_bytes += entry_json;
             let reason = entry["reason"].as_str().map(str::to_owned);
             self.kept.insert(id.clone(), Kept { digest, size, reason });
             upsert.insert(id, entry);
         }
         if !removed.is_empty() {
+            if self.waiting.is_empty() {
+                self.waiting = HashMap::new();
+            }
             if self.kept.is_empty() {
                 self.kept = HashMap::new();
             } else if self.kept.capacity() > 64 && self.kept.capacity() > self.kept.len().saturating_mul(4) {
@@ -396,7 +432,7 @@ impl Catalog {
                 admitted += 1;
             }
         }
-        json!({"entries":self.kept.len(),"admitted":admitted,"bytes":self.bytes,"preparations":self.preparations,"blocked":reasons})
+        json!({"entries":self.kept.len(),"admitted":admitted,"bytes":self.bytes,"preparations":self.preparations,"blocked":reasons,"waiting":self.waiting.len()})
     }
 }
 #[cfg(test)]
@@ -424,6 +460,29 @@ mod tests {
         );
         assert!(e.get("bytecode_hex").is_none());
         assert!(e.get("signature_verified").is_none());
+    }
+    #[test]
+    fn a_container_is_refused_for_its_program_not_for_its_packed_bytes() {
+        // Blox Fruits' big signed modules were reported as an
+        // "unrecognized-signature-envelope": the packed container read as a
+        // program, after its unpacked program (V1, valid) was refused for size.
+        let (program, trust) = crate::program_check::test_support::signed(140_000);
+        let mut raw = b"RSB1\0\0\0\0".to_vec();
+        raw.extend(&program);
+        let key = crate::login::ticket_hash(&raw, 42).to_le_bytes();
+        let blob: Vec<u8> = raw
+            .iter()
+            .enumerate()
+            .map(|(i, b)| b ^ key[i % 4].wrapping_add((i * 41) as u8))
+            .collect();
+        assert_eq!(unpack_container(&blob).unwrap(), program);
+        let entry = prepare(&json!({"Bytecode":{"$bytes_hex":hex(&blob)}}), Some(&trust), false);
+        // The signature passed; this fixture is no Luau program, so the
+        // bytecode reader refuses it next, and that is what is reported.
+        let reason = entry["reason"].as_str().unwrap();
+        assert_ne!(reason, "unrecognized-signature-envelope", "{entry}");
+        assert_ne!(reason, "signed-program-size-outside-bounds", "{entry}");
+        assert_eq!(prepared(&program, &blob, "Bytecode", Some(&trust), false).unwrap_err(), reason);
     }
     #[test]
     fn streaming_json_byte_len_and_sha256_match_serialized_vec() {
@@ -557,79 +616,139 @@ mod integration_tests {
         crate::runtime_owner::successful(&result).unwrap();
         assert_eq!(result["values"][0].as_f64(), Some(42.0), "{result}");
     }
-    #[test]
-    fn delta_catalog_admits_beyond_16_mib_while_initial_stays_within_snapshot_budget() {
-        // Initial snapshot stays bounded under MAX_INITIAL_CATALOG (16 MiB) for startup validation.
-        let chunk = "a".repeat(1024 * 1024);
-        let init_nodes: Vec<_> = (0..16)
-            .map(|i| json!({"id":format!("i{i}"),"class_name":"ModuleScript","name":format!("I{i}"),"properties":{"Source":chunk}}))
+    fn modules(prefix: &str, range: std::ops::Range<usize>, chunk: &str) -> Vec<Value> {
+        range
+            .map(|i| json!({"id":format!("{prefix}{i}"),"class_name":"ModuleScript","name":format!("{prefix}{i}"),
+                "parent":"workspace","properties":{"Source":format!("return {i} --{chunk}")}}))
+            .collect()
+    }
+    fn creates(nodes: Vec<Value>, seq: &mut u64) -> Value {
+        let actions: Vec<_> = nodes
+            .into_iter()
+            .map(|node| {
+                *seq += 1;
+                json!({"kind":"create","sequence":*seq,"node":node})
+            })
             .collect();
-        let init_store = WorldStore::from_snapshot(&json!({"version":1,"nodes":init_nodes})).unwrap();
-        let mut init_catalog = Catalog::new(Path::new("/nonexistent"), false);
-        init_catalog.update(&view(&init_store), &json!({}), true).unwrap().unwrap();
-        let init_report = init_catalog.report();
-        assert!(init_report["bytes"].as_u64().unwrap() <= MAX_INITIAL_CATALOG as u64);
-        assert!(init_report["blocked"]["catalog_size_limit"].as_u64().unwrap() > 0);
-
-        // Delta updates admit >16 MiB of scripts (Adopt Me exceeds 15 MiB across 4500+ scripts)
-        // and still enforce MAX_CATALOG on excessive totals.
+        json!({"version":1,"delta":true,"sequence":*seq,"actions":actions})
+    }
+    #[test]
+    fn a_catalog_over_16_mib_admits_its_late_entries_and_a_late_module_still_runs() {
+        // Blox Fruits ships about 51 MB of scripts. The first frame used to stop
+        // at 16 MiB and every later receipt at 24 MiB of JSON; the scripts past
+        // either bound never ran. Now one 128 MiB budget covers them all.
+        let chunk = "a".repeat(1024 * 1024);
+        let mut nodes = vec![json!({"id":"workspace","class_name":"Workspace","name":"Workspace","properties":{}})];
+        nodes.extend(modules("m", 0..20, &chunk));
+        let store = WorldStore::from_snapshot(&json!({"version":1,"nodes":nodes})).unwrap();
+        let mut catalog = Catalog::new(Path::new("/nonexistent"), false);
+        let first = catalog.update(&view(&store), &json!({}), true).unwrap().unwrap();
+        let report = catalog.report();
+        assert_eq!(report["admitted"], 20, "{report}");
+        assert_eq!(report["blocked"], json!({}));
+        assert!(report["bytes"].as_u64().unwrap() > 16 * 1024 * 1024);
+        // The VM takes the whole first catalog (its 8 MiB snapshot bound is
+        // for the world, not the scripts) and the last module runs.
+        // A live VM reads the nodes from the shared world; this one gets them
+        // in its snapshot, without their Source (the catalog carries the code).
+        let mut snapshot = store.to_snapshot();
+        for node in snapshot["nodes"].as_array_mut().unwrap() {
+            node["properties"] = json!({});
+        }
+        snapshot["services"] = json!({"Workspace":"workspace"});
+        snapshot["script_sources"] = first;
+        let mut vm = crate::runtime_owner::Runtime::new(snapshot, 64).unwrap();
+        let result = vm.execute_control("return require(workspace.m19)".into(), 5000).unwrap();
+        crate::runtime_owner::successful(&result).unwrap();
+        assert_eq!(result["values"][0].as_f64(), Some(19.0), "{result}");
+    }
+    #[test]
+    fn one_receipt_over_24_mib_of_json_admits_every_script_in_it() {
+        let chunk = "a".repeat(1024 * 1024);
         let mut store = WorldStore::from_snapshot(&json!({"version":1,"nodes":[]})).unwrap();
         let mut catalog = Catalog::new(Path::new("/nonexistent"), false);
         catalog.update(&view(&store), &json!({}), true).unwrap();
-        let mut seq = 0u64;
-        for batch in 0..3 {
-            let mut actions = Vec::new();
-            for j in 0..8 {
-                let idx = batch * 8 + j;
-                seq += 1;
-                actions.push(json!({"kind":"create","sequence":seq,"node":{
-                    "id":format!("d{idx}"),"class_name":"ModuleScript","name":format!("D{idx}"),"properties":{"Source":chunk}
-                }}));
-            }
-            let delta = json!({"version":1,"delta":true,"sequence":seq,"actions":actions});
-            store.apply_delta(&delta).unwrap();
-            catalog.update(&view(&store), &delta, false).unwrap().unwrap();
-        }
+        let mut seq = 0;
+        let delta = creates(modules("d", 0..30, &chunk), &mut seq);
+        store.apply_delta(&delta).unwrap();
+        let out = catalog.update(&view(&store), &delta, false).unwrap().unwrap();
+        assert!(json_byte_len(&out) > 24 * 1024 * 1024);
+        assert_eq!(out["upsert"].as_object().unwrap().len(), 30);
         let report = catalog.report();
-        assert_eq!(report["admitted"], 24);
+        assert_eq!(report["admitted"], 30, "{report}");
         assert_eq!(report["blocked"], json!({}));
-        assert!(report["bytes"].as_u64().unwrap() > MAX_INITIAL_CATALOG as u64);
-
-        // A single oversized delta stays strictly under MAX_DELTA_JSON (safe for
-        // World::apply_delta_in_place's 32 MiB json_fits bound), and cumulative
-        // batches still enforce MAX_CATALOG.
+    }
+    #[test]
+    fn the_vm_world_takes_a_receipt_whose_catalog_is_past_the_world_delta_bound() {
+        // The 32 MiB world delta bound is for the world's own changes; the
+        // catalog beside it (here 34 MiB of entries) has its own budget.
+        let chunk = "a".repeat(1024 * 1024);
+        let snapshot = json!({"version":1,"sequence":0,"services":{"Workspace":"workspace"},"nodes":[
+            {"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{}},
+            {"id":"workspace","class_name":"Workspace","name":"Workspace","parent":"game","properties":{}}]});
+        let mut world = crate::rust_host::world::World::from_snapshot(&snapshot, None).unwrap();
+        let mut upsert = Map::new();
         let mut actions = Vec::new();
-        for idx in 24..56 {
-            seq += 1;
-            actions.push(json!({"kind":"create","sequence":seq,"node":{
-                "id":format!("d{idx}"),"class_name":"ModuleScript","name":format!("D{idx}"),"properties":{"Source":chunk}
-            }}));
+        for i in 0..34u64 {
+            actions.push(json!({"kind":"create","sequence":i + 1,"node":{"id":format!("m{i}"),"class_name":"ModuleScript",
+                "name":format!("M{i}"),"parent":"workspace","properties":{}}}));
+            upsert.insert(format!("m{i}"), json!({"source":format!("return {i} --{chunk}"),"class_name":"ModuleScript"}));
         }
-        let single_big = json!({"version":1,"delta":true,"sequence":seq,"actions":actions});
-        store.apply_delta(&single_big).unwrap();
-        let out = catalog.update(&view(&store), &single_big, false).unwrap().unwrap();
-        assert!(json_byte_len(&out) <= MAX_DELTA_JSON);
-        let mid_report = catalog.report();
-        assert!(mid_report["blocked"]["catalog_size_limit"].as_u64().unwrap() > 0);
-
-        // Additional incremental batches still admit up to MAX_CATALOG - BLOCKED_RESERVE
-        // and block once cumulative bytes reach MAX_CATALOG.
-        for batch in 0..3 {
-            let mut more = Vec::new();
-            for j in 0..8 {
-                let idx = 100 + batch * 8 + j;
+        let mut delta = json!({"version":1,"delta":true,"sequence":34,"actions":actions});
+        delta["script_sources"] = json!({DELTA_MARKER: true, "upsert": upsert, "remove": []});
+        assert!(json_byte_len(&delta) > 32 * 1024 * 1024);
+        world.apply_delta(&delta, None).unwrap();
+        assert_eq!(world.script_catalog.len(), 34);
+        // The world's own changes keep their bound.
+        let mut big = json!({"version":1,"delta":true,"sequence":35,"actions":[
+            {"kind":"set","sequence":35,"id":"m0","fields":{"Name":"x".repeat(33 * 1024 * 1024)}}]});
+        big["script_sources"] = json!({DELTA_MARKER: true, "upsert": {}, "remove": []});
+        assert!(world.apply_delta(&big, None).is_err());
+    }
+    #[test]
+    fn scripts_held_back_for_the_budget_are_admitted_once_removals_make_room() {
+        // Scripts just under the 8 MiB script bound: 15 fill the 128 MiB budget.
+        let chunk = "a".repeat(8 * 1024 * 1024 - 64);
+        let mut store = WorldStore::from_snapshot(&json!({"version":1,"nodes":[]})).unwrap();
+        let mut catalog = Catalog::new(Path::new("/nonexistent"), false);
+        catalog.update(&view(&store), &json!({}), true).unwrap();
+        let mut seq = 0;
+        let delta = creates(modules("z", 0..15, &chunk), &mut seq);
+        store.apply_delta(&delta).unwrap();
+        catalog.update(&view(&store), &delta, false).unwrap().unwrap();
+        assert_eq!(catalog.report()["blocked"], json!({}));
+        // Two more don't fit. Their ids sort before the ones removed below,
+        // so the removals must be counted before they are retried.
+        let delta = creates(modules("a", 0..2, &chunk), &mut seq);
+        store.apply_delta(&delta).unwrap();
+        catalog.update(&view(&store), &delta, false).unwrap().unwrap();
+        let report = catalog.report();
+        let held = report["blocked"]["catalog_size_limit"].as_u64().unwrap();
+        assert_eq!(held, 2, "{report}");
+        assert_eq!(report["waiting"], held);
+        assert!(report["bytes"].as_u64().unwrap() <= MAX_CATALOG as u64);
+        // An unrelated update with no room retries nothing.
+        let count = catalog.preparations;
+        seq += 1;
+        let rename = json!({"version":1,"delta":true,"sequence":seq,"actions":[{"kind":"set","sequence":seq,"id":"z0","fields":{"Name":"Z0"}}]});
+        store.apply_delta(&rename).unwrap();
+        catalog.update(&view(&store), &rename, false).unwrap();
+        assert_eq!(catalog.preparations, count + 1);
+        // Removing scripts makes room: the held-back ones come in, unchanged.
+        let removals: Vec<_> = (0..held as usize)
+            .map(|i| {
                 seq += 1;
-                more.push(json!({"kind":"create","sequence":seq,"node":{
-                    "id":format!("d{idx}"),"class_name":"ModuleScript","name":format!("D{idx}"),"properties":{"Source":chunk}
-                }}));
-            }
-            let delta = json!({"version":1,"delta":true,"sequence":seq,"actions":more});
-            store.apply_delta(&delta).unwrap();
-            let out = catalog.update(&view(&store), &delta, false).unwrap().unwrap();
-            assert!(json_byte_len(&out) <= MAX_DELTA_JSON);
-        }
-        let overflow_report = catalog.report();
-        assert!(overflow_report["bytes"].as_u64().unwrap() <= MAX_CATALOG as u64);
-        assert!(overflow_report["admitted"].as_u64().unwrap() >= 60);
+                json!({"kind":"remove","sequence":seq,"id":format!("z{i}")})
+            })
+            .collect();
+        let remove = json!({"version":1,"delta":true,"sequence":seq,"actions":removals});
+        store.apply_delta(&remove).unwrap();
+        let out = catalog.update(&view(&store), &remove, false).unwrap().unwrap();
+        let upsert = out["upsert"].as_object().unwrap();
+        assert_eq!(upsert.len() as u64, held, "{}", out["remove"]);
+        assert!(upsert.values().all(|e| e.get("source").is_some()));
+        let report = catalog.report();
+        assert_eq!(report["blocked"], json!({}), "{report}");
+        assert_eq!(report["waiting"], 0);
     }
 }

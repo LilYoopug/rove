@@ -2284,7 +2284,7 @@ impl World {
         let mut staged_attrs = HashMap::<&str, HashMap<&str, (u64, &Json)>>::new();
         let mut staged_maps = HashMap::<&str, (u64, &Json)>::new();
         let mut consumed = std::collections::HashSet::<String>::new();
-        if !super::session::json_fits(delta, 32 * 1024 * 1024) {
+        if !super::session::json_fits_beside_catalog(delta, 32 * 1024 * 1024) {
             return Err("world delta exceeds 8 MiB".into());
         }
         let target = root

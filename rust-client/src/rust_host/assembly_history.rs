@@ -202,7 +202,7 @@ impl Causes {
         if !rows.iter().any(&mut relevant) {
             return None;
         }
-        if !super::session::json_fits(delta, 8 * 1024 * 1024) {
+        if !super::session::json_fits_beside_catalog(delta, 8 * 1024 * 1024) {
             return None;
         }
         let mut causes = HashMap::<String, Cause>::new();

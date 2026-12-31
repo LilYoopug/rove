@@ -60,7 +60,9 @@ fn module_error_report(lua: &Lua, value: Value) -> Result<Value> {
     super::scheduler::queue_error_report(lua, lua.current_thread(), super::scheduler::ScriptError { message, frames });
     Ok(value)
 }
-const MAX_CATALOG_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CATALOG_BYTES: usize = crate::script_catalog::MAX_CATALOG;
+/// Hex text of the largest signed script (two characters a byte).
+const MAX_SCRIPT_HEX: usize = 2 * crate::program_check::MAX_SIGNED_SCRIPT;
 /// Largest script Source or bytecode handled (see `bytecode_format::MAX_BYTES`).
 const MAX_SOURCE: usize = crate::bytecode_format::MAX_BYTES;
 const MAX_BUNDLE_ENTRIES: usize = 256;
@@ -247,9 +249,9 @@ fn validate_original_bytecode(entry: &Json) -> Result<()> {
         .and_then(Json::as_str)
         .ok_or_else(|| err("invalid original bytecode metadata"))?;
     if original.is_empty()
-        || original.len() > 256 * 1024
+        || original.len() > MAX_SCRIPT_HEX
         || normalized.is_empty()
-        || normalized.len() > 256 * 1024
+        || normalized.len() > MAX_SCRIPT_HEX
     {
         return Err(err("invalid original bytecode size"));
     }
@@ -298,7 +300,7 @@ fn validate_entry(id: &str, entry: &Json) -> Result<()> {
             && hex.len() >= 4
             && hex.len() < 512
             && (hex.starts_with("0d03") || hex.starts_with("0e03"));
-        if (!verified && !small) || hex.len() > 256 * 1024 || hex.len() % 2 != 0 {
+        if (!verified && !small) || hex.len() > MAX_SCRIPT_HEX || hex.len() % 2 != 0 {
             return Err(err("unverified or oversized script bytecode"));
         }
         let _ = hex_decode(hex)?;
@@ -2975,9 +2977,12 @@ fn reconcile_scripts(lua: &Lua, ctx: &WorldRef) -> Result<Rc<RefCell<Lifecycle>>
                     }
                     Err(error) => {
                         let mut text = error.to_string();
+                        // Held back for the catalog budget: it starts once
+                        // removals make room (script_catalog retries it).
                         let mut unavailable = text.contains("code_unavailable")
                             || text.contains("code unavailable")
-                            || text.contains("verification_pending");
+                            || text.contains("verification_pending")
+                            || text.contains("catalog_size_limit");
                         // A script the server sent without any code fails to
                         // load on a real client, once: the console gets one
                         // MessageError that is just the chunk name (the
