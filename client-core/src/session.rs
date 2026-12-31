@@ -699,6 +699,8 @@ impl SessionCore {
             profile["shared_string_count"] = json!(decoder.shared_string_count());
             profile["shared_string_payload_bytes"] = json!(decoder.shared_string_payload_bytes());
             profile["shared_string_stored_bytes"] = json!(decoder.shared_string_stored_bytes());
+            profile["shared_string_resident_bytes"] = json!(decoder.shared_string_resident_bytes());
+            profile["shared_string_resident_estimate"] = json!(decoder.shared_string_resident_estimate());
         }
         profile
     }

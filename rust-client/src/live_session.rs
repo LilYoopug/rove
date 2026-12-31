@@ -101,6 +101,14 @@ pub(crate) fn live_transport_allocation(
     Ok(allocation)
 }
 
+/// The network thread's allocator tick (see `memory_maintenance::network_tick`),
+/// stopped when the session's network loop ends.
+struct NetworkUpkeep(tokio::task::JoinHandle<()>);
+impl Drop for NetworkUpkeep {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 struct Incoming {
     application: u8,
     channel: u32,
@@ -4576,9 +4584,18 @@ fn worker(
                 // Sleep until a message arrives, the next physics tick is due, or
                 // (for script RPCs queued meanwhile) a few milliseconds pass,
                 // instead of waking every millisecond to look.
-                let mut wait = IDLE_RECEIVE_WAIT;
-                if physics_enabled {
-                    wait = wait.min(next_physics.saturating_duration_since(Instant::now()));
+                let idle_wait = |next_physics: Instant| {
+                    let wait = IDLE_RECEIVE_WAIT;
+                    if physics_enabled {
+                        wait.min(next_physics.saturating_duration_since(Instant::now()))
+                    } else {
+                        wait
+                    }
+                };
+                let mut wait = idle_wait(next_physics);
+                if crate::memory_maintenance::before_idle_wait(wait) {
+                    // The deep collect took part of the wait; keep the tick.
+                    wait = idle_wait(next_physics);
                 }
                 match receive_handle.as_ref().filter(|_| !wait.is_zero()) {
                     Some(handle) => {
@@ -5031,6 +5048,8 @@ async fn enqueue(
         .acquire_many_owned(payload.len() as u32)
         .await
         .map_err(|_| "incoming-queue-closed")?;
+    // Diagnostics: which of this thread's large blocks are received messages.
+    crate::memory_maintenance::note_large_receive(&payload, application, channel);
     tx.send(Incoming {
         application,
         channel,
@@ -5307,6 +5326,17 @@ fn run_session(
         .build()
         .map_err(|_| "transport-runtime-unavailable")?;
     runtime.block_on(async {
+        // This thread allocates every received message and other threads free
+        // them; its allocator upkeep runs on a tick of its own, as the world
+        // and VM threads do theirs between batches. Stops with the session.
+        let _network_upkeep = NetworkUpkeep(tokio::spawn(async {
+            let mut tick = tokio::time::interval(crate::memory_maintenance::NETWORK_TICK_INTERVAL);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                crate::memory_maintenance::network_tick();
+            }
+        }));
         let started=Instant::now();
         let delivery=Arc::new(rove_client_core::transport::delivery::DatagramDelivery::default());
         let mut isr_clock=crate::isr_clock::IsrClock::default();

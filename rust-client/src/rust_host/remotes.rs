@@ -60,24 +60,50 @@ pub struct RemoteState {
     callbacks: HashMap<String, BoundCallback>,
     callback_runner: Option<Function>,
     invocations: Vec<IncomingCall>,
-    /// Server events that reached a RemoteEvent before anything listened,
-    /// in arrival order, with the count dropped past the limit.
-    queued_events: HashMap<String, (std::collections::VecDeque<HeldEvent>, u32)>,
-    /// The RemoteEvent whose backlog is being handed out: what nobody takes
+    /// The RemoteEvent whose backlog this VM is handing out: what nobody takes
     /// then is gone, never queued again.
     flushing: Option<String>,
+}
+
+/// Server events that reached a RemoteEvent before anything listened, shared
+/// by the session's VMs (root and every Actor). 0.751 keeps one queue on the
+/// RemoteEvent itself (sub_1040F2E98: count at +0xE8, queued only while the
+/// OnClientEvent signal at +0xA0 has no connection), so a connection in any
+/// VM means no queue, and the first VM to connect takes the whole backlog.
+/// Only the root VM queues; an Actor VM receives the same event later and
+/// only delivers it when it has listeners.
+pub type EventBacklogRef = Rc<RefCell<EventBacklog>>;
+
+#[derive(Default)]
+pub struct EventBacklog {
+    /// Per RemoteEvent, in arrival order, with the count dropped past the limit.
+    queues: HashMap<String, (std::collections::VecDeque<HeldEvent>, u32)>,
+    /// The newest event sequence queued for each RemoteEvent. Actor VMs get
+    /// the root's events a step later; one that is (or was) in the backlog
+    /// belongs to whoever takes the backlog, not to an Actor's late delivery.
+    queued_through: HashMap<String, u64>,
+}
+
+impl EventBacklog {
+    /// Held events across all RemoteEvents (diagnostics and tests).
+    pub fn held_events(&self) -> usize {
+        self.queues.values().map(|(events, _)| events.len()).sum()
+    }
 }
 
 /// A server event held until something listens. 0.751 reads the packet when
 /// it arrives and holds the argument tuple, whose Instance values are strong
 /// references: an Instance the client had then still reaches the listener if
 /// it was destroyed in between, and one it did not have is already nil.
+/// Stored compactly (up to 256 per remote can sit for the whole session): the
+/// tuple as its JSON text, decoded again at delivery (float_roundtrip makes
+/// that exact).
 struct HeldEvent {
-    arguments: Json,
+    arguments: Box<str>,
     /// Instances the client had when the event arrived.
-    held: HashSet<String>,
+    held: Box<[Box<str>]>,
     /// Their handles, so a destroyed one is not forgotten while held.
-    _pins: Vec<Value>,
+    _pins: Box<[Value]>,
 }
 
 /// 0.751's FInt RemoteEventDelayedQueueLimit (sub_1040F2E98).
@@ -1639,6 +1665,9 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     if lua.app_data_ref::<RemoteStateRef>().is_none() {
         lua.set_app_data(Rc::new(RefCell::new(RemoteState::default())));
     }
+    if lua.app_data_ref::<EventBacklogRef>().is_none() {
+        lua.set_app_data::<EventBacklogRef>(Rc::new(RefCell::new(EventBacklog::default())));
+    }
     let state = app_state(lua)?;
     if state.borrow().callback_runner.is_none() {
         let runner = lua
@@ -1715,10 +1744,27 @@ pub fn get_on_client_invoke(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result
     Ok(callback)
 }
 
+/// Give an Actor VM the session's RemoteEvent backlog (one per RemoteEvent
+/// for all VMs, as on 0.751), replacing the one its bindings installed.
+pub(super) fn share_event_backlog(root: &Lua, actor: &Lua) {
+    if let Some(backlog) = root.app_data_ref::<EventBacklogRef>().map(|backlog| backlog.clone()) {
+        actor.set_app_data(backlog);
+    }
+}
+
+fn event_backlog(lua: &Lua) -> Option<EventBacklogRef> {
+    lua.app_data_ref::<EventBacklogRef>().map(|backlog| backlog.clone())
+}
+
+/// The session's held server events (all RemoteEvents), for diagnostics.
+pub fn held_client_events(lua: &Lua) -> usize {
+    event_backlog(lua).map_or(0, |backlog| backlog.borrow().held_events())
+}
+
 /// Resolve a held event's Instance references the way 0.751 does on arrival:
 /// one the client does not have becomes nil now, one it has is pinned.
 fn hold_event(lua: &Lua, ctx: &WorldRef, arguments: &Json) -> mlua::Result<HeldEvent> {
-    let unread = || HeldEvent { arguments: arguments.clone(), held: HashSet::new(), _pins: Vec::new() };
+    let unread = || HeldEvent { arguments: arguments.to_string().into(), held: Box::default(), _pins: Box::default() };
     let Some(values) = arguments.as_array() else { return Ok(unread()) };
     // A payload Rove cannot read is held as it came; delivery reports it.
     let normalized = match normalize_received_remote_arguments(values) {
@@ -1729,35 +1775,52 @@ fn hold_event(lua: &Lua, ctx: &WorldRef, arguments: &Json) -> mlua::Result<HeldE
     let mut refs = Vec::new();
     values.iter().for_each(|value| collect_refs(value, &mut refs));
     if refs.is_empty() {
-        return Ok(unread());
+        return Ok(HeldEvent {
+            arguments: Json::Array(values.to_vec()).to_string().into(),
+            held: Box::default(),
+            _pins: Box::default(),
+        });
     }
     let values = nil_unreceived_refs(ctx, values).unwrap_or_else(|| values.to_vec());
-    let mut held = HashSet::new();
+    let mut held = Vec::<Box<str>>::new();
     let mut pins = Vec::new();
     for id in refs {
         let received = ref_received(&ctx.borrow(), &id, &HashSet::new());
-        if received && !held.contains(&id) {
+        if received && !held.iter().any(|known| **known == *id) {
             pins.push(world::instance(lua, ctx, &id)?);
-            held.insert(id);
+            held.push(id.into());
         }
     }
-    Ok(HeldEvent { arguments: Json::Array(values), held, _pins: pins })
+    Ok(HeldEvent {
+        arguments: Json::Array(values).to_string().into(),
+        held: held.into_boxed_slice(),
+        _pins: pins.into_boxed_slice(),
+    })
 }
 
-fn queue_client_event(lua: &Lua, ctx: &WorldRef, id: &str, arguments: &Json) -> mlua::Result<()> {
+/// Hold a server event nobody in any VM listens to. Only the root VM queues:
+/// an Actor VM sees the same event a step later and never keeps a copy.
+fn queue_client_event(lua: &Lua, ctx: &WorldRef, id: &str, arguments: &Json, sequence: Option<u64>) -> mlua::Result<()> {
+    if super::actors::actor_id(lua).is_some() {
+        return Ok(());
+    }
     let Ok(state) = app_state(lua) else { return Ok(()) };
+    if state.borrow().flushing.as_deref() == Some(id) {
+        return Ok(());
+    }
+    let Some(backlog) = event_backlog(lua) else { return Ok(()) };
+    if let Some(sequence) = sequence {
+        let mut backlog = backlog.borrow_mut();
+        let through = backlog.queued_through.entry(id.to_owned()).or_default();
+        *through = (*through).max(sequence);
+    }
     let dropped = {
-        let mut state = state.borrow_mut();
-        if state.flushing.as_deref() == Some(id) {
-            return Ok(());
-        }
-        let (events, dropped) = state.queued_events.entry(id.to_owned()).or_default();
+        let mut queues = backlog.borrow_mut();
+        let (events, dropped) = queues.queues.entry(id.to_owned()).or_default();
         if events.len() < DELAYED_QUEUE_LIMIT {
-            drop(state);
+            drop(queues);
             let event = hold_event(lua, ctx, arguments)?;
-            let state = app_state(lua)?;
-            let mut state = state.borrow_mut();
-            state.queued_events.entry(id.to_owned()).or_default().0.push_back(event);
+            backlog.borrow_mut().queues.entry(id.to_owned()).or_default().0.push_back(event);
             return Ok(());
         }
         *dropped = dropped.saturating_add(1);
@@ -1777,14 +1840,24 @@ fn queue_client_event(lua: &Lua, ctx: &WorldRef, id: &str, arguments: &Json) -> 
 }
 
 pub(super) fn has_queued_client_events(lua: &Lua, id: &str) -> bool {
-    app_state(lua).is_ok_and(|state| state.borrow().queued_events.contains_key(id))
+    event_backlog(lua).is_some_and(|backlog| backlog.borrow().queues.contains_key(id))
+}
+
+/// Whether the server event `sequence` on `id` went to the backlog, so an
+/// Actor VM's late copy of it is not delivered a second time.
+fn was_queued(lua: &Lua, id: &str, sequence: u64) -> bool {
+    event_backlog(lua).is_some_and(|backlog| {
+        backlog.borrow().queued_through.get(id).is_some_and(|through| sequence <= *through)
+    })
 }
 
 /// A listener arrived on `id`'s OnClientEvent: hand it the events that came
-/// before, in order (each one a normal delivery).
+/// before, in order (each one a normal delivery). Whichever VM connects first
+/// takes the backlog.
 pub(super) fn flush_queued_client_events(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<()> {
     let Ok(state) = app_state(lua) else { return Ok(()) };
-    let Some((events, _)) = state.borrow_mut().queued_events.remove(id) else { return Ok(()) };
+    let Some(backlog) = event_backlog(lua) else { return Ok(()) };
+    let Some((events, _)) = backlog.borrow_mut().queues.remove(id) else { return Ok(()) };
     let outer = state.borrow_mut().flushing.replace(id.to_owned());
     let mut result = Ok(());
     // Held events reach the new connection from the next resumption, never
@@ -1792,7 +1865,12 @@ pub(super) fn flush_queued_client_events(lua: &Lua, ctx: &WorldRef, id: &str) ->
     // client that answers before the game sets its callback (539f1715).
     super::immediate_signals::deferred_scope(lua, || {
         for event in events {
-            match fire_client_event_held(lua, ctx, id, &event.arguments, &event.held) {
+            let arguments = match serde_json::from_str::<Json>(&event.arguments) {
+                Ok(arguments) => arguments,
+                Err(_) => continue,
+            };
+            let held = event.held.iter().map(|id| id.to_string()).collect::<HashSet<_>>();
+            match fire_client_event_held(lua, ctx, id, &arguments, &held, None) {
                 Ok(()) => {}
                 Err(EventDeliveryError::Runtime(error)) => {
                     result = Err(error);
@@ -1809,6 +1887,23 @@ pub(super) fn flush_queued_client_events(lua: &Lua, ctx: &WorldRef, id: &str) ->
     });
     state.borrow_mut().flushing = outer;
     result
+}
+
+/// Drop the backlog of RemoteEvents that are gone (destroyed or forgotten):
+/// nothing can connect to them any more. Root VM only; an Actor's forked world
+/// can lag behind and miss a remote that is still there.
+fn prune_destroyed_backlogs(lua: &Lua, ctx: &WorldRef) {
+    if super::actors::actor_id(lua).is_some() {
+        return;
+    }
+    let Some(backlog) = event_backlog(lua) else { return };
+    let mut backlog = backlog.borrow_mut();
+    if backlog.queues.is_empty() && backlog.queued_through.is_empty() {
+        return;
+    }
+    let world = ctx.borrow();
+    backlog.queues.retain(|id, _| world.nodes.is_live(id));
+    backlog.queued_through.retain(|id, _| world.nodes.is_live(id));
 }
 
 /// Fire an event that came from the already authenticated session transport.
@@ -1832,7 +1927,17 @@ fn fire_client_event_inner(
     id: &str,
     arguments: &Json,
 ) -> Result<(), EventDeliveryError> {
-    fire_client_event_held(lua, ctx, id, arguments, &HashSet::new())
+    fire_client_event_held(lua, ctx, id, arguments, &HashSet::new(), None)
+}
+
+fn fire_client_event_sequenced(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    arguments: &Json,
+    sequence: u64,
+) -> Result<(), EventDeliveryError> {
+    fire_client_event_held(lua, ctx, id, arguments, &HashSet::new(), Some(sequence))
 }
 
 /// Deliver an event; `held` names the Instances it held from its arrival.
@@ -1842,6 +1947,7 @@ fn fire_client_event_held(
     id: &str,
     arguments: &Json,
     held: &HashSet<String>,
+    sequence: Option<u64>,
 ) -> Result<(), EventDeliveryError> {
     received_node(ctx, id, &["RemoteEvent", "UnreliableRemoteEvent"])
         .map_err(EventDeliveryError::Runtime)?;
@@ -1857,8 +1963,12 @@ fn fire_client_event_held(
         .map_err(EventDeliveryError::Runtime)?
     {
         // A disabled connection still counts as a listener: no queue then.
-        if !signals::has_connections(lua, ctx, id, "OnClientEvent").map_err(EventDeliveryError::Runtime)? {
-            queue_client_event(lua, ctx, id, arguments).map_err(EventDeliveryError::Runtime)?;
+        // So does one in an Actor VM (0.751 has one signal per RemoteEvent,
+        // whichever VM connected); that VM gets the event itself.
+        if !signals::has_connections(lua, ctx, id, "OnClientEvent").map_err(EventDeliveryError::Runtime)?
+            && !super::actors::any_actor_has_connections(lua, id, "OnClientEvent")
+        {
+            queue_client_event(lua, ctx, id, arguments, sequence).map_err(EventDeliveryError::Runtime)?;
         }
         return Ok(());
     }
@@ -2006,7 +2116,11 @@ pub fn process_delta_events(
             && name == "OnClientEvent"
         {
             super::text_chat::record_legacy(lua, ctx, id, &Json::Array(args.clone()));
-            match fire_client_event_inner(lua, ctx, id, &Json::Array(args.clone())) {
+            if super::actors::actor_id(lua).is_some() && was_queued(lua, id, sequence) {
+                // The root held it: it is the backlog's, for the first VM to connect.
+                continue;
+            }
+            match fire_client_event_sequenced(lua, ctx, id, &Json::Array(args.clone()), sequence) {
                 Ok(()) => {}
                 Err(EventDeliveryError::Runtime(error)) => return Err(error),
                 Err(EventDeliveryError::Payload { index, failure }) => {
@@ -2064,6 +2178,7 @@ pub fn process_delta_events(
 /// Check only remotes holding VM state. An unrelated world instance cannot
 /// require remote cleanup, and most receive ticks have no active remotes.
 pub fn cleanup_destroyed_instances(lua: &Lua, ctx: &WorldRef) -> mlua::Result<usize> {
+    prune_destroyed_backlogs(lua, ctx);
     let state = app_state(lua)?;
     let ids = {
         let state = state.borrow();
