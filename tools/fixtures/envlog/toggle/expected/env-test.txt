@@ -2,86 +2,86 @@ Rove env log: test.lua (1762 B, sha256 30ecbbd4c0c9)
 76 events, 2 threads, 0.0 s, ended: stopped
 Flags: env x1
 
-#1           6.142 ms  t1   L2         read print = builtin print
-#2           6.147 ms  t1   L2         call print("[ENV TEST] Starting")
-#3           6.208 ms  t1   L5         read getfenv = builtin getfenv
-#4           6.209 ms  t1   L5         call getfenv() -> table (0 entries)
-#5           6.210 ms  t1   L6         set getfenv()["ENV_LOGGER_TEST"] = "Hello World"  {env}
-#6           6.211 ms  t1   L7         read print = builtin print
-#7           6.212 ms  t1   L7         read getfenv()["ENV_LOGGER_TEST"] = "Hello World"
-#8           6.212 ms  t1   L7         call print("Hello World")
-#9           6.237 ms  t1   L10        read math.sqrt = builtin math.sqrt
-#10          6.239 ms  t1   L11        read string.upper = builtin string.upper
-#11          6.242 ms  t1   L14        read table.insert = builtin table.insert
-#12          6.244 ms  t1   L15        read print = builtin print
-#13          6.244 ms  t1   L15        call print(12, "ENV LOGGER", 40)
-#14          6.261 ms  t1   L18        read game = game (DataModel)
-#15          6.297 ms  t1   L18        call game (DataModel):GetService("Players") -> Players (Players)
-#16          6.540 ms  t1   L19        read game = game (DataModel)
-#17          6.546 ms  t1   L19        call game (DataModel):GetService("Workspace") -> Workspace (Workspace)
-#18          6.559 ms  t1   L20        read game = game (DataModel)
-#19          6.563 ms  t1   L20        call game (DataModel):GetService("RunService") -> Run Service (RunService)
-#20          6.578 ms  t1   L22        read print = builtin print
-#21          6.579 ms  t1   L22        read Players (Players).Name = "Players"
-#22          6.595 ms  t1   L22        call print("Players")
-#23          6.612 ms  t1   L23        read print = builtin print
-#24          6.612 ms  t1   L23        read Workspace (Workspace).Name = "Workspace"
-#25          6.615 ms  t1   L23        call print("Workspace")
-#26          6.628 ms  t1   L24        read print = builtin print
-#27         10.811 ms  t1   L24        call Run Service (RunService):IsClient() -> true
-#28         10.879 ms  t1   L24        call print(true)
-#29         10.915 ms  t1   L27        read Instance.new = builtin Instance.new
-#30         10.917 ms  t1   L27        call Instance.new("Part") -> Workspace.EnvLoggerTest (Part)
-#31         11.312 ms  t1   L28        set Workspace.EnvLoggerTest (Part).Name = "EnvLoggerTest"
-#32         11.449 ms  t1   L29        read Vector3.new = builtin Vector3.new
-#33         11.451 ms  t1   L29        set Workspace.EnvLoggerTest (Part).Size = Vector3(4, 4, 4)
-#34         12.212 ms  t1   L30        read Vector3.new = builtin Vector3.new
-#35         12.224 ms  t1   L30        set Workspace.EnvLoggerTest (Part).Position = Vector3(0, 10, 0)
-#36         12.647 ms  t1   L31        set Workspace.EnvLoggerTest (Part).Anchored = true
-#37         12.757 ms  t1   L32        set Workspace.EnvLoggerTest (Part).Transparency = 0.5
-#38         13.209 ms  t1   L33        set Workspace.EnvLoggerTest (Part).Parent = Workspace (Workspace)
-#39         13.465 ms  t1   L36        read print = builtin print
-#40         13.467 ms  t1   L36        read Workspace.EnvLoggerTest (Part).Name = "EnvLoggerTest"
-#41         13.477 ms  t1   L36        call print("EnvLoggerTest")
-#42         13.524 ms  t1   L37        read print = builtin print
-#43         13.524 ms  t1   L37        read Workspace.EnvLoggerTest (Part).Position = Vector3(0, 10, 0)
-#44         13.600 ms  t1   L37        call print(Vector3(0, 10, 0))
-#45         13.634 ms  t1   L38        read print = builtin print
-#46         13.635 ms  t1   L38        read Workspace.EnvLoggerTest (Part).Parent = Workspace (Workspace)
-#47         13.662 ms  t1   L38        call print(Workspace (Workspace))
-#48         13.703 ms  t1   L41        read setmetatable = builtin setmetatable
-#49         13.704 ms  t1   L41        call setmetatable(table (0 entries), table (3 entries)) -> table (1 entry)
-#50         13.705 ms  t1   L58        read print = builtin print
-#51         13.706 ms  t1   L58        read table (1 entry).UnknownKey = "TestValue"
-#52         13.706 ms  t1   L43        read print = builtin print
-#53         13.707 ms  t1   L43        call print("__index:", "UnknownKey")
-#54         13.721 ms  t1   L58        call print("TestValue")
-#55         13.731 ms  t1   L59        set table (1 entry).TestKey = 123
-#56         13.732 ms  t1   L48        read print = builtin print
-#57         13.732 ms  t1   L48        call print("__newindex:", "TestKey", 123)
-#58         13.745 ms  t1   L49        read rawset = builtin rawset
-#59         13.758 ms  t1   L49        call rawset(table (0 entries), "TestKey", 123)
-#60         13.760 ms  t1   L60        call value #16("TestArgument")
-#61         13.760 ms  t1   L53        read print = builtin print
-#62         13.761 ms  t1   L53        call print("__call:", "TestArgument")
-#63         13.774 ms  t1   L63        read pcall = builtin pcall
-#64         13.775 ms  t1   L63        call pcall(script function, line 63) -> false, "LocalScript:64: Intentional test error"
-#65         13.776 ms  t1   L64        read error = builtin error
-#66         13.777 ms  t1   L64        call error("Intentional test error")  !! errored: error
-#67         13.862 ms  t1   L67        read print = builtin print
-#68         13.867 ms  t1   L67        call print(false, "LocalScript:64: Intentional test error")
-#69         13.883 ms  t1   L70        read task.spawn = builtin task.spawn
-#70         13.957 ms  t2   L71        read print = builtin print
-#71         13.959 ms  t2   L71        call print("Spawned task")
-#72         13.985 ms  t2   -          thread finished
-#73         13.885 ms  t1   L70        call task.spawn(script function, line 70)
-#74         13.885 ms  t1   L70        task.spawn thread 2: script function, line 70
-#75         17.488 ms  t1   L74        read task.wait = builtin task.wait
-#76         17.492 ms  t1   L74        call task.wait(0.1)  (still running when the log ended (stopped))
+#1           5.554 ms  t1   L2         read print = builtin print
+#2           5.558 ms  t1   L2         call print("[ENV TEST] Starting")
+#3           5.626 ms  t1   L5         read getfenv = builtin getfenv
+#4           5.627 ms  t1   L5         call getfenv() -> table (0 entries)
+#5           5.629 ms  t1   L6         set getfenv()["ENV_LOGGER_TEST"] = "Hello World"  {env}
+#6           5.629 ms  t1   L7         read print = builtin print
+#7           5.630 ms  t1   L7         read getfenv()["ENV_LOGGER_TEST"] = "Hello World"
+#8           5.630 ms  t1   L7         call print("Hello World")
+#9           5.654 ms  t1   L10        read math.sqrt = builtin math.sqrt
+#10          5.656 ms  t1   L11        read string.upper = builtin string.upper
+#11          5.659 ms  t1   L14        read table.insert = builtin table.insert
+#12          5.660 ms  t1   L15        read print = builtin print
+#13          5.661 ms  t1   L15        call print(12, "ENV LOGGER", 40)
+#14          5.676 ms  t1   L18        read game = game (DataModel)
+#15          5.713 ms  t1   L18        call game (DataModel):GetService("Players") -> Players (Players)
+#16          5.955 ms  t1   L19        read game = game (DataModel)
+#17          5.961 ms  t1   L19        call game (DataModel):GetService("Workspace") -> Workspace (Workspace)
+#18          5.973 ms  t1   L20        read game = game (DataModel)
+#19          5.977 ms  t1   L20        call game (DataModel):GetService("RunService") -> Run Service (RunService)
+#20          5.991 ms  t1   L22        read print = builtin print
+#21          5.992 ms  t1   L22        read Players (Players).Name = "Players"
+#22          6.011 ms  t1   L22        call print("Players")
+#23          6.028 ms  t1   L23        read print = builtin print
+#24          6.028 ms  t1   L23        read Workspace (Workspace).Name = "Workspace"
+#25          6.031 ms  t1   L23        call print("Workspace")
+#26          6.043 ms  t1   L24        read print = builtin print
+#27         10.363 ms  t1   L24        call Run Service (RunService):IsClient() -> true
+#28         10.461 ms  t1   L24        call print(true)
+#29         10.508 ms  t1   L27        read Instance.new = builtin Instance.new
+#30         10.510 ms  t1   L27        call Instance.new("Part") -> Workspace.EnvLoggerTest (Part)
+#31         10.928 ms  t1   L28        set Workspace.EnvLoggerTest (Part).Name = "EnvLoggerTest"
+#32         11.078 ms  t1   L29        read Vector3.new = builtin Vector3.new
+#33         11.080 ms  t1   L29        set Workspace.EnvLoggerTest (Part).Size = Vector3(4, 4, 4)
+#34         11.887 ms  t1   L30        read Vector3.new = builtin Vector3.new
+#35         11.903 ms  t1   L30        set Workspace.EnvLoggerTest (Part).Position = Vector3(0, 10, 0)
+#36         12.388 ms  t1   L31        set Workspace.EnvLoggerTest (Part).Anchored = true
+#37         12.529 ms  t1   L32        set Workspace.EnvLoggerTest (Part).Transparency = 0.5
+#38         12.997 ms  t1   L33        set Workspace.EnvLoggerTest (Part).Parent = Workspace (Workspace)
+#39         13.230 ms  t1   L36        read print = builtin print
+#40         13.234 ms  t1   L36        read Workspace.EnvLoggerTest (Part).Name = "EnvLoggerTest"
+#41         13.244 ms  t1   L36        call print("EnvLoggerTest")
+#42         13.289 ms  t1   L37        read print = builtin print
+#43         13.290 ms  t1   L37        read Workspace.EnvLoggerTest (Part).Position = Vector3(0, 10, 0)
+#44         13.389 ms  t1   L37        call print(Vector3(0, 10, 0))
+#45         13.426 ms  t1   L38        read print = builtin print
+#46         13.428 ms  t1   L38        read Workspace.EnvLoggerTest (Part).Parent = Workspace (Workspace)
+#47         13.447 ms  t1   L38        call print(Workspace (Workspace))
+#48         13.484 ms  t1   L41        read setmetatable = builtin setmetatable
+#49         13.485 ms  t1   L41        call setmetatable(table (0 entries), table (3 entries)) -> table (1 entry)
+#50         13.486 ms  t1   L58        read print = builtin print
+#51         13.487 ms  t1   L58        read table (1 entry).UnknownKey = "TestValue"
+#52         13.487 ms  t1   L43        read print = builtin print
+#53         13.488 ms  t1   L43        call print("__index:", "UnknownKey")
+#54         13.502 ms  t1   L58        call print("TestValue")
+#55         13.512 ms  t1   L59        set table (1 entry).TestKey = 123
+#56         13.512 ms  t1   L48        read print = builtin print
+#57         13.513 ms  t1   L48        call print("__newindex:", "TestKey", 123)
+#58         13.526 ms  t1   L49        read rawset = builtin rawset
+#59         13.528 ms  t1   L49        call rawset(table (0 entries), "TestKey", 123)
+#60         13.529 ms  t1   L60        call value #16("TestArgument")
+#61         13.529 ms  t1   L53        read print = builtin print
+#62         13.530 ms  t1   L53        call print("__call:", "TestArgument")
+#63         13.541 ms  t1   L63        read pcall = builtin pcall
+#64         13.542 ms  t1   L63        call pcall(script function, line 63) -> false, "LocalScript:64: Intentional test error"
+#65         13.543 ms  t1   L64        read error = builtin error
+#66         13.543 ms  t1   L64        call error("Intentional test error")  !! errored: error
+#67         13.628 ms  t1   L67        read print = builtin print
+#68         13.639 ms  t1   L67        call print(false, "LocalScript:64: Intentional test error")
+#69         13.656 ms  t1   L70        read task.spawn = builtin task.spawn
+#70         13.703 ms  t2   L71        read print = builtin print
+#71         13.704 ms  t2   L71        call print("Spawned task")
+#72         13.727 ms  t2   -          thread finished
+#73         13.657 ms  t1   L70        call task.spawn(script function, line 70)
+#74         13.657 ms  t1   L70        task.spawn thread 2: script function, line 70
+#75         16.747 ms  t1   L74        read task.wait = builtin task.wait
+#76         16.753 ms  t1   L74        call task.wait(0.1)  (still running when the log ended (stopped))
 
 -- ===== leaks / checks / executor api =====
 -- What leaves your computer (plain): Nothing of yours was seen leaving: no account value, cookie, hardware id, clipboard or file text went to a web address, a socket, a remote, the clipboard or a file.
 -- Checks it ran on its environment: 1 (game 1)
 --   #27 L24 game: RunService:IsClient() -> true
 -- Why it ended (a guess from the log): stopped
--- Its functions: 6 with logged work (busiest: (the script's main chunk) x5, __newindex x1, __index x1, __call x1, fn@L63 x1, fn@L70 x1)
+-- Its functions: 6 with logged work (busiest: (the script's main chunk) x1, __newindex x1, __index x1, __call x1, fn@L63 x1, fn@L70 x1)

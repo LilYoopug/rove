@@ -82,7 +82,11 @@ pub struct Checks {
     last_kick: Option<(u64, Option<String>, Option<u64>)>,
     last_check: Option<u64>,
     last_seq: u64,
+    /// Unknown names taken into the executor table so far (at most UNKNOWN_MAX).
+    unknown: usize,
 }
+
+const UNKNOWN_MAX: usize = 32;
 
 fn call_text(name: &str, args: &[Value]) -> String {
     let a: Vec<String> = args.iter().take(2).map(short).collect();
@@ -139,6 +143,22 @@ impl Checks {
         let nil = matches!(value, Value::Nil);
         if LUAU.contains(&name) || (!known && !nil) || name.is_empty() || name.len() > 64 {
             return;
+        }
+        // An unknown name read as nil goes in the executor table only when it could be a
+        // function's name (an identifier, maybe dotted), and only the first UNKNOWN_MAX of them:
+        // a script indexing getgenv() with its own keys ("probe1".."probe1500", markup, data)
+        // is not looking for executor functions.
+        if !known {
+            let ident = name.split('.').all(|p| {
+                let mut b = p.bytes();
+                b.next().is_some_and(|c| c.is_ascii_alphabetic() || c == b'_') && b.all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            });
+            if !ident || name.len() > 40 || (!self.api_ix.contains_key(name) && self.unknown >= UNKNOWN_MAX) {
+                return;
+            }
+            if !self.api_ix.contains_key(name) {
+                self.unknown += 1;
+            }
         }
         let result = match value {
             Value::Nil => "missing".to_owned(),

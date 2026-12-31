@@ -327,7 +327,7 @@ impl Leaks {
             }
             _ => {}
         }
-        if self.data.is_empty() || self.scans >= SINK_SCANS {
+        if self.scans >= SINK_SCANS {
             return;
         }
         // Where it went.
@@ -376,10 +376,21 @@ impl Leaks {
             }
             _ => return,
         };
+        // A value Rove's own redaction took a cookie out of: Rove knew the real one (the linked
+        // account's, or a cookie in a reply), in some encoding, inside what this sink was handed.
+        let hidden = crate::envlog::redact::placeholder(Redaction::Cookie);
+        let mut data: Vec<LeakData> = Vec::new();
+        if payload.iter().any(|v| matches!(v, Value::Str { redacted: Some(Redaction::Cookie), .. }))
+            || extra.iter().copied().chain(payload.iter().filter_map(|v| str_of(v))).any(|t| t.contains(hidden))
+        {
+            data.push(LeakData { kind: "cookie".to_owned(), encoding: "plain".to_owned(), via: Some("hidden by Rove's redaction".to_owned()) });
+        }
+        if self.data.is_empty() && data.is_empty() {
+            return;
+        }
         self.scans += 1;
         let mut texts: Vec<&[u8]> = extra.iter().map(|s| s.as_bytes()).collect();
         texts.extend(payload.iter().filter_map(|v| str_of(v)).map(str::as_bytes));
-        let mut data: Vec<LeakData> = Vec::new();
         let mut bytes = 0usize;
         for t in texts {
             if bytes > SINK_BYTES * 2 {

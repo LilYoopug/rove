@@ -1,4 +1,4 @@
--- Rove env log: test.lua, sandbox, offline, network off (answered 200), 2026-12-31 10:40 UTC
+-- Rove env log: test.lua, sandbox, offline, network off (answered 200), 2026-12-31 13:00 UTC
 do return end -- Rove: this file is a log; delete this line to run it
 -- Script test.lua: 878 B, sha256 5ba038dda14f. 14 events, 1 thread, 13 ms, ended: stopped.
 -- Flags: none

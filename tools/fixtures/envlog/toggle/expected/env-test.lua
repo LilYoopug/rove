@@ -1,4 +1,4 @@
--- Rove env log: test.lua, sandbox, offline, network off (answered 200), 2026-12-31 10:40 UTC
+-- Rove env log: test.lua, sandbox, offline, network off (answered 200), 2026-12-31 13:00 UTC
 do return end -- Rove: this file is a log; delete this line to run it
 -- Script test.lua: 1.7 KB, sha256 30ecbbd4c0c9. 76 events, 2 threads, 21 ms, ended: stopped.
 -- Flags: env x1
@@ -63,7 +63,7 @@ task.wait(0.1) -- L74 still running when the log ended (stopped)
 -- Checks it ran on its environment: 1 (game 1)
 --   #27 L24 game: RunService:IsClient() -> true
 -- Why it ended (a guess from the log): stopped
--- Its functions: 6 with logged work (busiest: (the script's main chunk) x5, __newindex x1, __index x1, __call x1, fn@L63 x1, fn@L70 x1)
+-- Its functions: 6 with logged work (busiest: (the script's main chunk) x1, __newindex x1, __index x1, __call x1, fn@L63 x1, fn@L70 x1)
 --
 -- ===== summary =====
 -- Threads: 1 besides the script's own (1 task.spawn)

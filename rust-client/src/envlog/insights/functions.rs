@@ -26,8 +26,9 @@ struct F {
 pub struct Functions {
     by: HashMap<Vid, F>,
     more: u64,
-    /// tid -> the closure its last event was in.
-    last: HashMap<u32, Vid>,
+    /// tid -> the closures its events have been in, outermost first (a guess at its call
+    /// stack: moving back to a closure already on it is a return, not a new run).
+    stack: HashMap<u32, Vec<Vid>>,
     root_taken: bool,
 }
 
@@ -81,12 +82,29 @@ impl Functions {
             EventKind::Repeat { n, .. } => *n,
             _ => 1,
         };
-        let new_run = self.last.get(&ev.tid) != Some(&c);
-        if new_run && self.last.len() < 65_536 {
-            self.last.insert(ev.tid, c);
-        } else if new_run {
-            self.last.clear();
+        // A new run when the thread's events move into another closure, except moving back to
+        // the thread's first one (the main chunk, a handler's or spawned thread's own function):
+        // that is a return from what it called, so the main chunk does not count one run per
+        // pcall'd function it calls. (Back to a closure deeper in the stack still counts: a loop
+        // calling two functions in turn looks the same as a return.)
+        if self.stack.len() >= 65_536 && !self.stack.contains_key(&ev.tid) {
+            self.stack.clear();
         }
+        let st = self.stack.entry(ev.tid).or_default();
+        let new_run = match st.iter().rposition(|x| *x == c) {
+            Some(i) if i + 1 == st.len() => false,
+            Some(i) => {
+                st.truncate(i + 1);
+                i > 0
+            }
+            None => {
+                if st.len() >= 256 {
+                    st.truncate(1);
+                }
+                st.push(c);
+                true
+            }
+        };
         let f = match self.by.get_mut(&c) {
             Some(f) => f,
             None => {
