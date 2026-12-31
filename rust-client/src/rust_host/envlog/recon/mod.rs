@@ -91,7 +91,9 @@ pub(crate) fn finish(lua: &Lua, names: &HashMap<usize, String>, secret: &dyn Fn(
     let mut g = Graph::new(cnames);
     g.build(&words);
     drop(words);
+    DROPPED.with(|d| d.set(0));
     let mut algs = reconstruct(&g, secret);
+    let dropped = DROPPED.with(|d| d.get());
     let late = over();
     DEADLINE.with(|d| d.set(None));
     let note = if late {
@@ -110,10 +112,21 @@ pub(crate) fn finish(lua: &Lua, names: &HashMap<usize, String>, secret: &dyn Fn(
         None
     };
     algs.truncate(MAX_ALGS);
+    let note = match (note, dropped) {
+        (n, 0) => n,
+        (n, d) => {
+            let more = format!("{d} more function(s) computed on their inputs but are not shown: no known algorithm, and branches the trace saw only one way (or no recorded call reproduced)");
+            Some(match n {
+                Some(n) => format!("{n}; {more}"),
+                None => format!("reconstruction: {more}"),
+            })
+        }
+    };
     (algs, note)
 }
 
 thread_local! {
+    static DROPPED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static MULT: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
     static DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
@@ -254,6 +267,14 @@ pub(crate) fn reconstruct(g: &Graph, secret: &dyn Fn(&[u8]) -> bool) -> Vec<Reco
                         queue.push_front((hc, hf));
                     }
                 }
+            }
+            // Partial, named nothing, and nothing reproduced or several branches unseen: an
+            // obfuscator's own machinery more likely than an algorithm; counted, not shown.
+            let named = a.structure.iter().any(|x| !x.starts_with("no known algorithm") && !x.starts_with("loop:"));
+            let branches = a.notes.iter().filter(|n| n.contains("a branch on the data")).count();
+            if a.status != "verified" && !named && (a.matched == 0 || branches >= 2) {
+                DROPPED.with(|d| d.set(d.get() + 1));
+                continue;
             }
             algs.push(a);
         }
