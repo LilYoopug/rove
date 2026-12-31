@@ -117,6 +117,14 @@ pub struct Plan {
     /// Per `fn_callee` call: the plan found the function's table bound (it
     /// is then written `t.field`, with no stub).
     pub field_hits: Vec<bool>,
+    /// Keys a function body used before anything bound them (a callback
+    /// shown where it was handed over uses a connection made later).
+    pub forward_want: HashSet<VKey, FxBuild>,
+    /// Their later bindings (always R fields): key -> def id.
+    pub forward_defs: FxMap<VKey, u32>,
+    /// Per nil-parented instance value: a binding of it was known (it is
+    /// then written by that binding, never bound again).
+    pub nil_hits: Vec<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -311,6 +319,14 @@ pub struct Renderer<'a> {
     /// Candidates of the statement being built that its bodies may use.
     stmt_defs: Vec<u32>,
     field_ix: usize,
+    /// Inside a run's body: the values it was called with -> its parameter
+    /// names (`print("__index:", key)`).
+    subst: Vec<(Value, String)>,
+    /// The argument written as another expression (`print(proxy.Key)`).
+    arg_override: Option<(usize, String)>,
+    /// Tables being written (a Ref to one of them is a real cycle).
+    open_tables: Vec<Vid>,
+    nil_ix: usize,
 }
 
 impl<'a> Renderer<'a> {
@@ -344,6 +360,10 @@ impl<'a> Renderer<'a> {
             last_def: None,
             stmt_defs: Vec::new(),
             field_ix: 0,
+            subst: Vec::new(),
+            arg_override: None,
+            open_tables: Vec::new(),
+            nil_ix: 0,
         };
         if mode == Mode::Plan {
             r.plan.fn_parent.clear();
@@ -445,6 +465,14 @@ impl<'a> Renderer<'a> {
                 if !derivable {
                     for k in keys {
                         self.any_scope.insert(*k, id);
+                    }
+                    // Used earlier in a body (that ran later): an R field,
+                    // named there too.
+                    if !self.plan.forward_want.is_empty() && keys.iter().any(|k| self.plan.forward_want.contains(k)) {
+                        for k in keys {
+                            self.plan.forward_defs.insert(*k, id);
+                        }
+                        self.record_ref(id, true);
                     }
                 }
                 Some(Decision::None)
@@ -560,7 +588,10 @@ impl<'a> Renderer<'a> {
                 if unique {
                     k.push(VKey::Path(instance::path_hash(path)));
                 }
-                (k, unique || class == "DataModel")
+                // A nil-parented object cannot be found again by its path:
+                // only its binding names it, in any scope (R).
+                let rooted = !(path.len() == 1 && matches!(path[0].via, SegVia::NilParent));
+                (k, (unique && rooted) || class == "DataModel")
             }
             // An executor or builtin function is written by its global name,
             // never bound to a local.
@@ -647,6 +678,11 @@ impl<'a> Renderer<'a> {
 
     /// The expression for a value. Same calls in both passes.
     pub fn val(&mut self, v: &Value, seq: u64) -> Expr {
+        if !self.subst.is_empty() {
+            if let Some(n) = self.param_for(v) {
+                return Expr::p(n);
+            }
+        }
         match v {
             Value::Nil => Expr::v("nil".into()),
             Value::Bool { v } => Expr::v(if *v { "true".into() } else { "false".into() }),
@@ -674,6 +710,7 @@ impl<'a> Renderer<'a> {
             Value::Table { vid, array, hash, more, depth_cut, mt } => {
                 // Children first in both passes (they may bind), then the name if bound.
                 let bound = self.lookup(&[VKey::Vid(*vid)]);
+                self.open_tables.push(*vid);
                 let mut s = String::from("{");
                 let mut first = true;
                 for x in array {
@@ -733,6 +770,7 @@ impl<'a> Renderer<'a> {
                     }
                     None => Expr::v(s),
                 };
+                self.open_tables.pop();
                 match (self.mode, bound) {
                     (Mode::Print, Some(n)) => Expr::p(n),
                     _ => e,
@@ -747,11 +785,40 @@ impl<'a> Renderer<'a> {
                         if self.mode == Mode::Print {
                             return Expr::p(n);
                         }
+                    } else if let Some(n) = self.forward_name(&keys) {
+                        return Expr::p(n);
                     }
                     return Expr::p(format!("(nil {})", long_comment(&format!("{class} {name:?}, not in the game"))));
                 }
                 if path.is_empty() {
                     return Expr::p("game".into());
+                }
+                // A nil-parented object its path cannot find again: the
+                // binding that made it, from any scope (an R field), when
+                // there is one.
+                if path.len() == 1 && matches!(path[0].via, SegVia::NilParent) {
+                    let keys = [VKey::Iref(instance::hash_str(b'r', iref))];
+                    // The plan decides (both passes take the same branch).
+                    let hit = match self.mode {
+                        Mode::Plan => {
+                            let h = self.known_anywhere(&keys);
+                            self.plan.nil_hits.push(h);
+                            h
+                        }
+                        Mode::Print => {
+                            let h = self.plan.nil_hits.get(self.nil_ix).copied().unwrap_or(false);
+                            self.nil_ix += 1;
+                            h
+                        }
+                    };
+                    if hit {
+                        let n = self.lookup(&keys);
+                        if let (Mode::Print, Some(n)) = (self.mode, n) {
+                            return Expr::p(n);
+                        }
+                        let hs = instance::prefix_hashes(path);
+                        return self.instance_path(path, &hs, class, name);
+                    }
                 }
                 let hint = Self::value_hint(v).unwrap_or_else(|| "inst".into());
                 let hs = instance::prefix_hashes(path);
@@ -881,7 +948,12 @@ impl<'a> Renderer<'a> {
                 self.named_or(&k, what)
             }
             Value::Userdata { vid, ty } => self.named_or(&[VKey::Vid(*vid)], format!("{ty} userdata #{vid}")),
-            Value::Ref { vid } => self.named_or(&[VKey::Vid(*vid)], format!("same table #{vid} (cycle)")),
+            // A table already shown in this value: a cycle when it holds
+            // itself, else the same table again (its name, once bound).
+            Value::Ref { vid } => {
+                let what = if self.open_tables.contains(vid) { format!("same table #{vid} (cycle)") } else { format!("table #{vid}, shown before") };
+                self.named_or(&[VKey::Vid(*vid)], what)
+            }
             Value::Buffer { len, sha256, .. } => {
                 if let Some(n) = self.lookup(&[VKey::Hash(instance::hash_str(b'h', sha256))]) {
                     if self.mode == Mode::Print {
@@ -926,11 +998,60 @@ impl<'a> Renderer<'a> {
         }
     }
 
+    /// The parameter a value of the running body's call stands for.
+    fn param_for(&self, v: &Value) -> Option<String> {
+        let id = |x: &Value| match x {
+            Value::Table { vid, .. } | Value::Ref { vid } => Some(*vid),
+            _ => None,
+        };
+        for (a, n) in &self.subst {
+            let hit = match (a, v) {
+                (Value::Str { s: x, .. }, Value::Str { s: y, .. }) => x == y && !x.is_empty(),
+                (Value::Num { v: x }, Value::Num { v: y }) => x == y,
+                _ => id(a).is_some() && id(a) == id(v),
+            };
+            if hit {
+                return Some(n.clone());
+            }
+        }
+        None
+    }
+
+    /// Whether a binding for one of these keys was made, in scope or not.
+    fn known_anywhere(&self, keys: &[VKey]) -> bool {
+        keys.iter().any(|k| self.visible.contains_key(k) || self.any_scope.contains_key(k) || self.rmap.contains_key(k))
+    }
+
+    /// A name for keys nothing bound yet: in a body, the R field a later
+    /// statement binds them to (the plan notes the wish).
+    fn forward_name(&mut self, keys: &[VKey]) -> Option<String> {
+        match self.mode {
+            Mode::Plan => {
+                if self.cur_fn() != 0 && self.plan.forward_want.len() < 4096 {
+                    self.plan.forward_want.extend(keys.iter().copied());
+                }
+                None
+            }
+            Mode::Print => {
+                let id = keys.iter().find_map(|k| self.plan.forward_defs.get(k).copied())?;
+                match self.dec.map(|d| &d.dec[id as usize]) {
+                    Some(Decision::R(n)) => {
+                        self.r_used = true;
+                        Some(format!("R.{n}"))
+                    }
+                    _ => None,
+                }
+            }
+        }
+    }
+
     fn named_or(&mut self, keys: &[VKey], what: String) -> Expr {
         if let Some(n) = self.lookup(keys) {
             if self.mode == Mode::Print {
                 return Expr::p(n);
             }
+        } else if let Some(n) = self.forward_name(keys) {
+            return Expr::p(n);
         }
         // An element of a bound result table: `conns[2]`.
         for k in keys {
@@ -1130,6 +1251,12 @@ impl<'a> Renderer<'a> {
                 let o = self.val(of, seq);
                 Expr::p(format!("getrawmetatable({})", o.s))
             }
+            // The script's own env: the getfenv() result it came from when
+            // that is bound (`local env = getfenv()`), else the call itself.
+            EnvTable::Fenv { vid } => match self.lookup(&[VKey::Vid(*vid)]) {
+                Some(n) if self.mode == Mode::Print && !n.is_empty() => Expr::p(n),
+                _ => Expr::p("getfenv()".into()),
+            },
         }
     }
 
@@ -1142,8 +1269,12 @@ impl<'a> Renderer<'a> {
 
     fn args(&mut self, args: &[Value], seq: u64) -> String {
         let mut v: Vec<String> = Vec::with_capacity(args.len().min(MAX_ARGS) + 1);
-        for a in args.iter().take(MAX_ARGS) {
-            v.push(self.val(a, seq).s);
+        let over = self.arg_override.take();
+        for (k, a) in args.iter().take(MAX_ARGS).enumerate() {
+            match &over {
+                Some((p, x)) if *p == k => v.push(x.clone()),
+                _ => v.push(self.val(a, seq).s),
+            }
         }
         let mut s = v.join(", ");
         if args.len() > MAX_ARGS {
@@ -1412,11 +1543,21 @@ impl<'a> Renderer<'a> {
                         if !self.read_once(format!("x:{what}.{key}")) {
                             return None;
                         }
+                        // By the name the .lua gave the object (a folder made
+                        // with Instance.new, a signal or connection bound
+                        // earlier), not "(nil)" or "#id".
+                        let named = !t.s.is_empty() && !t.s.starts_with("(nil") && !t.s.contains("--[[") && t.s.len() <= 80
+                            && match target {
+                                Value::Instance { path, .. } => path.is_empty() || (path.len() == 1 && matches!(path[0].via, SegVia::NilParent)),
+                                Value::Userdata { .. } | Value::Signal { .. } | Value::Conn { .. } | Value::Table { .. } | Value::Ref { .. } => true,
+                                _ => false,
+                            };
+                        let shown = if named { t.s.clone() } else { what };
                         let mut c = self.line_comment(e);
                         if !c.is_empty() {
                             c.push(' ');
                         }
-                        c.push_str(&format!("reads {what}.{key} --> {}", summarize(value, 60)));
+                        c.push_str(&format!("reads {}{} --> {}", shown, member(key), summarize(value, 60)));
                         Some(Stmt::comment_only(seq, c))
                     }
                 }
@@ -1448,7 +1589,14 @@ impl<'a> Renderer<'a> {
                     };
                     return Some(Stmt::comment_only(seq, self.finish_comment(e, vec![format!("{what}: {}", api_text(a))])));
                 }
+                if let Some(&(ri, pos)) = idx.and_then(|i| self.an.read_arg.get(&i)) {
+                    if let EventKind::Index { target, key, .. } = &self.log.events[ri].kind {
+                        let t = self.val(target, seq);
+                        self.arg_override = Some((pos, format!("{}{}", t.as_prefix(), member(key))));
+                    }
+                }
                 let call = self.call_text(callee, self_.as_ref(), args, seq);
+                self.arg_override = None;
                 let load = idx.and_then(|i| self.an.partner.get(&i)).map(|&j| &self.log.events[j]);
                 let mut extra: Vec<String> = Vec::new();
                 if let Callee::Method { class, through_hook, .. } = callee {
@@ -1460,6 +1608,9 @@ impl<'a> Renderer<'a> {
                     if *through_hook {
                         extra.push("through your __namecall hook".into());
                     }
+                }
+                if let Some(m) = idx.and_then(|i| self.an.rethrown.get(&i)) {
+                    extra.push(format!("raised again right after as {} by the obfuscator's wrapper: the same error, shown once", summarize(&Value::Str { s: m.clone(), len: m.len() as u64, cut: false, sha256: None, taint: None, redacted: None, bin: false }, 60)));
                 }
                 if let Callee::GameFunc { name, script, line } = callee {
                     extra.push(format!(
@@ -1539,6 +1690,11 @@ impl<'a> Renderer<'a> {
                                 _ => "drawing".into(),
                             },
                             (Value::Func { kind: FuncKind::LoadedChunk { chunk }, .. }, _) => format!("chunk{chunk}"),
+                            // A table whose metatable runs functions is a proxy.
+                            (_, "setmetatable") => match args.get(1) {
+                                Some(Value::Table { hash, .. }) if hash.iter().any(|(_, v)| matches!(v, Value::Func { .. })) => "proxy".into(),
+                                _ => "tbl".into(),
+                            },
                             _ => call_hint(base).map(str::to_string).or_else(|| Self::value_hint(rv)).unwrap_or_else(|| {
                                 let l = lower_first(base);
                                 if l.is_empty() { "result".into() } else { l }
@@ -2176,13 +2332,41 @@ impl<'a> Renderer<'a> {
             }
             shown.push(sig);
             let list = self.an.thread_events[tid].clone();
+            // The run's arguments are its parameters inside it.
+            let saved = std::mem::take(&mut self.subst);
+            if let (Some(args), Some(Value::Func { params, vararg, .. })) = (self.an.run_args.get(tid), &group.func) {
+                for (k, a) in args.iter().enumerate() {
+                    if let Some(p) = params.get(k).filter(|p| is_ident(p)) {
+                        self.subst.push((a.clone(), p.clone()));
+                    } else if *vararg && k == params.len() && args.len() == k + 1 {
+                        // The one extra argument is the whole `...`.
+                        self.subst.push((a.clone(), "...".into()));
+                    }
+                }
+            }
+            let mut last_seq = 0;
             for i in list {
                 if self.an.absorbed.contains(&i) {
                     continue;
                 }
                 let e = &self.log.events[i];
+                last_seq = e.seq;
                 self.render_event(e, Some(i));
             }
+            if let Some(r) = self.an.run_ret.get(tid) {
+                let v = self.val(r, last_seq);
+                // `return` ends a block: a statement only for a function's one run.
+                if tids.len() == 1 {
+                    self.emit(Stmt { seq: last_seq, code: format!("return {}", v.s), comment: String::new(), simple: true, bodies: vec![] });
+                } else {
+                    self.flush_pending();
+                    self.push_line(format!("-- (returned {})", literal::comment_text(&v.s, 120)), None);
+                }
+            } else if let Some(n) = self.an.run_note.get(tid) {
+                self.flush_pending();
+                self.push_line(format!("-- ({n})"), None);
+            }
+            self.subst = saved;
         }
         self.flush_pending();
         if same > 0 {

@@ -22,7 +22,7 @@ mod tests;
 #[cfg(test)]
 mod identity_tests;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use self::blocks::{allocate, flag_name, is_loud, Mode, Renderer};
 use self::literal::{comment_text, human_bytes, human_us, short_sha};
@@ -143,6 +143,7 @@ fn render_pass(log: &EnvLog, opts: &LuaOptions, an: &analyze::Analysis, force_r:
     let mut r = Renderer::new(Mode::Print, log, an, opts, Some(plan), Some(&dec));
     r.fallback_bad = bad.clone();
     r.render_head();
+    fold_block_runs(&mut r.out);
     let body_cut = r.out.cut_at;
     // The .lua's own cut is where the body stopped: said there, before the
     // event cap's section.
@@ -210,6 +211,50 @@ fn render_pass(log: &EnvLog, opts: &LuaOptions, an: &analyze::Analysis, force_r:
     let line_map = r.out.line_map.iter().map(|(l, s)| (l + offset, *s)).collect();
     let ranges = std::mem::take(&mut r.out.top_ranges);
     (LuaOutput { text, line_map, complete: cut_at.is_none(), cut_at_seq: cut_at, fallback_used: false }, n_head, ranges)
+}
+
+/// Runs of the same multi-line block (`collapse::fold_blocks`) in the
+/// written lines, with their line map and top-level ranges kept in step.
+fn fold_block_runs(out: &mut blocks::Out) {
+    if out.lines.len() < 6 {
+        return;
+    }
+    let mut lines: Vec<collapse::Line> = std::mem::take(&mut out.lines)
+        .into_iter()
+        .map(|text| collapse::Line { text, seqs: Vec::new(), starts: Vec::new(), ends: Vec::new() })
+        .collect();
+    for (l, s) in out.line_map.drain(..) {
+        if let Some(x) = lines.get_mut(l as usize - 1) {
+            x.seqs.push(s);
+        }
+    }
+    for (a, b, s) in out.top_ranges.drain(..) {
+        if a < lines.len() && b < lines.len() {
+            lines[a].starts.push(s);
+            lines[b].ends.push(s);
+        }
+    }
+    let before = lines.len();
+    let lines = collapse::fold_blocks(lines, 0);
+    let mut open: HashMap<u64, usize> = HashMap::new();
+    out.bytes = out.bytes.saturating_sub(0);
+    if lines.len() != before {
+        out.bytes = lines.iter().map(|l| l.text.len() + 1).sum();
+    }
+    for (k, l) in lines.into_iter().enumerate() {
+        for s in l.seqs {
+            out.line_map.push((k as u32 + 1, s));
+        }
+        for s in l.starts {
+            open.insert(s, k);
+        }
+        for s in l.ends {
+            if let Some(a) = open.remove(&s) {
+                out.top_ranges.push((a, k, s));
+            }
+        }
+        out.lines.push(l.text);
+    }
 }
 
 fn thousands(n: u64) -> String {
@@ -304,6 +349,10 @@ fn header(log: &EnvLog, opts: &LuaOptions, with_guard: bool) -> Vec<String> {
     }
     h.push(
         "-- Read it top to bottom: each statement is something the script did, in order. \"L12\" is the line in the script, \"!!\" marks what to check, and remote code and bodies show as size + sha256."
+            .into(),
+    );
+    h.push(
+        "-- Replaying it (delete the guard line) makes the logged calls again, in this order. It cannot reproduce what the log did not see: work inside functions that made no logged call, values computed between calls, and remote or obfuscated code (only its size and sha256); a function's body shows its logged runs where it was handed over."
             .into(),
     );
     h

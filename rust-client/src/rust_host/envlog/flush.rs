@@ -142,6 +142,26 @@ pub(crate) struct FlushState {
     /// function: (call token, call depth, the function's vid), innermost
     /// last. What runs inside one belongs in that function's body.
     protected: HashMap<u32, Vec<(u32, u32, Vid)>>,
+    /// Per thread, the calls of hooked functions still running (call token,
+    /// depth, the hook replacement's vid): what runs inside one is the hook's.
+    hooked_runs: HashMap<u32, Vec<(u32, u32, Vid)>>,
+    /// Hooked functions (by address) -> their replacement's vid.
+    pub hooked: HashMap<usize, Vid>,
+    /// The script's __namecall hook replacement, once it hooked one.
+    pub namecall_hook: Option<Vid>,
+    /// Events kept on their own past a site's budget because they ran a
+    /// body or raised an error, per site key.
+    kept_extra: HashMap<Site, u32>,
+    /// Calls (tokens) of pcall-like functions something was logged inside:
+    /// their Call has a body to show.
+    bodied_tokens: HashSet<u32>,
+    /// The same, by the event's order once its Call is made.
+    bodied_orders: HashSet<u64>,
+    /// The next submitted event is a pcall with a body.
+    next_bodied: bool,
+    /// The last submitted event was kept past its site's budget only for
+    /// its body or its error (the VM may still count the plain ones).
+    kept_for_body: bool,
     /// The script left something that can run later (a connection, a
     /// callback, a hook): the run cannot end just because its threads did.
     pub lingering: bool,
@@ -384,14 +404,44 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
     };
     for (index, r) in recs.iter().enumerate() {
         let (chunk, linedefined, func) = protos.get(&(r.proto as usize)).cloned().unwrap_or((0, -1, None));
+        // A record at or above a run's depth is after it: the runs it was in
+        // are over (a metamethod's, which has no result record of its own).
+        if matches!(r.op, raw::REC_GETGLOBAL | raw::REC_SETGLOBAL | raw::REC_GETIMPORT | raw::REC_GETKEY | raw::REC_SETKEY | raw::REC_CALL | raw::REC_FASTCALL | raw::REC_ITERATE) {
+            for stack in [&mut run.flush.protected, &mut run.flush.hooked_runs] {
+                if let Some(l) = stack.get_mut(&r.tid) {
+                    while l.last().is_some_and(|(token, depth, _)| (*token == 0 || *token != r.token) && r.depth <= *depth) {
+                        l.pop();
+                    }
+                }
+            }
+        }
         let caller = Caller {
             chunk,
             line: r.line,
             func,
             linedefined,
             closure: (!r.closure.is_null()).then(|| vid_of(lua, run, r.closure as usize)),
-            within: run.flush.protected.get(&r.tid).and_then(|l| l.last()).filter(|(token, depth, _)| *token != r.token && r.depth > *depth).map(|(_, _, vid)| *vid),
+            within: run.flush.protected.get(&r.tid).and_then(|l| l.last()).filter(|(token, depth, _)| (*token == 0 || *token != r.token) && r.depth > *depth).map(|(_, _, vid)| *vid),
+            hook: run.flush.hooked_runs.get(&r.tid).and_then(|l| l.last()).filter(|(token, depth, _)| (*token == 0 || *token != r.token) && r.depth > *depth).map(|(_, _, vid)| *vid),
         };
+        if caller.within.is_some() && !matches!(r.op, raw::REC_RESULT | raw::REC_COUNT) {
+            // Every pcall still open around it has something inside.
+            if let Some(l) = run.flush.protected.get(&r.tid) {
+                for (token, depth, _) in l.iter().rev() {
+                    if *token == 0 || *token == r.token || r.depth <= *depth {
+                        continue;
+                    }
+                    if !run.flush.bodied_tokens.insert(*token) {
+                        break;
+                    }
+                }
+            }
+        }
+        // A call's snapshots are its own (a light call skips the clearing).
+        if !conv.snaps.is_empty() {
+            conv.snaps.clear();
+        }
+        conv.strip_mt = None;
         let site = Site { chunk, line: r.line, pc: r.pc };
         let v0 = r.val0 as usize;
         let n = r.nvals as usize;
@@ -421,15 +471,31 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
                 done.push((order, event(r, caller.clone(), EventKind::GlobalWrite { name, value }, &conv)));
             }
             raw::REC_GETKEY if n >= 2 => {
-                let env = g_alias(run, r.tid, ptr_of(&values[v0]), conv.env_table(run, ptr_of(&values[v0])));
+                let et = conv.env_table(run, ptr_of(&values[v0]));
+                let env = g_alias(run, r.tid, ptr_of(&values[v0]), et);
                 let target = if env.is_some() { Value::Nil } else { val(&mut conv, run, v0) };
                 let key = val(&mut conv, run, v0 + 1);
+                // `proxy.Key` that runs the script's __index: what the
+                // metamethod does until the read returns is its body.
+                if r.aux == 2 {
+                    if let Some(vid) = metamethod_vid(lua, run, &values[v0], "__index") {
+                        run.flush.protected.entry(r.tid).or_default().push((r.token, r.depth, vid));
+                    }
+                }
                 run.flush.pending.insert(r.token, new_pending(PendKind::Key { target, key, env }));
             }
             raw::REC_SETKEY if n >= 3 => {
-                let env = g_alias(run, r.tid, ptr_of(&values[v0]), conv.env_table(run, ptr_of(&values[v0])));
+                let et = conv.env_table(run, ptr_of(&values[v0]));
+                let env = g_alias(run, r.tid, ptr_of(&values[v0]), et);
                 let key = val(&mut conv, run, v0 + 1);
                 let value = val(&mut conv, run, v0 + 2);
+                // `proxy.Key = v` that runs the script's __newindex: its run
+                // lasts until the next record at this depth (no result record).
+                if r.aux == 2 {
+                    if let Some(vid) = metamethod_vid(lua, run, &values[v0], "__newindex") {
+                        run.flush.protected.entry(r.tid).or_default().push((0, r.depth, vid));
+                    }
+                }
                 let kind = match env {
                     Some(table) => EventKind::EnvWrite { table, key, value },
                     None => {
@@ -452,10 +518,15 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
             raw::REC_CALL if n >= 2 => {
                 let callee_v = &values[v0];
                 let method = values.get(v0 + 1).and_then(str_of);
-                let raw_args: Vec<LValue> = values[v0 + 2..v0 + n].to_vec();
+                let (nv, snaps) = take_snaps(r, &values, v0, 2);
+                let raw_args: Vec<LValue> = values[v0 + 2..v0 + nv.max(2)].to_vec();
                 let mut args: Vec<Value> = Vec::with_capacity(raw_args.len());
                 let callee_ptr = ptr_of(callee_v);
                 let named = run.names.get(&callee_ptr).cloned();
+                conv.snaps = snaps;
+                if named.as_ref().is_some_and(|n| n.name == "setmetatable") {
+                    conv.strip_mt = raw_args.first().map(ptr_of);
+                }
                 let used = run.flush.read_names.get(&callee_ptr).cloned();
                 let code_arg = matches!(named.as_ref().map(|n| super::canonical(&n.name)), Some("loadstring" | "load" | "queue_on_teleport" | "run_on_actor"));
                 let namecall = r.flags & raw::F_NAMECALL != 0;
@@ -528,6 +599,8 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
                     }
                     args.push(val(&mut conv, run, idx));
                 }
+                conv.snaps.clear();
+                conv.strip_mt = None;
                 let (callee, self_) = if namecall {
                     let self_v = args.first().cloned();
                     let class = match &self_v {
@@ -555,7 +628,19 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
                             };
                             (Callee::Method { class, method: m, through_hook: false }, Some(self_v))
                         }
-                        None => (c, None),
+                        // `game.HttpGet(game, url)`: the method called
+                        // through its value is `game:HttpGet(url)`.
+                        None => match method_by_value(&c, run.flush.method_names.get(&callee_ptr), &args) {
+                            Some(m) => {
+                                let self_v = args.remove(0);
+                                let class = match &self_v {
+                                    Value::Instance { class, .. } => class.clone(),
+                                    _ => "Instance".into(),
+                                };
+                                (Callee::Method { class, method: m, through_hook: false }, Some(self_v))
+                            }
+                            None => (c, None),
+                        },
                     }
                 };
                 if let Callee::Executor { name, .. } | Callee::Builtin { name } = &callee {
@@ -582,6 +667,34 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
                     && matches!(raw_args.get(1), Some(LValue::String(m)) if m.as_bytes() == b"__namecall".as_slice())
                 {
                     run.flush.namecall_hooked = true;
+                    if let Some(f @ LValue::Function(_)) = raw_args.get(2) {
+                        run.flush.namecall_hook = Some(vid_of(lua, run, ptr_of(f)));
+                    }
+                }
+                // hookfunction(target, hook): a later call of target runs
+                // hook, so what happens until it returns is the hook's.
+                if name.as_deref().is_some_and(|n| matches!(super::canonical(n), "hookfunction" | "replaceclosure")) {
+                    if let (Some(t @ LValue::Function(_)), Some(h @ LValue::Function(_))) = (raw_args.first(), raw_args.get(1)) {
+                        if run.flush.hooked.len() < 4096 {
+                            let hv = vid_of(lua, run, ptr_of(h));
+                            run.flush.hooked.insert(ptr_of(t), hv);
+                        }
+                    }
+                }
+                let hook_run = if namecall {
+                    (r.flags & raw::F_THROUGH_HOOK != 0 || run.flush.namecall_hooked).then_some(run.flush.namecall_hook).flatten()
+                } else {
+                    run.flush.hooked.get(&callee_ptr).copied()
+                };
+                if let Some(hv) = hook_run {
+                    run.flush.hooked_runs.entry(r.tid).or_default().push((r.token, r.depth, hv));
+                }
+                // proxy(...) on a table with the script's __call: what runs
+                // until it returns is that function's.
+                if matches!(callee_v, LValue::Table(_)) {
+                    if let Some(vid) = metamethod_vid(lua, run, callee_v, "__call") {
+                        run.flush.protected.entry(r.tid).or_default().push((r.token, r.depth, vid));
+                    }
                 }
                 let env_flags = raw_env_flags(&mut conv, run, name.as_deref(), &raw_args, |c, run, i| val_of(c, run, &raw_args, i));
                 let mut p = new_pending(PendKind::Call { callee, callee_ptr, self_, args, raw_args, name });
@@ -602,8 +715,15 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
                 run.flush.pending.insert(r.token, p);
             }
             raw::REC_FASTCALL => {
-                let args: Vec<Value> = (0..n).map(|i| val(&mut conv, run, v0 + i)).collect();
-                let raw_args: Vec<LValue> = values[v0..v0 + n].to_vec();
+                let (nv, snaps) = take_snaps(r, &values, v0, 0);
+                conv.snaps = snaps;
+                if builtin_name(r.aux) == "setmetatable" {
+                    conv.strip_mt = values.get(v0).map(ptr_of);
+                }
+                let args: Vec<Value> = (0..nv).map(|i| val(&mut conv, run, v0 + i)).collect();
+                conv.snaps.clear();
+                conv.strip_mt = None;
+                let raw_args: Vec<LValue> = values[v0..v0 + nv].to_vec();
                 let env_flags = raw_env_flags(&mut conv, run, Some(builtin_name(r.aux)), &raw_args, |c, run, i| val_of(c, run, &raw_args, i));
                 let mut p = new_pending(PendKind::Fast { name: builtin_name(r.aux), args });
                 for (f, w) in env_flags {
@@ -629,9 +749,11 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
                 counts.push((order, r.aux, r.t_us));
             }
             raw::REC_RESULT => {
-                if let Some(list) = run.flush.protected.get_mut(&r.tid) {
-                    if let Some(at) = list.iter().rposition(|(token, ..)| *token == r.token) {
-                        list.truncate(at);
+                for stack in [&mut run.flush.protected, &mut run.flush.hooked_runs] {
+                    if let Some(list) = stack.get_mut(&r.tid) {
+                        if let Some(at) = list.iter().rposition(|(token, ..)| *token == r.token) {
+                            list.truncate(at);
+                        }
                     }
                 }
                 let Some(mut p) = run.flush.pending.remove(&r.token) else { continue };
@@ -683,6 +805,7 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
             raw::REC_END => {
                 run.flush.alive.remove(&r.tid);
                 run.flush.protected.remove(&r.tid);
+                run.flush.hooked_runs.remove(&r.tid);
                 let message = run.flush.end_messages.remove(&r.tid).flatten().or_else(|| {
                     (r.aux == 1 && n >= 1).then(|| values.get(v0).and_then(str_of)).flatten()
                 });
@@ -735,6 +858,7 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
             ci += 1;
         }
         let light = !run.flush.light.is_empty() && run.flush.light.remove(&o);
+        run.flush.next_bodied = !run.flush.bodied_orders.is_empty() && run.flush.bodied_orders.remove(&o);
         let slot = if run.flush.fold_orders.is_empty() { None } else { run.flush.fold_orders.remove(&o) };
         let Some(slot) = slot else {
             submit_inner(run, ev, light, false);
@@ -744,13 +868,15 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
         let sample = (!run.flush.fold_meta.contains_key(&slot)).then(|| (ev.kind.clone(), ev.caller.clone(), ev.tid, ev.t_us));
         let (site_key, folded) = submit_inner(run, ev, light, false);
         let over = run.flush.site_counts.get(&site_key).is_some_and(|n| *n > budget);
-        if flagged || (!folded && over) {
+        if (flagged || (!folded && over)) && !run.flush.kept_for_body {
             // Kept on its own past the budget (a flag): the VM must not
             // count its calls without the log seeing them.
             unsafe {
                 let _ = lua.exec_raw::<()>((), |state| raw::rove_envlog_fold_veto(state, slot - 1));
             }
-        } else if folded {
+        } else if folded || run.flush.kept_for_body {
+            // (Kept for its body, it still stands for the VM's counted
+            // calls of its slot that had none.)
             if let Some((of, caller, tid, t_us)) = sample {
                 run.flush.fold_meta.insert(slot, FoldMeta { site_key, of, tid, caller, t_us });
                 if let Some(n) = run.flush.fold_stash.remove(&slot) {
@@ -847,6 +973,31 @@ fn hook_copy_alias(lua: &Lua, run: &mut Run, call_name: &str, raw_args: &[LValue
 
 /// The method a call through a function value is (`sig.Connect(sig, f)`):
 /// Connect / Once / ConnectParallel handed a signal as its first argument.
+/// An Instance method called through its function value with the instance
+/// first (`game.HttpGet(game, url)`, how an obfuscator's VM calls them all):
+/// the method's name. `read_as`: the name the function was read off an
+/// Instance under.
+fn method_by_value(callee: &Callee, read_as: Option<&String>, args: &[Value]) -> Option<String> {
+    let Some(Value::Instance { class, .. }) = args.first() else { return None };
+    if let Some(m) = read_as {
+        return Some(m.clone());
+    }
+    // Rove's DataModel methods are the executor's functions: by their name.
+    let name = match callee {
+        Callee::Executor { name, .. } | Callee::Builtin { name } => name.as_str(),
+        _ => return None,
+    };
+    let m = match name.rsplit(['.', ':']).next().unwrap_or(name) {
+        "httpget" | "HttpGet" => "HttpGet",
+        "HttpGetAsync" => "HttpGetAsync",
+        "httppost" | "HttpPost" => "HttpPost",
+        "HttpPostAsync" => "HttpPostAsync",
+        "GetObjects" => "GetObjects",
+        _ => return None,
+    };
+    (class == "DataModel").then(|| m.to_string())
+}
+
 fn connect_by_value(callee: &Callee, args: &[Value]) -> Option<String> {
     let Callee::Builtin { name } = callee else { return None };
     let m = match name.rsplit(['.', ':']).next().unwrap_or(name) {
@@ -1003,6 +1154,56 @@ fn g_alias(run: &mut Run, tid: u32, ptr: usize, env: Option<EnvTable>) -> Option
     }
 }
 
+/// Where a record's own values end (its snapshot section follows them, see
+/// `snap_table` in vm_envlog.cpp) and the snapshots, by table address.
+/// `args_at`: where the call's arguments start among its values.
+fn take_snaps(r: &Rec, values: &[LValue], v0: usize, args_at: usize) -> (usize, HashMap<usize, convert::Snap>) {
+    let n = r.nvals as usize;
+    let mut snaps = HashMap::new();
+    if r.flags & raw::F_SNAP == 0 || n == 0 {
+        return (n, snaps);
+    }
+    let num = |i: usize| -> Option<usize> {
+        match values.get(i) {
+            Some(LValue::Number(x)) if *x >= 0.0 => Some(*x as usize),
+            Some(LValue::Integer(x)) if *x >= 0 => Some(*x as usize),
+            _ => None,
+        }
+    };
+    let Some(len) = num(v0 + n - 1) else { return (n, snaps) };
+    if len == 0 || len > n {
+        return (n, snaps);
+    }
+    let end = n - len;
+    let stop = v0 + n - 1;
+    let mut at = v0 + end;
+    while at + 3 <= stop {
+        let (Some(argi), Some(cnt)) = (num(at), num(at + 1)) else { break };
+        if at + 3 + 2 * cnt > stop {
+            break;
+        }
+        let mt = match values.get(at + 2) {
+            Some(LValue::Table(t)) => Some(t.clone()),
+            _ => None,
+        };
+        let entries: Vec<(LValue, LValue)> = (0..cnt).map(|j| (values[at + 3 + 2 * j].clone(), values[at + 4 + 2 * j].clone())).collect();
+        if args_at + argi < end {
+            if let Some(t @ LValue::Table(_)) = values.get(v0 + args_at + argi) {
+                snaps.insert(ptr_of(t), convert::Snap { entries, mt });
+            }
+        }
+        at += 3 + 2 * cnt;
+    }
+    (end, snaps)
+}
+
+/// The vid of the script function `t`'s metatable has as `name`.
+fn metamethod_vid(lua: &Lua, run: &mut Run, t: &LValue, name: &str) -> Option<Vid> {
+    let LValue::Table(t) = t else { return None };
+    let f = t.metatable()?.raw_get::<LValue>(name).ok()?;
+    matches!(f, LValue::Function(_)).then(|| vid_of(lua, run, ptr_of(&f)))
+}
+
 fn val_of(conv: &mut Conv, run: &mut Run, raw: &[LValue], i: usize) -> Value {
     raw.get(i).map_or(Value::Nil, |v| conv.value(run, v))
 }
@@ -1045,6 +1246,9 @@ fn spawn_how(name: &str) -> Option<SpawnHow> {
 
 #[allow(clippy::too_many_arguments)]
 fn finish_pending(conv: &mut Conv, run: &mut Run, p: PendingEv, status: u32, results: &[LValue], raw_results: &[RawVal], waited: Option<u64>, done: &mut Vec<(u64, Event)>) {
+    if !run.flush.bodied_tokens.is_empty() && run.flush.bodied_tokens.remove(&p.token) {
+        run.flush.bodied_orders.insert(p.order);
+    }
     conv.reset(run);
     conv.redacted = None;
     let errored = matches!(status, raw::RES_ERRORED).then(|| "error".to_owned());
@@ -1397,6 +1601,21 @@ fn submit_inner(run: &mut Run, ev: Event, light: bool, keep: bool) -> (Site, boo
     let budget = run.builder.caps().site_budget as u64;
     let site_key = Site { pc: site_pc(&ev), ..site };
     let mut over = false;
+    // Past the budget a pcall whose function did something logged, and a
+    // call that raised, are still kept (up to KEPT_FOR_BODY per site): the
+    // .lua shows what ran inside, and each error once, in place; a loop of
+    // them folds there.
+    run.flush.kept_for_body = false;
+    let exempt = exempt || {
+        let bodied = std::mem::take(&mut run.flush.next_bodied);
+        let raised = matches!(&ev.kind, EventKind::Call { .. }) && ev.errored.is_some();
+        (bodied || raised) && !light && run.flush.site_counts.get(&site_key).is_some_and(|n| *n >= budget) && {
+            let k = run.flush.kept_extra.entry(site_key).or_default();
+            *k += 1;
+            run.flush.kept_for_body = *k <= KEPT_FOR_BODY;
+            run.flush.kept_for_body
+        }
+    };
     if !exempt {
         let n = run.flush.site_counts.entry(site_key).or_default();
         *n += 1;
@@ -1589,6 +1808,9 @@ const LAND_TRIGGERS: u32 = 16;
 /// The open aggregates become `Repeat` events at this point of the log, in
 /// the order their first events came. `first_seq..last_seq` are the events
 /// around them: they happened after `first_seq` and before `last_seq + 1`.
+/// Bodied pcalls / raising calls kept per site past its budget.
+const KEPT_FOR_BODY: u32 = 4096;
+
 fn land_repeats(run: &mut Run) {
     let budget = run.builder.caps().site_budget as u64;
     let mut repeats: Vec<(Site, RepeatAgg)> = run.flush.repeats.drain().filter(|(_, a)| a.n > 0 && a.of.is_some()).collect();

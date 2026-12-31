@@ -28,6 +28,8 @@ pub const RES_DROP: u32 = 4;
 pub const F_NAMECALL: u8 = 1;
 pub const F_THROUGH_HOOK: u8 = 2;
 pub const F_CUT: u8 = 4;
+/// Table arguments as they were at the call follow the values (`snap_table`).
+pub const F_SNAP: u8 = 8;
 
 /// `how` codes of `REC_BORN` (the order of `model::SpawnHow`).
 pub const HOW_UNKNOWN: u32 = 255;
@@ -126,6 +128,7 @@ unsafe extern "C-unwind" {
     pub fn rove_vm_hook_copy(state: *mut lua_State, idx: c_int, name: *const std::ffi::c_char) -> *const c_void;
     pub fn rove_envlog_totalbytes(state: *mut lua_State) -> usize;
     pub fn rove_envlog_fold_fn(state: *mut lua_State, idx: c_int, cls: c_int);
+    pub fn rove_envlog_setmt_fn(state: *mut lua_State, idx: c_int);
     pub fn rove_envlog_fold_config(state: *mut lua_State, after: u32, min_str: u32);
     pub fn rove_envlog_fold_veto(state: *mut lua_State, id: u32);
     pub fn rove_envlog_materialize_all(state: *mut lua_State);

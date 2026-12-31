@@ -159,6 +159,12 @@ pub struct Caller {
     /// keeps the event inside that pcall.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub within: Option<Vid>,
+    /// The hook replacement (hookfunction / hookmetamethod) whose run this
+    /// event is inside, when its own closure is deeper (an obfuscator's VM
+    /// runs the hook's code in closures of its own): the call of the hooked
+    /// function was still running when it happened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook: Option<Vid>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -336,6 +342,10 @@ pub enum EnvTable {
     G,
     Shared,
     Metatable { of: Box<Value> },
+    /// The script's own function environment (getfenv(), getfenv(1), ...):
+    /// not the executor's shared getgenv(). `vid` is the table's identity
+    /// (the value getfenv() returned).
+    Fenv { vid: Vid },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -619,7 +629,7 @@ mod tests {
     use super::*;
 
     fn caller() -> Caller {
-        Caller { chunk: 0, line: 3, func: Some("main".into()), linedefined: 0, closure: Some(1), within: None }
+        Caller { chunk: 0, line: 3, func: Some("main".into()), linedefined: 0, closure: Some(1), within: None, hook: None }
     }
 
     fn ev(seq: u64, kind: EventKind) -> Event {

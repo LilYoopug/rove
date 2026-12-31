@@ -21,6 +21,7 @@
 #include "ltable.h"
 #include "lfunc.h"
 #include "lapi.h"
+#include "ltm.h"
 #include "Luau/Bytecode.h"
 
 #include <chrono>
@@ -61,6 +62,7 @@ enum RoveEnvResult : uint32_t
 #define REC_F_NAMECALL 1
 #define REC_F_THROUGH_HOOK 2 // the namecall ran the script's own __namecall
 #define REC_F_MULTRET_CUT 4  // more values than kept
+#define REC_F_SNAP 8         // table arguments as they were at the call follow the values (snap_table)
 
 // Mirrored in Rust (#[repr(C)]); keep the field order and sizes.
 struct RoveEnvRec
@@ -91,6 +93,7 @@ enum RoveFnClass : uint8_t
     FN_ROOT = 3,       // a loaded chunk's proto: calls into it are events
     FN_FOLD_PLAIN = 4, // rawget / rawset / ...: folded past the budget (values checked)
     FN_FOLD_PCALL = 5, // pcall / xpcall: folded past the budget when they run a script function
+    FN_SETMT = 6,      // setmetatable: a metatable with a script __index / __newindex is noted (mm_add)
 };
 
 struct RoveFnEnt
@@ -134,6 +137,12 @@ static const uint32_t kMaxVals = 32;          // per record
 static const size_t kMaxRecords = 1000000;    // per flush
 static const size_t kMaxPins = 1000000;       // per flush
 static const size_t kDedupe = 256;
+static const uint32_t kMmSlots = 1024;     // metatable set (half full at most)
+static const uint16_t kMmPerTable = 32;    // accesses recorded per metatable
+static const uint32_t kMmMaxRecs = 4000;   // metamethod accesses recorded per run
+static const int kSnapMaxEntries = 8;      // a table argument with more entries is not snapshotted
+static const int kSnapMaxSlots = 32;       // ... nor one with more array + node slots
+static const uint32_t kSnapMaxVals = 64;   // per record
 
 struct RovePending
 {
@@ -225,6 +234,14 @@ struct RoveEnvlog
     int nwatched;
     LuaTable* quiet_mt[64]; // datatype metatables: their userdata are not tracked
     int nquiet_mt;
+    // Metatables the script set (setmetatable) whose __index / __newindex is
+    // one of its own functions: an access on a table with one of them that
+    // runs that metamethod (the key is absent) is an event (aux 2). Open
+    // addressing by pointer; the metatables are held for the run.
+    LuaTable* mm[kMmSlots];
+    uint16_t mm_n[kMmSlots]; // accesses recorded through each
+    uint32_t nmm;
+    uint32_t mm_recs; // metamethod accesses recorded (capped)
     RoveSeen seen[kDedupe];
     uint32_t next_tid;
     uint32_t next_token;
@@ -546,6 +563,160 @@ static inline RoveThread* thread_of(RoveEnvlog* E, lua_State* L)
     return static_cast<RoveThread*>(L->roveenvthread);
 }
 
+// ---------------------------------------------------------------------------
+// Metamethods of the script's own tables (`setmetatable({}, {__index = f})`).
+
+static inline uint32_t mm_slot(const LuaTable* mt)
+{
+    return uint32_t(hash_ptr(mt) >> 56) & (kMmSlots - 1);
+}
+
+// The slot of a noted metatable still recorded through (-1: none).
+static inline int mm_find(RoveEnvlog* E, const LuaTable* mt)
+{
+    if (!mt || !E->nmm)
+        return -1;
+    for (uint32_t i = mm_slot(mt);; i = (i + 1) & (kMmSlots - 1))
+    {
+        if (E->mm[i] == mt)
+            return E->mm_n[i] < kMmPerTable ? int(i) : -1;
+        if (!E->mm[i])
+            return -1;
+    }
+}
+
+static inline bool mm_has(RoveEnvlog* E, const LuaTable* mt)
+{
+    return mm_find(E, mt) >= 0;
+}
+
+// A script function (one the logger marked): a metamethod worth an event.
+static inline bool script_fn(const TValue* o)
+{
+    return o && ttisfunction(o) && !clvalue(o)->isC && (clvalue(o)->l.p->execflags & PEF_ROVE_ENVLOG);
+}
+
+// setmetatable(t, mt) is about to run: note mt when its __index or
+// __newindex is a function of the script (half the slots at most).
+// Returns whether it is such a metatable (the call is then an event).
+static bool mm_note(RoveEnvlog* E, lua_State* L, const TValue* mt)
+{
+    if (!mt || !ttistable(mt) || is_watched(E, mt))
+        return false;
+    LuaTable* h = hvalue(mt);
+    const TValue* idx = luaH_getstr(h, L->global->tmname[TM_INDEX]);
+    const TValue* nidx = luaH_getstr(h, L->global->tmname[TM_NEWINDEX]);
+    const TValue* call = luaH_getstr(h, L->global->tmname[TM_CALL]);
+    if (!script_fn(idx) && !script_fn(nidx) && !script_fn(call))
+        return false;
+    if (!script_fn(idx) && !script_fn(nidx))
+        return true;
+    if (E->nmm >= kMmSlots / 2)
+        return true;
+    uint32_t i = mm_slot(h);
+    for (; E->mm[i]; i = (i + 1) & (kMmSlots - 1))
+        if (E->mm[i] == h)
+            return true;
+    E->mm[i] = h;
+    E->mm_n[i] = 0;
+    E->nmm++;
+    E->taint.push_back(obj2gco(h));
+    return true;
+}
+
+// Whether an access of `o[key]` runs a metamethod of the script: `o` is a
+// table with a noted metatable and `key` is not in it.
+static bool mm_access(RoveEnvlog* E, lua_State* L, const TValue* o, const TValue* key, TMS event)
+{
+    if (!ttistable(o) || E->mm_recs >= kMmMaxRecs)
+        return false;
+    LuaTable* h = hvalue(o);
+    int slot = mm_find(E, h->metatable);
+    // String keys only: a proxy's fields (an obfuscator's lazily decoded
+    // constant tables are indexed by number, thousands of times).
+    if (slot < 0 || !ttisstring(key))
+        return false;
+    if (!ttisnil(luaH_getstr(h, tsvalue(key))))
+        return false;
+    const TValue* tm = luaH_getstr(h->metatable, L->global->tmname[event]);
+    if (!script_fn(tm))
+        return false;
+    E->mm_recs++;
+    E->mm_n[slot]++;
+    return true;
+}
+
+// A small table argument as it is when the call is made: the Rust side
+// converts values at the flush, when the script may have changed the table
+// (setmetatable({}, mt) then proxy.Key = 1 must not show {Key = 1} as the
+// argument). Appended after the record's values: [argument index, entries,
+// metatable or nil, k1, v1, ...]; snap_end closes the section.
+static void snap_table(RoveEnvlog* E, lua_State* L, RoveEnvRec* r, int argi, const TValue* a, uint32_t* used)
+{
+    if (!ttistable(a) || is_watched(E, a))
+        return;
+    LuaTable* h = hvalue(a);
+    int nodes = sizenode(h);
+    if (h->sizearray + nodes > kSnapMaxSlots)
+        return;
+    int n = 0;
+    for (int j = 0; j < h->sizearray; j++)
+        if (!ttisnil(&h->array[j]))
+            n++;
+    for (int j = 0; j < nodes; j++)
+        if (!ttisnil(gval(gnode(h, j))))
+            n++;
+    if (n > kSnapMaxEntries)
+        return;
+    uint32_t need = 3 + 2 * uint32_t(n);
+    if (*used + need + 1 > kSnapMaxVals)
+        return;
+    TValue x;
+    setnvalue(&x, double(argi));
+    push_val(E, L, &x);
+    setnvalue(&x, double(n));
+    push_val(E, L, &x);
+    if (h->metatable)
+    {
+        sethvalue(L, &x, h->metatable);
+    }
+    else
+    {
+        setnilvalue(&x);
+    }
+    push_val(E, L, &x);
+    for (int j = 0; j < h->sizearray; j++)
+    {
+        if (ttisnil(&h->array[j]))
+            continue;
+        setnvalue(&x, double(j + 1));
+        push_val(E, L, &x);
+        push_val(E, L, &h->array[j]);
+    }
+    for (int j = 0; j < nodes; j++)
+    {
+        LuaNode* nd = gnode(h, j);
+        if (ttisnil(gval(nd)))
+            continue;
+        getnodekey(L, &x, nd);
+        push_val(E, L, &x);
+        push_val(E, L, gval(nd));
+    }
+    r->nvals += need;
+    *used += need;
+}
+
+static void snap_end(RoveEnvlog* E, lua_State* L, RoveEnvRec* r, uint32_t used)
+{
+    if (!used)
+        return;
+    TValue x;
+    setnvalue(&x, double(used + 1));
+    push_val(E, L, &x);
+    r->nvals++;
+    r->flags |= REC_F_SNAP;
+}
+
 // The saved values of the pendings from `p` on go with them.
 static inline void drop_saved(RoveThread* t, const RovePending& p)
 {
@@ -766,14 +937,15 @@ static void rec_getimport(RoveEnvlog* E, lua_State* L, RoveThread* t, const Inst
 static void rec_getkey(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instruction* pc, StkId target, const TValue* key, StkId ra, int width)
 {
     bool watched = is_watched(E, target);
-    if (!watched && !is_tracked_ud(E, target))
+    bool mm = false;
+    if (!watched && !is_tracked_ud(E, target) && !(mm = mm_access(E, L, target, key, TM_INDEX)))
         return;
     if (!(ttisstring(key) || ttisnumber(key)))
         return;
     RoveEnvRec* r = new_rec(E, L, REC_GETKEY, t->tid, pc);
     if (!r)
         return;
-    r->aux = watched ? 1 : 0;
+    r->aux = watched ? 1 : mm ? 2 : 0;
     add_val(E, L, r, target);
     add_val(E, L, r, key);
     r->token = ++E->next_token;
@@ -784,14 +956,15 @@ static void rec_getkey(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instruc
 static void rec_setkey(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instruction* pc, StkId target, const TValue* key, StkId value)
 {
     bool watched = is_watched(E, target);
-    if (!watched && !is_tracked_ud(E, target))
+    bool mm = false;
+    if (!watched && !is_tracked_ud(E, target) && !(mm = mm_access(E, L, target, key, TM_NEWINDEX)))
         return;
     if (!(ttisstring(key) || ttisnumber(key)))
         return;
     RoveEnvRec* r = new_rec(E, L, REC_SETKEY, t->tid, pc);
     if (!r)
         return;
-    r->aux = watched ? 1 : 0;
+    r->aux = watched ? 1 : mm ? 2 : 0;
     add_val(E, L, r, target);
     add_val(E, L, r, key);
     add_val(E, L, r, value);
@@ -996,6 +1169,8 @@ static void rec_call(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instructi
             {
                 if (RoveFnEnt* e = fn_find(&E->fns, f))
                 {
+                    if (e->cls == FN_SETMT && (nparams >= 2 || (nparams < 0 && ra + 2 < L->top)))
+                        mm_note(E, L, ra + 2);
                     if (e->cls == FN_QUIET)
                     {
                         fn_count(&E->fns, e);
@@ -1041,6 +1216,11 @@ static void rec_call(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instructi
     StkId top = nparams < 0 ? L->top : ra + 1 + nparams;
     for (StkId a = ra + 1; a < top; a++)
         add_val(E, L, r, a);
+    uint32_t used = 0;
+    int nargs = int(top - (ra + 1));
+    for (int i = 0; i < nargs && i < 8; i++)
+        snap_table(E, L, r, i, ra + 1 + i, &used);
+    snap_end(E, L, r, used);
     r->token = ++E->next_token;
     size_t at = E->recs.size() - 1;
     push_pending(E, L, t, REC_CALL, pc + 1, ra, nresults, r->token, at, pc);
@@ -1179,7 +1359,7 @@ static void rec_fastcall(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instr
     default:
         return;
     }
-    bool touches = false;
+    bool touches = bfid == LBF_SETMETATABLE && nargs >= 2 && mm_note(E, L, args[1]);
     for (int i = 0; i < nargs; i++)
         if (is_watched(E, args[i]) || is_tracked_ud(E, args[i]))
             touches = true;
@@ -1191,6 +1371,10 @@ static void rec_fastcall(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instr
     r->aux = uint32_t(bfid);
     for (int i = 0; i < nargs; i++)
         add_val(E, L, r, args[i]);
+    uint32_t used = 0;
+    for (int i = 0; i < nargs; i++)
+        snap_table(E, L, r, i, args[i], &used);
+    snap_end(E, L, r, used);
     r->token = ++E->next_token;
     size_t at = E->recs.size() - 1;
     // Success jumps over the CALL; a fallback dispatches it (this record is
@@ -1316,7 +1500,7 @@ static inline Proto* cl_proto(lua_State* L)
 static inline bool plain_target(RoveEnvlog* E, const TValue* o)
 {
     if (ttistable(o))
-        return !is_watched(E, o);
+        return !is_watched(E, o) && !(E->nmm && mm_has(E, hvalue(o)->metatable));
     if (ttisuserdata(o))
         return !is_tracked_ud(E, o);
     return true;
@@ -1426,6 +1610,9 @@ extern "C" int rove_envlog_begin(lua_State* L)
     E->active = true;
     E->nwatched = 0;
     E->nquiet_mt = 0;
+    memset(E->mm, 0, sizeof(E->mm));
+    E->nmm = 0;
+    E->mm_recs = 0;
     memset(E->seen, 0, sizeof(E->seen));
     E->next_tid = 1;
     E->next_token = 0;
@@ -1576,6 +1763,20 @@ extern "C" void rove_envlog_quiet_fn(lua_State* L, int idx)
 }
 
 // A closure whose calls fold past the budget (class: 1 plain, 2 pcall/xpcall).
+// setmetatable (the C function): its calls note the metatables whose
+// metamethods are the script's own (mm_note).
+extern "C" void rove_envlog_setmt_fn(lua_State* L, int idx)
+{
+    RoveEnvlog* E = envlog_of(L);
+    const TValue* o = luaA_toobject(L, idx);
+    if (!E || !o || !ttisfunction(o) || !clvalue(o)->isC)
+        return;
+    RoveFnEnt* e = fn_get(&E->fns, clvalue(o), FN_SETMT);
+    if (e->cls != FN_SETMT)
+        return;
+    E->taint.push_back(gcvalue(o));
+}
+
 extern "C" void rove_envlog_fold_fn(lua_State* L, int idx, int cls)
 {
     RoveEnvlog* E = envlog_of(L);
@@ -1986,6 +2187,9 @@ extern "C" int rove_envlog_fn_params(lua_State* L, int idx, int* nparams, int* v
     for (int i = 0; i < p->numparams && i < max; i++)
     {
         const LocVar* v = luaF_findlocal(p, i, 0);
+        // A vararg function's parameters start after its PREPVARARGS.
+        if (!v && p->is_vararg)
+            v = luaF_findlocal(p, i, 1);
         names[i] = v && v->varname ? getstr(v->varname) : nullptr;
         lens[i] = v && v->varname ? v->varname->len : 0;
     }

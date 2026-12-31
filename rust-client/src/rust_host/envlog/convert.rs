@@ -16,16 +16,37 @@ pub(crate) struct Conv<'a> {
     pub nodes: usize,
     pub seen: HashSet<usize>,
     pub redacted: Option<model::Redaction>,
+    /// Table arguments of the record being converted, as they were at the
+    /// call (by table address).
+    pub snaps: std::collections::HashMap<usize, Snap>,
+    /// setmetatable's first argument: shown without the metatable the call sets.
+    pub strip_mt: Option<usize>,
+}
+
+/// A table's entries and metatable when a call was made (`snap_table`).
+pub(crate) struct Snap {
+    pub entries: Vec<(Value, Value)>,
+    pub mt: Option<mlua::Table>,
+}
+
+struct TabState {
+    array: Vec<model::Value>,
+    hash: Vec<(model::Value, model::Value)>,
+    more: u32,
+    node_budget: usize,
+    next_index: i64,
 }
 
 impl<'a> Conv<'a> {
     pub fn new(lua: &'a Lua, world: Option<&'a World>, run: &Run) -> Self {
-        Self { lua, world, nodes: run.builder.caps().nodes_per_event, seen: HashSet::new(), redacted: None }
+        Self { lua, world, nodes: run.builder.caps().nodes_per_event, seen: HashSet::new(), redacted: None, snaps: Default::default(), strip_mt: None }
     }
 
     pub fn reset(&mut self, run: &Run) {
         self.nodes = run.builder.caps().nodes_per_event;
         self.seen.clear();
+        self.snaps.clear();
+        self.strip_mt = None;
     }
 
     fn vid(&self, run: &mut Run, ptr: usize) -> model::Vid {
@@ -126,8 +147,14 @@ impl<'a> Conv<'a> {
         }
     }
 
-    pub fn env_table(&self, run: &Run, ptr: usize) -> Option<EnvTable> {
-        run.watched.iter().find(|(p, _)| *p == ptr).map(|(_, which)| which.clone())
+    pub fn env_table(&self, run: &mut Run, ptr: usize) -> Option<EnvTable> {
+        let t = run.watched.iter().find(|(p, _)| *p == ptr).map(|(_, which)| which.clone())?;
+        Some(match t {
+            // getfenv()'s table by its identity: the .lua names it after the
+            // getfenv() call that returned it.
+            EnvTable::Fenv { .. } => EnvTable::Fenv { vid: super::flush::vid_of(self.lua, run, ptr) },
+            t => t,
+        })
     }
 
     fn table(&mut self, run: &mut Run, t: &mlua::Table, depth: usize) -> model::Value {
@@ -144,65 +171,80 @@ impl<'a> Conv<'a> {
         if depth >= caps.depth {
             return model::Value::Table { vid, array: vec![], hash: vec![], more: 0, depth_cut: true, mt: None };
         }
-        let mut array = Vec::new();
-        let mut hash = Vec::new();
-        let mut more = 0u32;
-        let mut node_budget = caps.nodes_per_value;
-        let mut next_index = 1i64;
-        for pair in t.pairs::<Value, Value>() {
-            let Ok((k, v)) = pair else { break };
-            if array.len() + hash.len() >= caps.entries || node_budget == 0 || self.nodes == 0 {
-                more = more.saturating_add(1);
-                continue;
+        let mut st = TabState { array: Vec::new(), hash: Vec::new(), more: 0, node_budget: caps.nodes_per_value, next_index: 1 };
+        // A call's table argument as it was when the call was made (the
+        // VM's snapshot), else as it is now.
+        let snap = self.snaps.get(&ptr).map(|s| (s.entries.clone(), s.mt.clone()));
+        let live_mt = match &snap {
+            Some((entries, mt)) => {
+                for (k, v) in entries {
+                    self.table_entry(run, k, v, depth, caps.entries, &mut st);
+                }
+                mt.clone()
             }
-            node_budget = node_budget.saturating_sub(1);
-            let is_next = match &k {
-                Value::Integer(i) => *i == next_index,
-                Value::Number(n) => *n == next_index as f64,
-                _ => false,
-            };
-            if is_next && hash.is_empty() {
-                next_index += 1;
-                array.push(self.value_at(run, &v, depth + 1));
-            } else {
-                let key = self.value_at(run, &k, depth + 1);
-                // Header-like keys hold secrets by name (§7.1): Authorization,
-                // x-api-key, Cookie, whatever their value looks like.
-                let by_key = match (&k, &v) {
-                    (Value::String(name), Value::String(text)) => {
-                        name.to_str().ok().and_then(|n| redact::secret_header(&n)).map(|kind| (kind, text.as_bytes().len()))
-                    }
-                    _ => None,
-                };
-                let value = match by_key {
-                    Some((kind, len)) => {
-                        self.redacted = match (self.redacted, kind) {
-                            (Some(model::Redaction::Cookie), _) | (_, model::Redaction::Cookie) => Some(model::Redaction::Cookie),
-                            (a, b) => a.or(Some(b)),
-                        };
-                        if kind == model::Redaction::Cookie {
-                            // Shown as it is, only flagged (see redact_str).
-                            match self.value_at(run, &v, depth + 1) {
-                                model::Value::Str { s, len, cut, sha256, taint, bin, .. } => model::Value::Str { s, len, cut, sha256, taint, redacted: Some(kind), bin },
-                                other => other,
-                            }
-                        } else {
-                            model::Value::Str { s: redact::placeholder(kind).into(), len: len as u64, cut: false, sha256: None, taint: None, redacted: Some(kind), bin: false }
-                        }
-                    }
-                    None => self.value_at(run, &v, depth + 1),
-                };
-                hash.push((key, value));
+            None => {
+                for pair in t.pairs::<Value, Value>() {
+                    let Ok((k, v)) = pair else { break };
+                    self.table_entry(run, &k, &v, depth, caps.entries, &mut st);
+                }
+                // setmetatable(t, mt): t's metatable is what the call sets,
+                // not part of the argument.
+                if self.strip_mt == Some(ptr) { None } else { t.metatable() }
             }
-        }
-        let mt = t.metatable().and_then(|mt| {
+        };
+        let mt = live_mt.and_then(|mt| {
             let mptr = mt.to_pointer() as usize;
             let interesting = self.env_table(run, mptr).is_some()
                 || matches!(mt.raw_get::<Value>("__index"), Ok(Value::Function(_)))
                 || matches!(mt.raw_get::<Value>("__namecall"), Ok(Value::Function(_)));
             interesting.then(|| Box::new(self.table(run, &mt, caps.depth.saturating_sub(1).max(depth + 1))))
         });
-        model::Value::Table { vid, array, hash, more, depth_cut: false, mt }
+        model::Value::Table { vid, array: st.array, hash: st.hash, more: st.more, depth_cut: false, mt }
+    }
+
+    fn table_entry(&mut self, run: &mut Run, k: &Value, v: &Value, depth: usize, max_entries: usize, st: &mut TabState) {
+        if st.array.len() + st.hash.len() >= max_entries || st.node_budget == 0 || self.nodes == 0 {
+            st.more = st.more.saturating_add(1);
+            return;
+        }
+        st.node_budget = st.node_budget.saturating_sub(1);
+        let is_next = match k {
+            Value::Integer(i) => *i == st.next_index,
+            Value::Number(n) => *n == st.next_index as f64,
+            _ => false,
+        };
+        if is_next && st.hash.is_empty() {
+            st.next_index += 1;
+            let x = self.value_at(run, v, depth + 1);
+            st.array.push(x);
+            return;
+        }
+        let key = self.value_at(run, k, depth + 1);
+        // Header-like keys hold secrets by name (§7.1): Authorization,
+        // x-api-key, Cookie, whatever their value looks like.
+        let by_key = match (k, v) {
+            (Value::String(name), Value::String(text)) => name.to_str().ok().and_then(|n| redact::secret_header(&n)).map(|kind| (kind, text.as_bytes().len())),
+            _ => None,
+        };
+        let value = match by_key {
+            Some((kind, len)) => {
+                self.redacted = match (self.redacted, kind) {
+                    (Some(model::Redaction::Cookie), _) | (_, model::Redaction::Cookie) => Some(model::Redaction::Cookie),
+                    (a, b) => a.or(Some(b)),
+                };
+                if kind == model::Redaction::Cookie {
+                    // Shown as it is, only flagged (see redact_str).
+                    match self.value_at(run, v, depth + 1) {
+                        model::Value::Str { s, len, cut, sha256, taint, bin, .. } => model::Value::Str { s, len, cut, sha256, taint, redacted: Some(kind), bin },
+                        other => other,
+                    }
+                } else {
+                    model::Value::Str { s: redact::placeholder(kind).into(), len: len as u64, cut: false, sha256: None, taint: None, redacted: Some(kind), bin: false }
+                }
+            }
+            None => self.value_at(run, v, depth + 1),
+        };
+        st.hash.push((key, value));
     }
 
     pub fn function(&mut self, run: &mut Run, f: &mlua::Function) -> model::Value {
