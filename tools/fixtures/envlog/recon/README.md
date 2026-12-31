@@ -1,0 +1,17 @@
+# envrecon corpus: reconstruction of encryption algorithms from the trace
+
+Scripts (`scripts/`), each in up to four forms:
+
+- `rNN-name.luau` plain; `-1l` one line (gen/obf.py oneline); `-vm` the source XOR-encrypted in a
+  buffer and loadstring'd, builtins through tables (gen/obf.py vm);
+- `r-name-mkvm.luau` (Feistel, XOR, RC4, TEA, LCG): compiled by gen/mkvm2.py (envfix3's mkvm.py plus
+  sub/mul/mod/idiv/o[r]/o[r]=v/#/{}/< ops) from gen/prog_*.py: every script function is a closure of ONE
+  interpreter proto, registers live in tables, constants are XOR-decoded at start (Luraph's shape).
+
+`expected.json`: what the log's reconstruction must say per variant (verify / no_verify, structure and
+algorithm substrings). r09 is the negative test (a branch seen only one way must never be "verified").
+`feistel-recon.luau` / `rc4-recon.luau`: hand-written mocks of the emitted reconstruction; both run in
+the worker and reproduce the recorded outputs.
+
+Run: `gen/runall.sh <worker> <outdir> scripts/*.luau` (uses ~/relcheck/envfix3/repro/run.py).
+Baseline (crypto build efee5bda5): every variant prints the same outputs as its plain form.
