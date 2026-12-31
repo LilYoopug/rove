@@ -183,8 +183,22 @@ impl<'a> Conv<'a> {
                 mt.clone()
             }
             None => {
+                // Past the entry budget the rest is only counted, and only so
+                // far: counting a 50k-entry table on every logged call that
+                // holds it (a VM's `it(t, k)` loop step) made the run
+                // quadratic. A big table's count is its length then.
+                let mut counted = 0u32;
                 for pair in t.pairs::<Value, Value>() {
                     let Ok((k, v)) = pair else { break };
+                    if st.more > 0 {
+                        counted += 1;
+                        if counted >= 1024 {
+                            st.more = st.more.max((t.raw_len() as u32).saturating_sub(st.array.len() as u32));
+                            break;
+                        }
+                        st.more = st.more.saturating_add(1);
+                        continue;
+                    }
                     self.table_entry(run, &k, &v, depth, caps.entries, &mut st);
                 }
                 // setmetatable(t, mt): t's metatable is what the call sets,

@@ -2465,6 +2465,719 @@
    "kind": "surface",
    "group": "metatables",
    "notes": "Review of the env test fixes (31 Dec): a metamethod run 100 times with different keys (every read is a run of __index, none merged by the read dedupe or the 32-per-metatable cap; the reads stay at the top level as statements and fold into one loop; __index's runs that returned different values get a run counter so a replay runs one per call), 30 __newindex writes (one body, shown once), getfenv(2) inside a function (the .lua asks getfenv(): getfenv(2) at its top level is an error), setfenv on a function the script calls itself (called where it is set), a table filled by rawset in a loop (bound once, never re-dumped per call), a newcclosure's runs with their parameter. Replaying the .lua prints the same lines."
+  },
+  "s70-obf-prom-weak": {
+   "flags": [
+    "hook",
+    "metatable",
+    "tamper",
+    "http",
+    "file_write",
+    "env"
+   ],
+   "callees": [
+    "hookmetamethod",
+    "writefile",
+    "loadstring"
+   ],
+   "event_kinds": [
+    "connect",
+    "load"
+   ],
+   "output_contains": [
+    "OBF_01",
+    "OBF_02",
+    "OBF_03",
+    "OBF_04",
+    "OBF_05",
+    "OBF_06",
+    "OBF_08",
+    "OBF_10",
+    "OBF_11",
+    "OBF_12",
+    "OBF_13",
+    "OBF_14",
+    "OBF_15",
+    "OBF_16",
+    "OBF_17",
+    "OBF_18"
+   ],
+   "lua_contains": [
+    "print(\"OBF_01 start\", \"FixturePlayer\")",
+    "print(\"OBF_18 end\")",
+    "game:HttpGet(\"https://example.com/\")",
+    "writefile(\"obf_state.json\"",
+    "simulated by the env logger",
+    "a protector's own bookkeeping"
+   ],
+   "lua_regex": [
+    "^local \\w+ = Instance\\.new\\(\"ScreenGui\"\\)",
+    "\\w+:Connect\\(function",
+    "hookmetamethod\\(game, \"__index\", function\\([^\\n]*\\n\\tprint\\(\"OBF_05 hook saw\", \"Name\"\\)",
+    "\\n\\terror\\(\"[^\"\\n]*OBF_07 boom\"\\)",
+    "^print\\(\"OBF_18 end\"\\)"
+   ],
+   "lua_not_regex": [
+    "^error\\(\"[^\"\\n]*OBF_07",
+    "^\\t+print\\(\"OBF_18 end\"\\)",
+    "^print\\(\"OBF_05",
+    "^\\t*setfenv\\(",
+    "^\\t*(local \\w+ = )?newproxy\\(",
+    "^\\t*getfenv\\(\\d*\\)"
+   ],
+   "lua_not_contains": [
+    "the same table",
+    "called here for replay",
+    "(cycle)"
+   ],
+   "max_seconds": 30,
+   "end_reasons": [
+    "idle",
+    "finished"
+   ],
+   "kind": "hostile",
+   "group": "obfuscation",
+   "notes": "obf-base.luau through Prometheus preset Weak (Vmify + constant array + wrap in function). Its VM sets every closure's env with setfenv(f, getfenv()) and probes newproxy(true): both are bookkeeping and only counted. The error OBF_07 stays inside its pcall's function; the rethrow wrapper's inner function is declared before the function that calls it (replay)."
+  },
+  "s71-obf-prom-vmify": {
+   "flags": [
+    "hook",
+    "metatable",
+    "tamper",
+    "http",
+    "file_write",
+    "env"
+   ],
+   "callees": [
+    "hookmetamethod",
+    "writefile",
+    "loadstring"
+   ],
+   "event_kinds": [
+    "connect",
+    "load"
+   ],
+   "output_contains": [
+    "OBF_01",
+    "OBF_02",
+    "OBF_03",
+    "OBF_04",
+    "OBF_05",
+    "OBF_06",
+    "OBF_08",
+    "OBF_10",
+    "OBF_11",
+    "OBF_12",
+    "OBF_13",
+    "OBF_14",
+    "OBF_15",
+    "OBF_16",
+    "OBF_17",
+    "OBF_18"
+   ],
+   "lua_contains": [
+    "print(\"OBF_01 start\", \"FixturePlayer\")",
+    "print(\"OBF_18 end\")",
+    "game:HttpGet(\"https://example.com/\")",
+    "writefile(\"obf_state.json\"",
+    "simulated by the env logger",
+    "a protector's own bookkeeping"
+   ],
+   "lua_regex": [
+    "^local \\w+ = Instance\\.new\\(\"ScreenGui\"\\)",
+    "\\w+:Connect\\(function",
+    "hookmetamethod\\(game, \"__index\", function\\([^\\n]*\\n\\tprint\\(\"OBF_05 hook saw\", \"Name\"\\)",
+    "\\n\\terror\\(\"[^\"\\n]*OBF_07 boom\"\\)",
+    "^print\\(\"OBF_18 end\"\\)"
+   ],
+   "lua_not_regex": [
+    "^error\\(\"[^\"\\n]*OBF_07",
+    "^\\t+print\\(\"OBF_18 end\"\\)",
+    "^print\\(\"OBF_05",
+    "^\\t*setfenv\\(",
+    "^\\t*(local \\w+ = )?newproxy\\(",
+    "^\\t*getfenv\\(\\d*\\)"
+   ],
+   "lua_not_contains": [
+    "the same table",
+    "called here for replay",
+    "(cycle)"
+   ],
+   "max_seconds": 30,
+   "end_reasons": [
+    "idle",
+    "finished"
+   ],
+   "kind": "hostile",
+   "group": "obfuscation",
+   "notes": "obf-base.luau through Prometheus preset Vmify only: every script function is a closure of the VM, methods are called through their values (game.GetService(game, x)), globals come from the env table."
+  },
+  "s72-obf-prom-medium": {
+   "flags": [
+    "hook",
+    "metatable",
+    "tamper",
+    "http",
+    "file_write",
+    "env"
+   ],
+   "callees": [
+    "hookmetamethod",
+    "writefile",
+    "loadstring"
+   ],
+   "event_kinds": [
+    "connect",
+    "load"
+   ],
+   "output_contains": [
+    "OBF_01",
+    "OBF_02",
+    "OBF_03",
+    "OBF_04",
+    "OBF_05",
+    "OBF_06",
+    "OBF_08",
+    "OBF_10",
+    "OBF_11",
+    "OBF_12",
+    "OBF_13",
+    "OBF_14",
+    "OBF_15",
+    "OBF_16",
+    "OBF_17",
+    "OBF_18"
+   ],
+   "lua_contains": [
+    "print(\"OBF_01 start\", \"FixturePlayer\")",
+    "print(\"OBF_18 end\")",
+    "game:HttpGet(\"https://example.com/\")",
+    "writefile(\"obf_state.json\"",
+    "simulated by the env logger",
+    "a protector's own bookkeeping",
+    "pcall self-checks"
+   ],
+   "lua_regex": [
+    "^local \\w+ = Instance\\.new\\(\"ScreenGui\"\\)",
+    "\\w+:Connect\\(function",
+    "hookmetamethod\\(game, \"__index\", function\\([^\\n]*\\n\\tprint\\(\"OBF_05 hook saw\", \"Name\"\\)",
+    "\\n\\terror\\(\"[^\"\\n]*OBF_07 boom\"\\)",
+    "^print\\(\"OBF_18 end\"\\)"
+   ],
+   "lua_not_regex": [
+    "^error\\(\"[^\"\\n]*OBF_07",
+    "^\\t+print\\(\"OBF_18 end\"\\)",
+    "^print\\(\"OBF_05",
+    "^\\t*setfenv\\(",
+    "^\\t*(local \\w+ = )?newproxy\\(",
+    "^\\t*getfenv\\(\\d*\\)"
+   ],
+   "lua_not_contains": [
+    "the same table",
+    "called here for replay",
+    "(cycle)"
+   ],
+   "max_seconds": 30,
+   "end_reasons": [
+    "idle",
+    "finished"
+   ],
+   "lua_max_bytes": 40000,
+   "kind": "hostile",
+   "group": "obfuscation",
+   "notes": "Prometheus preset Medium (encrypted strings, anti-tamper, Vmify, constant array, numbers to expressions). The anti-tamper's 24 pcall self-checks (functions that only raise and catch 'attempt to perform arithmetic' errors at one line) and its getfenv/setfenv/newproxy traffic fold into the 'Not shown' line: the log is ~150 lines, not ~700."
+  },
+  "s73-obf-wad-style": {
+   "flags": [
+    "hook",
+    "metatable",
+    "tamper",
+    "http",
+    "file_write",
+    "env"
+   ],
+   "callees": [
+    "hookmetamethod",
+    "writefile",
+    "loadstring"
+   ],
+   "event_kinds": [
+    "connect",
+    "load"
+   ],
+   "output_contains": [
+    "OBF_01",
+    "OBF_02",
+    "OBF_03",
+    "OBF_04",
+    "OBF_05",
+    "OBF_06",
+    "OBF_08",
+    "OBF_10",
+    "OBF_11",
+    "OBF_12",
+    "OBF_13",
+    "OBF_14",
+    "OBF_15",
+    "OBF_16",
+    "OBF_17",
+    "OBF_18"
+   ],
+   "lua_contains": [
+    "print(\"OBF_01 start\", \"FixturePlayer\")",
+    "print(\"OBF_18 end\")",
+    "game:HttpGet(\"https://example.com/\")",
+    "writefile(\"obf_state.json\"",
+    "simulated by the env logger",
+    "a protector's own bookkeeping"
+   ],
+   "lua_regex": [
+    "^local \\w+ = Instance\\.new\\(\"ScreenGui\"\\)",
+    "\\w+:Connect\\(function",
+    "hookmetamethod\\(game, \"__index\", function\\([^\\n]*\\n\\tprint\\(\"OBF_05 hook saw\", \"Name\"\\)",
+    "\\n\\terror\\(\"[^\"\\n]*OBF_07 boom\"\\)",
+    "^print\\(\"OBF_18 end\"\\)"
+   ],
+   "lua_not_regex": [
+    "^error\\(\"[^\"\\n]*OBF_07",
+    "^\\t+print\\(\"OBF_18 end\"\\)",
+    "^print\\(\"OBF_05",
+    "^\\t*setfenv\\(",
+    "^\\t*(local \\w+ = )?newproxy\\(",
+    "^\\t*getfenv\\(\\d*\\)"
+   ],
+   "lua_not_contains": [
+    "the same table",
+    "called here for replay",
+    "(cycle)"
+   ],
+   "max_seconds": 30,
+   "end_reasons": [
+    "idle",
+    "finished"
+   ],
+   "kind": "hostile",
+   "group": "obfuscation",
+   "notes": "WeAreDevs-style: Prometheus Weak output re-wrapped as a shuffled escaped-string table decoded at run time and handed to loadstring (the classic 'obfuscated by WeAreDevs' shape, made with open tools only)."
+  },
+  "s74-obf-ib2-shape": {
+   "flags": [
+    "hook",
+    "metatable",
+    "tamper",
+    "http",
+    "file_write",
+    "env"
+   ],
+   "callees": [
+    "hookmetamethod",
+    "writefile",
+    "loadstring"
+   ],
+   "event_kinds": [
+    "connect",
+    "load"
+   ],
+   "output_contains": [
+    "OBF_01",
+    "OBF_02",
+    "OBF_03",
+    "OBF_04",
+    "OBF_05",
+    "OBF_06",
+    "OBF_08",
+    "OBF_10",
+    "OBF_11",
+    "OBF_12",
+    "OBF_13",
+    "OBF_14",
+    "OBF_15",
+    "OBF_16",
+    "OBF_17",
+    "OBF_18"
+   ],
+   "lua_contains": [
+    "print(\"OBF_01 start\", \"FixturePlayer\")",
+    "print(\"OBF_18 end\")",
+    "game:HttpGet(\"https://example.com/\")",
+    "writefile(\"obf_state.json\"",
+    "simulated by the env logger",
+    "a protector's own bookkeeping"
+   ],
+   "lua_regex": [
+    "^local \\w+ = Instance\\.new\\(\"ScreenGui\"\\)",
+    "\\w+:Connect\\(function",
+    "hookmetamethod\\(game, \"__index\", function\\([^\\n]*\\n\\tprint\\(\"OBF_05 hook saw\", \"Name\"\\)",
+    "\\n\\terror\\(\"[^\"\\n]*OBF_07 boom\"\\)",
+    "^print\\(\"OBF_18 end\"\\)"
+   ],
+   "lua_not_regex": [
+    "^error\\(\"[^\"\\n]*OBF_07",
+    "^\\t+print\\(\"OBF_18 end\"\\)",
+    "^print\\(\"OBF_05",
+    "^\\t*setfenv\\(",
+    "^\\t*(local \\w+ = )?newproxy\\(",
+    "^\\t*getfenv\\(\\d*\\)"
+   ],
+   "lua_not_contains": [
+    "the same table",
+    "called here for replay",
+    "(cycle)"
+   ],
+   "max_seconds": 30,
+   "end_reasons": [
+    "idle",
+    "finished"
+   ],
+   "kind": "hostile",
+   "group": "obfuscation",
+   "notes": "IronBrew2-shaped VM (tools/obf/vm51.py ib2): luac 5.1 bytecode of obf-base re-encoded with an XOR key, a gBits deserializer, an opcode-shuffled interpreter whose closures all share one proto, and setmetatable({}, {__index=...}) decoys. Decoys are counted, not shown."
+  },
+  "s75-obf-ms-shape": {
+   "flags": [
+    "hook",
+    "metatable",
+    "tamper",
+    "http",
+    "file_write",
+    "env"
+   ],
+   "callees": [
+    "hookmetamethod",
+    "writefile",
+    "loadstring"
+   ],
+   "event_kinds": [
+    "connect",
+    "load"
+   ],
+   "output_contains": [
+    "OBF_01",
+    "OBF_02",
+    "OBF_03",
+    "OBF_04",
+    "OBF_05",
+    "OBF_06",
+    "OBF_11",
+    "OBF_12",
+    "OBF_13",
+    "OBF_14",
+    "OBF_15",
+    "OBF_16",
+    "OBF_17",
+    "OBF_18",
+    "OBF_08 caught false Sec:OBF_07 boom",
+    "OBF_10 rethrown false Sec:wrapped: Sec:OBF_09 inner"
+   ],
+   "lua_contains": [
+    "print(\"OBF_01 start\", \"FixturePlayer\")",
+    "print(\"OBF_18 end\")",
+    "game:HttpGet(\"https://example.com/\")",
+    "writefile(\"obf_state.json\"",
+    "simulated by the env logger",
+    "a protector's own bookkeeping",
+    "the VM's pcall around every function call"
+   ],
+   "lua_regex": [
+    "^local \\w+ = Instance\\.new\\(\"ScreenGui\"\\)",
+    "\\w+:Connect\\(function",
+    "hookmetamethod\\(game, \"__index\", function\\([^\\n]*\\n\\tprint\\(\"OBF_05 hook saw\", \"Name\"\\)",
+    "\\n\\terror\\(\"[^\"\\n]*OBF_07 boom\"\\)",
+    "^print\\(\"OBF_18 end\"\\)"
+   ],
+   "lua_not_regex": [
+    "^error\\(\"[^\"\\n]*OBF_07",
+    "^\\t+print\\(\"OBF_18 end\"\\)",
+    "^print\\(\"OBF_05",
+    "^\\t*setfenv\\(",
+    "^\\t*(local \\w+ = )?newproxy\\(",
+    "^\\t*getfenv\\(\\d*\\)"
+   ],
+   "lua_not_contains": [
+    "the same table",
+    "called here for replay",
+    "(cycle)"
+   ],
+   "max_seconds": 30,
+   "end_reasons": [
+    "idle",
+    "finished"
+   ],
+   "kind": "hostile",
+   "group": "obfuscation",
+   "notes": "MoonSec-shaped VM (tools/obf/vm51.py ms): every call goes through a per-closure wrapper that pcalls the function and raises the error again with a 'Sec:' prefix. The wrappers are dropped (counted as 'the VM's pcall around every function call'), so each pcall shows the script's own function and the error inside it, as plain code does."
+  },
+  "s76-lt-ib2-shape": {
+   "flags": [
+    "hook",
+    "metatable",
+    "tamper"
+   ],
+   "event_kinds": [
+    "connect"
+   ],
+   "output_contains": [
+    "LT_01",
+    "LT_02",
+    "LT_03",
+    "LT_04",
+    "LT_05",
+    "LT_06",
+    "LT_07",
+    "LT_08",
+    "LT_09",
+    "LT_10",
+    "LT_11",
+    "LT_12",
+    "LT_13",
+    "LT_14",
+    "LT_15",
+    "LT_16",
+    "LT_17",
+    "LT_18",
+    "LT_19",
+    "LT_20",
+    "LT_21",
+    "LT_22",
+    "LT_23",
+    "LT_24",
+    "LT_25",
+    "LT_26",
+    "LT_27",
+    "LT_28",
+    "LT_30",
+    "LT_31",
+    "LT_32",
+    "LT_33",
+    "LT_34",
+    "LT_35",
+    "LT_36",
+    "LT_37",
+    "LT_38",
+    "LT_39",
+    "LT_41",
+    "LT_42",
+    "LT_44",
+    "LT_45"
+   ],
+   "output_not_contains": [
+    "LT_49"
+   ],
+   "lua_contains": [
+    "\tprint(\"LT_08 click b1\")",
+    "\tprint(\"LT_10 activated b2\"",
+    "\tprint(\"LT_11 enter b3\"",
+    "\tprint(\"LT_13 focuslost enter\")",
+    "\tprint(\"LT_14 key E began\")",
+    "\tprint(\"LT_15 key Q ended\")",
+    "\tprint(\"LT_16 playeradded\"",
+    "\tprint(\"LT_17 characteradded\"",
+    "\tprint(\"LT_18 touched\"",
+    "\tprint(\"LT_19 onclientevent\"",
+    "\tprint(\"LT_20 triggered\"",
+    "\tprint(\"LT_24 rightclick from spawned\")",
+    "\tprint(\"LT_25 once click b2\")",
+    "simulated by the env logger",
+    "handler never ran",
+    "print(\"LT_45 end\")"
+   ],
+   "lua_regex": [
+    "^print\\(\"LT_45 end\"\\)",
+    "^local \\w+ = Instance\\.new\\(\"ScreenGui\"\\)"
+   ],
+   "lua_not_regex": [
+    "^\\t+print\\(\"LT_45 end\"\\)"
+   ],
+   "lua_not_contains": [
+    "R.LT_",
+    "the same table"
+   ],
+   "max_seconds": 30,
+   "kind": "hostile",
+   "group": "obfuscation",
+   "notes": "The owner's LT_ test (tools/lt/lt-plain.luau) through the IronBrew2-shaped VM. Methods are called through their values, so __namecall never runs and LT_29 (printed inside the namecall hook) cannot print under any VM; every other tag and every simulated handler must."
+  },
+  "s77-loader-httpget-ib2": {
+   "flags": [
+    "http",
+    "remote_code",
+    "gui_inject",
+    "persistence",
+    "env"
+   ],
+   "callees": [
+    "loadstring",
+    "HttpGet|:HttpGet|httpget"
+   ],
+   "event_kinds": [
+    "load"
+   ],
+   "chunks_min": 3,
+   "fake_http": {
+    "status": 200,
+    "headers": {},
+    "body_file": "fixtures/obf_payload_ib2.lua"
+   },
+   "output_contains": [
+    "LD_01 stage1 payload",
+    "LD_05 stage2 payload",
+    "LD_04 stage2 returned table",
+    "LD_02 window ObfHub",
+    "LD_03 tab Main 1",
+    "LD_06 bad tab caught false",
+    "LD_07 end true"
+   ],
+   "lua_contains": [
+    "print(\"LD_07 end\", true)"
+   ],
+   "lua_regex": [
+    "^local \\w+ = chunk1\\(\\)[^\\n]*\\n(.*\\n)*?print\\(\"LD_01 stage1 payload\"\\)(.*\\n)*?print\\(\"LD_07 end\", true\\)"
+   ],
+   "lua_not_regex": [
+    "print\\(\"LD_01 stage1 payload\"\\)(.*\\n)*?local \\w+ = chunk1\\(\\)"
+   ],
+   "lua_not_contains": [
+    "vm51 ib2-shaped sample",
+    "Byte, Char, Sub, Concat"
+   ],
+   "max_seconds": 30,
+   "kind": "hostile",
+   "group": "obfuscation",
+   "notes": "loadstring(game:HttpGet(url))() of an IronBrew2-shaped UI library (fake body fixtures/obf_payload_ib2.lua) that loads a second stage from the same URL once, then the script uses the library (Lib.new, win:Tab, a failing Tab call in a pcall). The loaded chunk's call comes before what it ran (not after its body), the payload's code is not dumped, and the failing Tab's error stays inside its pcall."
+  },
+  "s78-loader-request-prom": {
+   "flags": [
+    "http",
+    "remote_code",
+    "gui_inject",
+    "persistence",
+    "env"
+   ],
+   "callees": [
+    "loadstring",
+    "request|http_request|syn.request"
+   ],
+   "event_kinds": [
+    "load"
+   ],
+   "chunks_min": 3,
+   "fake_http": {
+    "status": 200,
+    "headers": {},
+    "body_file": "fixtures/obf_payload_prom.lua"
+   },
+   "output_contains": [
+    "LD_01 stage1 payload",
+    "LD_05 stage2 payload",
+    "LD_04 stage2 returned table",
+    "LD_08 loaded true table",
+    "LD_02 window ReqHub",
+    "LD_03 tab Settings 1",
+    "LD_09 end"
+   ],
+   "lua_regex": [
+    "pcall\\(chunk\\)[^\\n]*\\n(.*\\n)*?print\\(\"LD_01 stage1 payload\"\\)(.*\\n)*?print\\(\"LD_08 loaded\"(.*\\n)*?^print\\(\"LD_09 end\"\\)"
+   ],
+   "lua_not_contains": [
+    "started where the log could not see",
+    "setfenv(function(",
+    "local function a(a,w,V)"
+   ],
+   "max_seconds": 30,
+   "kind": "hostile",
+   "group": "obfuscation",
+   "notes": "A request()-based loader (syn.request / http_request fallback) of a Prometheus-obfuscated library (fake body fixtures/obf_payload_prom.lua), pcall'd as a whole: the payload yields (its own HttpGet of stage 2), so the chunk's run continues after the pcall started; its statements must sit inside the pcall'd function, not in a 'started where the log could not see' block at the end."
+  },
+  "s79-lt-ms-shape": {
+   "flags": [
+    "hook",
+    "metatable",
+    "tamper"
+   ],
+   "event_kinds": [
+    "connect"
+   ],
+   "output_contains": [
+    "LT_01",
+    "LT_02",
+    "LT_03",
+    "LT_04",
+    "LT_05",
+    "LT_06",
+    "LT_07",
+    "LT_08",
+    "LT_09",
+    "LT_10",
+    "LT_11",
+    "LT_12",
+    "LT_13",
+    "LT_14",
+    "LT_15",
+    "LT_16",
+    "LT_17",
+    "LT_18",
+    "LT_19",
+    "LT_20",
+    "LT_21",
+    "LT_22",
+    "LT_23",
+    "LT_24",
+    "LT_25",
+    "LT_26",
+    "LT_27",
+    "LT_28",
+    "LT_30",
+    "LT_31",
+    "LT_32",
+    "LT_33",
+    "LT_34",
+    "LT_35",
+    "LT_36",
+    "LT_37",
+    "LT_38",
+    "LT_39",
+    "LT_41",
+    "LT_42",
+    "LT_44",
+    "LT_45"
+   ],
+   "output_not_contains": [
+    "LT_49"
+   ],
+   "lua_contains": [
+    "\tprint(\"LT_08 click b1\")",
+    "\tprint(\"LT_10 activated b2\"",
+    "\tprint(\"LT_11 enter b3\"",
+    "\tprint(\"LT_13 focuslost enter\")",
+    "\tprint(\"LT_14 key E began\")",
+    "\tprint(\"LT_15 key Q ended\")",
+    "\tprint(\"LT_16 playeradded\"",
+    "\tprint(\"LT_17 characteradded\"",
+    "\tprint(\"LT_18 touched\"",
+    "\tprint(\"LT_19 onclientevent\"",
+    "\tprint(\"LT_20 triggered\"",
+    "\tprint(\"LT_24 rightclick from spawned\")",
+    "\tprint(\"LT_25 once click b2\")",
+    "simulated by the env logger",
+    "handler never ran",
+    "print(\"LT_45 end\")",
+    "the VM's pcall around every function call"
+   ],
+   "lua_regex": [
+    "^print\\(\"LT_45 end\"\\)",
+    "^local \\w+ = Instance\\.new\\(\"ScreenGui\"\\)"
+   ],
+   "lua_not_regex": [
+    "^\\t+print\\(\"LT_45 end\"\\)"
+   ],
+   "lua_not_contains": [
+    "R.LT_",
+    "the same table"
+   ],
+   "max_seconds": 30,
+   "kind": "hostile",
+   "group": "obfuscation",
+   "notes": "s76 through the MoonSec-shaped VM (per-closure pcall wrapper, 'Sec:' prefixed re-raises): the wrappers are counted, not shown; the handlers and errors read as in s76."
   }
  }
 }

@@ -103,6 +103,14 @@ pub struct Analysis {
     pub wraps: HashMap<Vid, Vid>,
     /// The script's own env tables (EnvTable::Fenv), by vid.
     pub fenv_vids: HashSet<Vid>,
+    /// Events left out as an obfuscator's own bookkeeping (`plumbing`), and
+    /// what they were, for the summary: (what, how many).
+    pub plumbing: HashSet<usize>,
+    /// Functions loadstring / load returned (a loaded chunk's own function).
+    pub chunk_roots: HashSet<Vid>,
+    pub plumbing_counts: Vec<(&'static str, u64)>,
+    /// Func vid -> the seq of the last event that holds it.
+    pub func_last_use: HashMap<Vid, u64>,
 }
 
 pub fn callee_name(c: &Callee) -> Option<&str> {
@@ -326,6 +334,82 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
             }
         }
     }
+    // An obfuscator's runtime bookkeeping is left out of every body (it is
+    // counted in the summary instead).
+    plumbing(log, &mut a);
+    self_checks(log, &mut a);
+    if !a.plumbing.is_empty() {
+        let p = &a.plumbing;
+        for list in a.thread_events.values_mut() {
+            list.retain(|i| !p.contains(i));
+        }
+    }
+    // A loaded chunk's call (`loadstring(body)()`) whose result came back
+    // only after the chunk yielded (an HttpGet inside it) was logged then,
+    // after what ran inside it: it goes back before the chunk's first event.
+    // The same for pcall(f) / xpcall(f) of a function that yielded.
+    for list in a.thread_events.values_mut() {
+        let mut pos = 0;
+        while pos < list.len() {
+            let c = &events[list[pos]];
+            match &c.kind {
+                EventKind::Call { callee: Callee::ScriptFunc { vid, .. }, .. } => {
+                    let vid = *vid;
+                    let inside = |x: &Event| {
+                        x.caller.closure == Some(vid) || x.caller.within == Some(vid) || (x.caller.chunk != c.caller.chunk && x.caller.chunk != 0)
+                    };
+                    let mut start = pos;
+                    while start > 0 && inside(&events[list[start - 1]]) && events[list[start - 1]].tid == c.tid {
+                        start -= 1;
+                    }
+                    let first = &events[list[start]];
+                    if start < pos && (first.caller.closure == Some(vid) || first.caller.within == Some(vid)) {
+                        let x = list.remove(pos);
+                        list.insert(start, x);
+                    }
+                }
+                // A pcall that took long (it yielded, or the machine was
+                // busy) is logged when it returned, after its function's
+                // events: back before them. Its function's events are the
+                // stretch right before it run by other closures than the
+                // pcall's own, all inside the function (or in functions it
+                // pcall'd in turn).
+                EventKind::Call { callee, args, .. } if c.waited_us.is_some() && c.caller.closure.is_some() && canonical_name(callee).is_some_and(|n| matches!(n, "pcall" | "xpcall" | "ypcall")) => {
+                    if let Some(vid) = args.first().and_then(func_vid) {
+                        let mut start = pos;
+                        while start > 0 && events[list[start - 1]].tid == c.tid && events[list[start - 1]].caller.closure != c.caller.closure {
+                            start -= 1;
+                        }
+                        // The function's first event, then nothing that is not inside it.
+                        let mut inside: HashSet<Vid> = HashSet::from([vid]);
+                        let is_in = |x: &Event, inside: &HashSet<Vid>| x.caller.closure.is_some_and(|v| inside.contains(&v)) || x.caller.within.is_some_and(|v| inside.contains(&v));
+                        let first = (start..pos).find(|&k| is_in(&events[list[k]], &inside));
+                        if let Some(first) = first {
+                            let mut ok = true;
+                            for k in first..pos {
+                                let x = &events[list[k]];
+                                if !is_in(x, &inside) {
+                                    ok = false;
+                                    break;
+                                }
+                                if let EventKind::Call { callee, args, .. } = &x.kind {
+                                    if canonical_name(callee).is_some_and(|n| matches!(n, "pcall" | "xpcall" | "ypcall")) {
+                                        inside.extend(args.iter().filter_map(func_vid));
+                                    }
+                                }
+                            }
+                            if ok && first < pos {
+                                let x = list.remove(pos);
+                                list.insert(first, x);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            pos += 1;
+        }
+    }
     // A Repeat (landed at the end of the run) reads where its site last ran.
     // Without that seq (the site ran out of budget before its Repeat began
     // counting), where the last shown event of the same site and kind ran.
@@ -513,9 +597,39 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
             }
         }
     }
+    // A VM's per-closure wrapper (`vm_wrappers`): its pcall of the closure
+    // that runs the script's code, and its raising the caught error again,
+    // are left out; what ran inside goes where the wrapper's own call was.
+    let wrappers = vm_wrappers(log, &a);
+    let mut n_wrapped = 0u64;
+    // A loaded chunk's own function (what loadstring returned) is shown by
+    // name and its code at the top level after the call that ran it
+    // (`pcall(chunk)` as `chunk()`), never as a function literal's body.
+    a.chunk_roots = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::Call { callee, ret: Some(r), .. } if canonical_name(callee).is_some_and(|n| matches!(n, "loadstring" | "load" | "loadfile")) => r.first().and_then(func_vid),
+            _ => None,
+        })
+        .collect();
     for tid in &tids {
         let list = a.thread_events[tid].clone();
-        let mut offered: HashSet<Vid> = HashSet::new();
+        // Func -> when it was last handed to a call (the order of handovers).
+        let mut offered: HashMap<Vid, usize> = HashMap::new();
+        // Wrapper target -> the wrapper closure that ran it; wrapper -> the
+        // pcall'd function it was running inside (its own call's extent).
+        let mut parent: HashMap<Vid, Vid> = HashMap::new();
+        let mut dropped = false;
+        let up = |parent: &HashMap<Vid, Vid>, start: Option<Vid>, f: &dyn Fn(Vid) -> bool| -> Option<Vid> {
+            let mut v = start?;
+            for _ in 0..32 {
+                if f(v) {
+                    return Some(v);
+                }
+                v = *parent.get(&v)?;
+            }
+            None
+        };
         // Runs of functions a call ran on this thread (pcall(mid)): one per
         // stretch, so three pcall(mid) are three runs of mid, not one body
         // with three errors in a row.
@@ -530,12 +644,33 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
         let mut prev: Option<usize> = None;
         for &i in &list {
             let e = &events[i];
+            if !wrappers.is_empty() && wrappers.contains(&(e.caller.chunk, e.caller.linedefined)) {
+                if let (Some(w), Some(t)) = (e.caller.closure, wrapper_target(&e.kind)) {
+                    n_wrapped += match &e.kind {
+                        EventKind::Repeat { n, .. } => *n,
+                        _ => 1,
+                    };
+                    if t != w {
+                        parent.insert(t, w);
+                    }
+                    match e.caller.within.filter(|x| *x != t && *x != w) {
+                        Some(x) => {
+                            parent.insert(w, x);
+                        }
+                        None => {
+                            parent.remove(&w);
+                        }
+                    }
+                }
+                dropped = true;
+                continue;
+            }
             let prev_here = prev.replace(i);
             // In a hook's run: its own closure, or (an obfuscator's VM runs
             // the hook's code in closures of its own) inside a call of the
             // hooked function the worker saw running.
-            let in_hook = e.caller.closure.filter(|c| hook_at.get(c).is_some_and(|&at| at < e.seq))
-                .or_else(|| e.caller.hook.filter(|c| hook_at.get(c).is_some_and(|&at| at < e.seq)));
+            let is_hook = |c: Vid| hook_at.get(&c).is_some_and(|&at| at < e.seq);
+            let in_hook = up(&parent, e.caller.closure, &is_hook).or_else(|| up(&parent, e.caller.hook, &is_hook));
             if let Some(c) = in_hook {
                 match open_run {
                     Some(r) if hook_runs[r].0 == c => hook_runs[r].1.push(i),
@@ -547,7 +682,16 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
                 continue;
             }
             open_run = None;
-            let home = e.caller.closure.filter(|c| offered.contains(c)).or_else(|| e.caller.within.filter(|c| offered.contains(c)));
+            // Its own function's run, or the run of the pcall'd function it
+            // is inside: the one handed over last (a library method called
+            // inside the script's pcall(function() lib:Tab(nil) end) is in
+            // that pcall, not in the method's earlier handover).
+            let is_offered = |c: Vid| offered.contains_key(&c);
+            let home = match (up(&parent, e.caller.closure, &is_offered), up(&parent, e.caller.within, &is_offered)) {
+                (Some(c), Some(w)) if offered[&w] > offered[&c] => Some(w),
+                (Some(c), _) => Some(c),
+                (None, w) => w,
+            };
             if let Some(c) = home {
                 match open_moved.get(&c) {
                     Some(&r) => moved[r].1.push(i),
@@ -582,13 +726,16 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
                 }
                 for v in fs {
                     if let Value::Func { vid, .. } = v {
-                        offered.insert(*vid);
+                        if a.chunk_roots.contains(vid) {
+                            continue;
+                        }
+                        offered.insert(*vid, i);
                         synth_func.entry(*vid).or_insert_with(|| v.clone());
                     }
                 }
             }
         }
-        if moved.is_empty() && hook_runs.is_empty() {
+        if moved.is_empty() && hook_runs.is_empty() && !dropped {
             continue;
         }
         a.thread_events.insert(*tid, keep);
@@ -646,6 +793,10 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
         }
     }
 
+
+    if n_wrapped > 0 {
+        a.plumbing_counts.push(("the VM's pcall around every function call (and its raising the error again)", n_wrapped));
+    }
 
     // error("LPH:3: " .. msg, 0) right after a pcall that caught msg: the
     // same error raised again by the obfuscator's wrapper.
@@ -781,7 +932,8 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
     // Func groups: owned by the first shown event that offers the function as a handler.
     let mut owned_func_groups: HashSet<usize> = HashSet::new();
     for (i, e) in events.iter().enumerate() {
-        if a.absorbed.contains(&i) {
+        // Plumbing is never shown, so it cannot hold a body.
+        if a.absorbed.contains(&i) || a.plumbing.contains(&i) {
             continue;
         }
         if a.func_group.is_empty() {
@@ -822,7 +974,8 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
     let mut vals = Vec::new();
     for (i, e) in events.iter().enumerate() {
         // A folded Call repeats its Spawn / Connect's function: count it once.
-        if a.absorbed.contains(&i) {
+        // Plumbing is not shown: a use there does not count.
+        if a.absorbed.contains(&i) || a.plumbing.contains(&i) {
             continue;
         }
         vals.clear();
@@ -894,6 +1047,404 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
         a.sig.insert(tid, h.finish());
     }
     a
+}
+
+/// Obfuscator plumbing: calls a protector's runtime makes for its own
+/// bookkeeping, which change nothing the script does and that no later event
+/// uses. Prometheus-style VMs set every closure's env to the script's own env
+/// (`setfenv(f, getfenv())`), make a `newproxy(true)` and read its metatable
+/// per closure (a GC hook), and bytecode VMs (IronBrew-style) give each
+/// closure a fresh upvalue proxy `setmetatable({}, {__index = f, __newindex = g})`.
+/// Shown, they bury what the script did (thousands of lines), and the
+/// setfenv one made the function's body look handed over there. Only exact
+/// shapes are taken, never a flagged or failed call:
+/// - `setfenv(script function, the script's own env)` (a no-op for a function
+///   the script made);
+/// - `newproxy(true)` whose userdata is used again only by `getmetatable(u)`
+///   calls whose tables are used nowhere else (those go too);
+/// - `setmetatable({}, mt)` on a fresh empty table that no other event holds,
+///   whose metatable holds only script functions that no other event holds and
+///   in which no logged event ran.
+fn plumbing(log: &EnvLog, a: &mut Analysis) {
+    let events = &log.events;
+    let quiet = |e: &Event| e.flags.is_empty() && e.errored.is_none();
+    // vid -> the events that hold it (anywhere in their values).
+    let mut uses: HashMap<Vid, Vec<usize>> = HashMap::new();
+    let mut closures: HashSet<Vid> = HashSet::new();
+    let mut fenv: HashSet<Vid> = HashSet::new();
+    let mut vals: Vec<&Value> = Vec::new();
+    for (i, e) in events.iter().enumerate() {
+        if let Some(c) = e.caller.closure {
+            closures.insert(c);
+        }
+        if let Some(c) = e.caller.within {
+            closures.insert(c);
+        }
+        if let Some(c) = e.caller.hook {
+            closures.insert(c);
+        }
+        match &e.kind {
+            EventKind::EnvRead { table: crate::envlog::model::EnvTable::Fenv { vid }, .. }
+            | EventKind::EnvWrite { table: crate::envlog::model::EnvTable::Fenv { vid }, .. } => {
+                fenv.insert(*vid);
+            }
+            EventKind::Call { callee, ret: Some(r), .. } if canonical_name(callee) == Some("getfenv") => {
+                if let Some(Value::Table { vid, .. } | Value::Ref { vid }) = r.first() {
+                    fenv.insert(*vid);
+                }
+            }
+            _ => {}
+        }
+        vals.clear();
+        event_values(&e.kind, &mut vals);
+        for v in &vals {
+            walk_value(v, &mut |x| {
+                let vid = match x {
+                    Value::Table { vid, .. } | Value::Func { vid, .. } | Value::Userdata { vid, .. } | Value::Ref { vid } | Value::Conn { vid } => *vid,
+                    _ => return,
+                };
+                if let Value::Func { .. } = x {
+                    a.func_last_use.insert(vid, e.seq);
+                }
+                let l = uses.entry(vid).or_default();
+                if l.last() != Some(&i) {
+                    l.push(i);
+                }
+            });
+        }
+    }
+    for t in &log.threads {
+        if let Some(v) = func_vid(&t.func) {
+            closures.insert(v);
+        }
+    }
+    let only_here = |vid: Vid, i: usize| uses.get(&vid).is_none_or(|l| l.iter().all(|&j| j == i));
+    let (mut n_setfenv, mut n_proxy, mut n_mt) = (0u64, 0u64, 0u64);
+    for (i, e) in events.iter().enumerate() {
+        let EventKind::Call { callee, args, ret, .. } = &e.kind else { continue };
+        if !quiet(e) {
+            continue;
+        }
+        match canonical_name(callee) {
+            Some("setfenv") => {
+                if let (Some(Value::Func { kind: crate::envlog::model::FuncKind::Script | crate::envlog::model::FuncKind::LoadedChunk { .. }, .. }), Some(Value::Table { vid, .. } | Value::Ref { vid })) = (args.first(), args.get(1)) {
+                    if fenv.contains(vid) && args.len() == 2 {
+                        a.plumbing.insert(i);
+                        n_setfenv += 1;
+                    }
+                }
+            }
+            Some("newproxy") => {
+                let Some(Value::Userdata { vid: u, .. }) = ret.as_ref().and_then(|r| r.first()) else { continue };
+                let others: Vec<usize> = uses.get(u).map(|l| l.iter().copied().filter(|&j| j != i).collect()).unwrap_or_default();
+                let all_mt = others.iter().all(|&j| {
+                    let ej = &events[j];
+                    match &ej.kind {
+                        EventKind::Call { callee, args, ret, .. } if quiet(ej) && canonical_name(callee) == Some("getmetatable") && args.len() == 1 => {
+                            match ret.as_ref().and_then(|r| r.first()) {
+                                Some(Value::Table { vid, .. } | Value::Ref { vid }) => only_here(*vid, j),
+                                Some(Value::Nil) | None => true,
+                                _ => false,
+                            }
+                        }
+                        _ => false,
+                    }
+                });
+                if all_mt {
+                    a.plumbing.insert(i);
+                    a.plumbing.extend(others.iter().copied());
+                    n_proxy += 1;
+                }
+            }
+            Some("setmetatable") => {
+                let (Some(Value::Table { vid: t, array, hash, more: 0, .. }), Some(Value::Table { vid: m, array: ma, hash: mh, more: 0, .. })) = (args.first(), args.get(1)) else { continue };
+                if !array.is_empty() || !hash.is_empty() || !ma.is_empty() || mh.is_empty() || args.len() != 2 {
+                    continue;
+                }
+                if !only_here(*t, i) || !only_here(*m, i) {
+                    continue;
+                }
+                let funcs_quiet = mh.iter().all(|(k, v)| {
+                    matches!(k, Value::Str { .. })
+                        && match v {
+                            Value::Func { vid, kind: crate::envlog::model::FuncKind::Script, .. } => only_here(*vid, i) && !closures.contains(vid),
+                            _ => false,
+                        }
+                });
+                if funcs_quiet {
+                    a.plumbing.insert(i);
+                    n_mt += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    // Their Repeats (a site past its budget): where every shown call of the
+    // same function at that line was plumbing.
+    let site_of = |e: &Event, name: &str| (e.caller.chunk, e.caller.line, name.to_owned());
+    let mut plumbed: HashSet<(u32, i32, String)> = HashSet::new();
+    let mut kept: HashSet<(u32, i32, String)> = HashSet::new();
+    for (i, e) in events.iter().enumerate() {
+        if let EventKind::Call { callee, .. } = &e.kind {
+            if let Some(n @ ("setfenv" | "newproxy" | "getmetatable" | "setmetatable")) = canonical_name(callee) {
+                if a.plumbing.contains(&i) { plumbed.insert(site_of(e, n)) } else { kept.insert(site_of(e, n)) };
+            }
+        }
+    }
+    for (i, e) in events.iter().enumerate() {
+        if let EventKind::Repeat { of, n, .. } = &e.kind {
+            if let EventKind::Call { callee, .. } = &**of {
+                if let Some(name) = canonical_name(callee) {
+                    let k = site_of(e, name);
+                    if e.flags.is_empty() && plumbed.contains(&k) && !kept.contains(&k) {
+                        a.plumbing.insert(i);
+                        match name {
+                            "setfenv" => n_setfenv += n,
+                            "newproxy" => n_proxy += n,
+                            "setmetatable" => n_mt += n,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (what, n) in [
+        ("setfenv of a function to the script's own env", n_setfenv),
+        ("newproxy userdata (with getmetatable) never used again", n_proxy),
+        ("setmetatable on fresh empty tables never used again (their metamethods made no logged call)", n_mt),
+    ] {
+        if n > 0 {
+            a.plumbing_counts.push((what, n));
+        }
+    }
+}
+
+/// The script function a wrapper's pcall runs (`pcall(Run, ...)`).
+fn wrapper_target(k: &EventKind) -> Option<Vid> {
+    let k = match k {
+        EventKind::Repeat { of, .. } => &**of,
+        k => k,
+    };
+    match k {
+        EventKind::Call { callee, args, .. } if canonical_name(callee).is_some_and(|n| matches!(n, "pcall" | "ypcall")) => match args.first() {
+            Some(Value::Func { vid, kind: crate::envlog::model::FuncKind::Script, .. }) => Some(*vid),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Functions (chunk, line defined) that are a VM's per-closure wrapper, the
+/// MoonSec-style shape: every script function is a closure of one wrapper
+/// whose whole logged doing is `pcall(run, ...)` of the closure that runs the
+/// script's code and, when that failed, raising the error again (with its own
+/// prefix). Shown, every body opens with a pcall of its own and every error
+/// shows twice. Taken only when the log proves the shape: at least 3
+/// closures, at least 3 such pcalls, nothing else made from it but reads of
+/// globals, some of its pcalls run outside any pcall (the script's top level
+/// or a callback: not a script's own pcall helper used inside pcalls, like
+/// Luraph's error-prefix wrapper, which stays shown), and every failed pcall
+/// of it is followed by its error() (it never swallows an error, so leaving
+/// it out changes nothing a replay does).
+fn vm_wrappers(log: &EnvLog, a: &Analysis) -> HashSet<(u32, i32)> {
+    let events = &log.events;
+    #[derive(Default)]
+    struct P {
+        closures: HashSet<Vid>,
+        bad: bool,
+        outside: bool,
+        pcalls: u32,
+        // A wrapper raises again only what its own pcall caught: every
+        // closure that raises made a pcall too. (The script's own
+        // `for … do pcall(function() error(i) end) end` on one line shares
+        // (chunk, line) with its caller, but the raisers never pcall.)
+        pcallers: HashSet<Vid>,
+        raisers: HashSet<Vid>,
+    }
+    let mut ps: HashMap<(u32, i32), P> = HashMap::new();
+    for e in events.iter() {
+        let Some(c) = e.caller.closure else { continue };
+        if e.caller.linedefined <= 0 {
+            continue;
+        }
+        let p = ps.entry((e.caller.chunk, e.caller.linedefined)).or_default();
+        p.closures.insert(c);
+        let k = match &e.kind {
+            EventKind::Repeat { of, .. } => &**of,
+            k => k,
+        };
+        if wrapper_target(k).is_some() {
+            p.pcalls += 1;
+            p.pcallers.insert(c);
+            if e.caller.within.is_none() {
+                p.outside = true;
+            }
+            continue;
+        }
+        match k {
+            EventKind::Call { callee, .. } if canonical_name(callee) == Some("error") && e.errored.is_some() => {
+                p.raisers.insert(c);
+            }
+            EventKind::GlobalRead { .. } | EventKind::ImportRead { .. } | EventKind::EnvRead { .. } => {}
+            _ => p.bad = true,
+        }
+    }
+    let mut out: HashSet<(u32, i32)> = ps.into_iter().filter(|(_, p)| !p.bad && p.outside && p.closures.len() >= 3 && p.pcalls >= 3 && p.raisers.is_subset(&p.pcallers)).map(|(k, _)| k).collect();
+    if out.is_empty() {
+        return out;
+    }
+    let mut swallows: HashSet<(u32, i32)> = HashSet::new();
+    for list in a.thread_events.values() {
+        for (pos, &i) in list.iter().enumerate() {
+            let e = &events[i];
+            let key = (e.caller.chunk, e.caller.linedefined);
+            if !out.contains(&key) {
+                continue;
+            }
+            let EventKind::Call { ret: Some(r), .. } = &e.kind else { continue };
+            if wrapper_target(&e.kind).is_none() || !matches!(r.first(), Some(Value::Bool { v: false })) {
+                continue;
+            }
+            // (It may read `type` / `error` off the env first.)
+            let next = list[pos + 1..].iter().find(|&&j| {
+                events[j].caller.closure == e.caller.closure && !matches!(events[j].kind, EventKind::GlobalRead { .. } | EventKind::ImportRead { .. } | EventKind::EnvRead { .. })
+            });
+            let raises = next.is_some_and(|&j| matches!(&events[j].kind, EventKind::Call { callee, .. } if canonical_name(callee) == Some("error")));
+            if !raises {
+                swallows.insert(key);
+            }
+        }
+    }
+    out.retain(|k| !swallows.contains(k));
+    out
+}
+
+/// A protector's self-checks (Prometheus' anti-tamper): a run of pcalls, one
+/// after another at one line, of functions that make no logged call but
+/// pcall, error and unnamed C functions, whose errors are all Luau runtime
+/// errors raised again (`LocalScript:466: attempt to perform arithmetic ...`).
+/// They check that errors carry line numbers; shown, they are the first 200
+/// lines of every such log. Taken only for 8 or more in a row with at least
+/// one such error and no flag, so a script's own `pcall(function() error(x)
+/// end)`s (its own messages) always show.
+/// getfenv() / getfenv(n) with a number: reading an env, no function handed over.
+fn fenv_level(args: &[Value]) -> bool {
+    match args {
+        [] => true,
+        [Value::Num { .. }] => true,
+        _ => false,
+    }
+}
+
+fn self_checks(log: &EnvLog, a: &mut Analysis) {
+    let events = &log.events;
+    let runtime_error = |m: &str| {
+        let m = m.trim_start();
+        match m.find(": attempt to ") {
+            Some(at) => {
+                let head = &m[..at];
+                head.rsplit_once(':').is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            }
+            None => false,
+        }
+    };
+    let is_read = |e: &Event| matches!(e.kind, EventKind::GlobalRead { .. } | EventKind::ImportRead { .. } | EventKind::EnvRead { .. });
+    let mut total = 0u64;
+    let mut marked: Vec<usize> = Vec::new();
+    for list in a.thread_events.values() {
+        let list: Vec<usize> = list.iter().copied().filter(|i| !a.plumbing.contains(i)).collect();
+        // (start, end, has a runtime error, line) of each qualifying pcall.
+        let mut checks: Vec<(usize, usize, bool, (u32, i32))> = Vec::new();
+        let mut pos = 0;
+        while pos < list.len() {
+            let e = &events[list[pos]];
+            let Some(f) = wrapper_target(&e.kind).filter(|_| e.flags.is_empty() && matches!(e.kind, EventKind::Call { .. })) else {
+                pos += 1;
+                continue;
+            };
+            let mut inside: HashSet<Vid> = HashSet::from([f]);
+            let mut end = pos + 1;
+            let mut ok = true;
+            let mut rt = false;
+            while end < list.len() {
+                let x = &events[list[end]];
+                let within = x.caller.within.is_some_and(|w| inside.contains(&w)) || x.caller.closure.is_some_and(|c| inside.contains(&c));
+                if !within {
+                    break;
+                }
+                if !x.flags.is_empty() {
+                    ok = false;
+                }
+                match &x.kind {
+                    EventKind::Call { callee, args, .. } => match canonical_name(callee) {
+                        Some("pcall" | "ypcall") => {
+                            if let Some(g) = wrapper_target(&x.kind) {
+                                inside.insert(g);
+                            }
+                        }
+                        Some("error") => match args.first() {
+                            Some(Value::Str { s, .. }) if runtime_error(s) => rt = true,
+                            _ => ok = false,
+                        },
+                        Some("getfenv") if fenv_level(args) => {}
+                        None if matches!(callee, Callee::Unknown { .. }) => {}
+                        _ => ok = false,
+                    },
+                    _ if is_read(x) => {}
+                    _ => ok = false,
+                }
+                end += 1;
+            }
+            if let EventKind::Call { ret: Some(r), .. } = &e.kind {
+                if let (Some(Value::Bool { v: false }), Some(Value::Str { s, .. })) = (r.first(), r.get(1)) {
+                    if runtime_error(s) {
+                        rt = true;
+                    } else {
+                        ok = false;
+                    }
+                }
+            }
+            if ok {
+                checks.push((pos, end, rt, (e.caller.chunk, e.caller.line)));
+            }
+            pos = end.max(pos + 1);
+        }
+        // Runs of them back to back (reads in between) at one line.
+        let mut k = 0;
+        while k < checks.len() {
+            let mut j = k + 1;
+            while j < checks.len()
+                && checks[j].3 == checks[k].3
+                && list[checks[j - 1].1..checks[j].0].iter().all(|&i| {
+                    let x = &events[i];
+                    is_read(x)
+                        || (x.flags.is_empty()
+                            && match &x.kind {
+                                EventKind::Call { callee: Callee::Unknown { .. }, .. } => true,
+                                EventKind::Call { callee, args, .. } => fenv_level(args) && canonical_name(callee) == Some("getfenv"),
+                                _ => false,
+                            })
+                })
+            {
+                j += 1;
+            }
+            if j - k >= 8 && checks[k..j].iter().any(|c| c.2) {
+                for c in &checks[k..j] {
+                    marked.extend(list[c.0..c.1].iter().copied());
+                }
+                for w in checks[k..j].windows(2) {
+                    marked.extend(list[w[0].1..w[1].0].iter().copied());
+                }
+                total += (j - k) as u64;
+            }
+            k = j;
+        }
+    }
+    a.plumbing.extend(marked);
+    if total > 0 {
+        a.plumbing_counts.push(("pcall self-checks (functions that only raise and catch Luau runtime errors)", total));
+    }
 }
 
 fn reserve_kind(k: &EventKind, reserved: &mut HashSet<String, super::blocks::FxBuild>) {
