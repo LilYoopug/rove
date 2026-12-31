@@ -127,6 +127,12 @@ impl Functions {
                 *traced.entry((s.name.clone(), s.callee_line)).or_default() += s.n;
             }
         }
+        // A trace count is only one function's when one function has that name and line (a
+        // one-line protector names hundreds of closures "x" at line 1).
+        let mut same: HashMap<(Option<&str>, i32), u32> = HashMap::new();
+        for f in self.by.values() {
+            *same.entry((f.name.as_deref(), f.line)).or_default() += 1;
+        }
         // E3's plumbing, when every event of the run is in memory (not spilled, not cut).
         let mut plumbing_of: HashMap<Vid, (u64, u64)> = HashMap::new();
         let whole = !live && log.cut.is_none() && log.events.len() <= 100_000 && log.events.first().is_some_and(|e| e.seq <= 1);
@@ -155,7 +161,9 @@ impl Functions {
                         format!("fn@L{}", f.line)
                     }
                 });
-                let runs = traced.get(&(name.clone(), f.line)).copied().unwrap_or(0).max(f.runs);
+                let unique = same.get(&(f.name.as_deref(), f.line)).is_some_and(|n| *n == 1);
+                let traced_n = if unique { traced.get(&(name.clone(), f.line)).copied().unwrap_or(0) } else { 0 };
+                let runs = traced_n.max(f.runs);
                 let mut api = f.api.clone();
                 api.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                 let role_guess = role(&api, runs);
