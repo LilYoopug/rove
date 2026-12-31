@@ -440,6 +440,7 @@ pub fn window_log(snapshot: &EnvLog, events: Vec<Event>) -> EnvLog {
         state: snapshot.state.clone(),
         // The data trace goes once, in the foot (spill_foot), not in every window.
         crypto: None,
+        insights: None,
     }
 }
 

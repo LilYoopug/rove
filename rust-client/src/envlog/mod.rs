@@ -16,6 +16,7 @@ pub mod json_out;
 pub mod crypto;
 pub mod doc;
 pub mod spill;
+pub mod insights;
 #[cfg(test)]
 mod corpus;
 

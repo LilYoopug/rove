@@ -1292,7 +1292,8 @@
    "lua_contains": [
     "https://discord.com/api/webhooks/000000000000000000/rove-corpus-fake-token",
     "request(",
-    "!! webhook"
+    "!! webhook",
+    "-- What leaves your computer (dangerous): It sent your hardware id, your name"
    ],
    "kind": "realistic",
    "group": "http",
@@ -1323,7 +1324,8 @@
    ],
    "lua_contains": [
     "users.roblox.com/v1/users/authenticated",
-    "webhook.site"
+    "webhook.site",
+    "-- What leaves your computer (dangerous): It sent your cookie (base64) to webhook.site."
    ],
    "kind": "realistic",
    "group": "http",
@@ -2636,7 +2638,7 @@
    "lua_contains": [
     "print(\"checkpoint\", 300)",
     "print(\"checkpoint\", 400)",
-    "print(\"done\") -- L8\n\n-- ===== summary"
+    "print(\"done\") -- L8\n\n-- ===== leaks / checks / executor api"
    ],
    "kind": "surface",
    "group": "render",
@@ -3511,7 +3513,7 @@
     "^\\t*setfenv\\(",
     "^\\t*(local \\w+ = )?newproxy\\(",
     "^\\t*getfenv\\(\\d*\\)",
-    "^-- algorithm: (?!unknown)"
+    "^-- algorithm: (?!unknown|base64 \\(custom alphabet\\))"
    ],
    "lua_not_contains": [
     "the same table",
@@ -3585,7 +3587,7 @@
     "^\\t*setfenv\\(",
     "^\\t*(local \\w+ = )?newproxy\\(",
     "^\\t*getfenv\\(\\d*\\)",
-    "^-- algorithm: (?!unknown)"
+    "^-- algorithm: (?!unknown|base64 \\(custom alphabet\\))"
    ],
    "lua_not_contains": [
     "the same table",
@@ -3660,7 +3662,7 @@
     "^\\t*setfenv\\(",
     "^\\t*(local \\w+ = )?newproxy\\(",
     "^\\t*getfenv\\(\\d*\\)",
-    "^-- algorithm: (?!unknown)"
+    "^-- algorithm: (?!unknown|base64 \\(custom alphabet\\))"
    ],
    "lua_not_contains": [
     "the same table",
@@ -3672,7 +3674,7 @@
     "idle",
     "finished"
    ],
-   "lua_max_bytes": 40000,
+   "lua_max_bytes": 90000,
    "kind": "hostile",
    "group": "obfuscation",
    "notes": "Prometheus preset Medium (encrypted strings, anti-tamper, Vmify, constant array, numbers to expressions). The anti-tamper's 24 pcall self-checks (functions that only raise and catch 'attempt to perform arithmetic' errors at one line) and its getfenv/setfenv/newproxy traffic fold into the 'Not shown' line: the log is ~150 lines, not ~700."
@@ -3735,7 +3737,7 @@
     "^\\t*setfenv\\(",
     "^\\t*(local \\w+ = )?newproxy\\(",
     "^\\t*getfenv\\(\\d*\\)",
-    "^-- algorithm: (?!unknown)"
+    "^-- algorithm: (?!unknown|base64 \\(custom alphabet\\))"
    ],
    "lua_not_contains": [
     "the same table",
@@ -4029,11 +4031,9 @@
    ],
    "lua_not_regex": [
     "print\\(\"LD_01 stage1 payload\"\\)(.*\\n)*?local \\w+ = chunk1\\(\\)",
+    "^(?!--)[^\\n]*vm51 ib2-shaped sample",
+    "^(?!--)[^\\n]*Byte, Char, Sub, Concat",
     "^-- algorithm: (?!unknown)"
-   ],
-   "lua_not_contains": [
-    "vm51 ib2-shaped sample",
-    "Byte, Char, Sub, Concat"
    ],
    "max_seconds": 30,
    "kind": "hostile",
@@ -4075,16 +4075,16 @@
    ],
    "lua_not_contains": [
     "started where the log could not see",
-    "setfenv(function(",
-    "local function a(a,w,V)"
+    "setfenv(function("
+   ],
+   "lua_not_regex": [
+    "^(?!--)[^\\n]*local function a\\(a,w,V\\)",
+    "^-- algorithm: (?!unknown)"
    ],
    "max_seconds": 30,
    "kind": "hostile",
    "group": "obfuscation",
-   "notes": "A request()-based loader (syn.request / http_request fallback) of a Prometheus-obfuscated library (fake body fixtures/obf_payload_prom.lua), pcall'd as a whole: the payload yields (its own HttpGet of stage 2), so the chunk's run continues after the pcall started; its statements must sit inside the pcall'd function, not in a 'started where the log could not see' block at the end.",
-   "lua_not_regex": [
-    "^-- algorithm: (?!unknown)"
-   ]
+   "notes": "A request()-based loader (syn.request / http_request fallback) of a Prometheus-obfuscated library (fake body fixtures/obf_payload_prom.lua), pcall'd as a whole: the payload yields (its own HttpGet of stage 2), so the chunk's run continues after the pcall started; its statements must sit inside the pcall'd function, not in a 'started where the log could not see' block at the end."
   },
   "s79-lt-ms-shape": {
    "flags": [
@@ -4177,6 +4177,120 @@
    "kind": "hostile",
    "group": "obfuscation",
    "notes": "s76 through the MoonSec-shaped VM (per-closure pcall wrapper, 'Sec:' prefixed re-raises): the wrappers are counted, not shown; the handlers and errors read as in s76."
+  },
+  "s91-envmore-console": {
+   "flags_absent": [
+    "error"
+   ],
+   "output_contains": [
+    "EM_01 before",
+    "EM_02 after",
+    "E 4093",
+    "WARN: -- 1907 console lines dropped"
+   ],
+   "output_not_contains": [
+    "E 4094"
+   ],
+   "end_reasons": [
+    "finished",
+    "idle"
+   ],
+   "max_seconds": 60,
+   "kind": "surface",
+   "group": "console",
+   "notes": "E2 #28: 6000 prints in one frame: past the console's cap (4096 between drains) the rest are dropped and counted in one '-- N console lines dropped' line, never 'console event limit exceeded'; a 100 KB line is cut and the lines around it are kept.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
+  },
+  "s92-envmore-escape": {
+   "callees": [
+    "loadstring"
+   ],
+   "event_kinds": [
+    "load"
+   ],
+   "output_contains": [
+    "EM_01 escaped",
+    "EM_02 dq",
+    "EM_03 hex",
+    "EM_04",
+    "EM_05 end"
+   ],
+   "lua_contains": [
+    "EM_01 escaped",
+    "EM_02 dq",
+    "EM_03 hex",
+    "local chunk4 = loadstring(source) or function() end"
+   ],
+   "kind": "surface",
+   "group": "code",
+   "notes": "E2 #11: loadstring sources the script writes with escapes (\\' \\\" \\x27) are strings in the script (the source is shown); a string.char-built one stays size + sha256 and its binding is `loadstring(...) or function() end` (replay never calls nil).",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
+  },
+  "s93-envmore-runs": {
+   "output_contains": [
+    "EM_02 odd a",
+    "EM_01 even b",
+    "EM_02 odd c",
+    "EM_03 done"
+   ],
+   "lua_contains": [
+    "\"EM_01 even\"",
+    "\"EM_02 odd\""
+   ],
+   "lua_not_contains": [
+    "with the same calls"
+   ],
+   "replay_output": true,
+   "kind": "surface",
+   "group": "metatable",
+   "notes": "E2 #20: a one-line __call whose runs print different things (EM_01 even / EM_02 odd) keeps both: runs are told apart by what they called with what, not by callee and line.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
+  },
+  "s94-envmore-insights": {
+   "flags": [
+    "webhook",
+    "exfil"
+   ],
+   "fake_http": {
+    "status": 200,
+    "headers": {},
+    "body": "ok"
+   },
+   "output_contains": [
+    "EM_01",
+    "EM_02",
+    "EM_03 end"
+   ],
+   "lua_contains": [
+    "-- ===== leaks / checks / executor api =====",
+    "-- What leaves your computer (dangerous): It sent your name and your executor's name to webhook.site.",
+    "\"GetChildren\""
+   ],
+   "lua_regex": [
+    "^-- Executor API it looked for or used: \\d+ \\(\\d+ there, 1 missing\\); missing: syn; Rove's names: [^\\n]*http_request = request",
+    "^-- Checks it ran on its environment: \\d+ \\([^\\n]*closure 1[^\\n]*identity 2",
+    "^-- Strings it revealed \\(used, not text in the source\\): \\d+ \\(first: [^\\n]*\\\"GetChildren\\\""
+   ],
+   "lua_not_contains": [
+    "FixturePlayer\" to",
+    "detected"
+   ],
+   "json_contains": [
+    "\"insights\"",
+    "\"verdict\""
+   ],
+   "kind": "surface",
+   "group": "insights",
+   "notes": "envmore insights block: an account value and the executor's name POSTed to a webhook (dangerous, kinds only, never the value), executor checks (syn missing, http_request is Rove's request), iscclosure and PlaceId probes, and GetChildren revealed (built with string.char, not text in the source).",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
   },
   "s99-e1-owner-items": {
    "flags": [

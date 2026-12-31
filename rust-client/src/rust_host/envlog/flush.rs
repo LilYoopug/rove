@@ -172,6 +172,9 @@ pub(crate) struct FlushState {
     /// callback, a hook): the run cannot end just because its threads did.
     pub lingering: bool,
     pub source: Option<String>,
+    /// The source's string literals with their escapes read as Luau reads them, `\0`-joined
+    /// (E2 #11: `loadstring("print(\'x\')")` is a string in the script, not one built at run time).
+    pub literal_text: String,
     /// Signals the script connected a handler to (the signal value and its
     /// event name), for the sandbox's simulated input after idle.
     pub connected: Vec<(LValue, String)>,
@@ -601,7 +604,8 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
                     if code_arg && i == if named.as_ref().is_some_and(|n| n.name == "run_on_actor") { 1 } else { 0 } {
                         if let LValue::String(s) = a {
                             let bytes = s.as_bytes().to_vec();
-                            let literal = bytes.len() <= 512 && run.flush.source.as_deref().is_some_and(|src| std::str::from_utf8(&bytes).is_ok_and(|b| src.contains(b)));
+                            let literal = bytes.len() <= 512
+                                && std::str::from_utf8(&bytes).is_ok_and(|b| run.flush.source.as_deref().is_some_and(|src| src.contains(b)) || (!b.is_empty() && run.flush.literal_text.contains(b)));
                             if literal {
                                 args.push(conv.string(run, &bytes));
                             } else {

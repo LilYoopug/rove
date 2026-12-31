@@ -1,17 +1,22 @@
 Rove env log: test.lua (878 B, sha256 5ba038dda14f)
-14 events, 1 thread, # s, ended: stopped
+14 events, 1 thread, 0.0 s, ended: stopped
 
-#1           # ms  t1   L17        read table.concat = builtin table.concat
-#2           # ms  t1   L24        read string.format = builtin string.format
-#3           # ms  t1   L27        read table.concat = builtin table.concat
-#4           # ms  t1   L34        read print = builtin print
-#5           # ms  t1   L34        call print("Original:", "hi")
-#6           # ms  t1   L35        read print = builtin print
-#7           # ms  t1   L35        call print("Key:", "rove")
-#8           # ms  t1   L36        read print = builtin print
-#9           # ms  t1   L36        call print("Encrypted:", "1a06")
-#10          # ms  t1   L37        read print = builtin print
-#11          # ms  t1   L37        call print("Decrypted:", "hi")
-#12          # ms  t1   L38        read print = builtin print
-#13          # ms  t1   L38        call print("Success:", true)
-#14          # ms  t1   -          thread finished
+#1           8.868 ms  t1   L17        read table.concat = builtin table.concat
+#2           8.874 ms  t1   L24        read string.format = builtin string.format
+#3           8.880 ms  t1   L27        read table.concat = builtin table.concat
+#4           8.884 ms  t1   L34        read print = builtin print
+#5           8.885 ms  t1   L34        call print("Original:", "hi")
+#6           8.945 ms  t1   L35        read print = builtin print
+#7           8.946 ms  t1   L35        call print("Key:", "rove")
+#8           8.982 ms  t1   L36        read print = builtin print
+#9           8.983 ms  t1   L36        call print("Encrypted:", "1a06")
+#10          9.003 ms  t1   L37        read print = builtin print
+#11          9.004 ms  t1   L37        call print("Decrypted:", "hi")
+#12          9.021 ms  t1   L38        read print = builtin print
+#13          9.022 ms  t1   L38        call print("Success:", true)
+#14          9.052 ms  t1   -          thread finished
+
+-- ===== leaks / checks / executor api =====
+-- What leaves your computer (plain): Nothing of yours was seen leaving: no account value, cookie, hardware id, clipboard or file text went to a web address, a socket, a remote, the clipboard or a file.
+-- Why it ended (a guess from the log): stopped
+-- Its functions: 3 with logged work (busiest: (the script's main chunk) x1, toHex x1, encrypt x1)

@@ -1032,16 +1032,57 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
     a.reserved = r;
 
     // Signatures of each callback run's calls (only groups with several runs need them).
-    let multi_run: Vec<u32> = a.groups.iter().filter(|g| g.tids.len() > 1).flat_map(|g| g.tids.iter().copied()).collect();
-    for tid in multi_run {
+    // E2 #20: runs are told apart by what they called with what (strings, booleans, whole
+    // numbers), not only by callee and line: a one-line function whose runs print different
+    // things is not "the same calls". A function with very many runs keeps the coarse key
+    // (each distinct run is rendered once; fractional numbers like a frame's dt never split).
+    let multi_run: Vec<(u32, bool)> = a.groups.iter().filter(|g| g.tids.len() > 1).flat_map(|g| {
+        let fine = g.tids.len() <= 256;
+        g.tids.iter().map(move |t| (*t, fine))
+    }).collect();
+    // A value the run was called with (a metamethod's key, a __call's argument) is written as
+    // its parameter: the same statement in every run, so it counts by position, not by value.
+    fn arg_hash(v: &Value, params: &[Value], h: &mut super::blocks::FxHasher, budget: &mut u32) {
+        if *budget == 0 {
+            return;
+        }
+        *budget -= 1;
+        if let Some(p) = params.iter().position(|x| x == v) {
+            (0xA5u8, p).hash(h);
+            return;
+        }
+        match v {
+            Value::Str { s, .. } => s.hash(h),
+            Value::Bool { v } => v.hash(h),
+            Value::Num { v } if v.fract() == 0.0 => (*v as i64).hash(h),
+            Value::Table { array, hash, .. } => {
+                for x in array {
+                    arg_hash(x, params, h, budget);
+                }
+                for (k, x) in hash {
+                    arg_hash(k, params, h, budget);
+                    arg_hash(x, params, h, budget);
+                }
+            }
+            _ => 0u8.hash(h),
+        }
+    }
+    for (tid, fine) in multi_run {
         let Some(list) = a.thread_events.get(&tid) else { continue };
+        let params: &[Value] = a.run_args.get(&tid).map_or(&[], |v| v.as_slice());
         let mut h = super::blocks::FxHasher::default();
         for &i in list {
             let e = &events[i];
             e.kind.tag().hash(&mut h);
             e.caller.line.hash(&mut h);
-            if let EventKind::Call { callee, .. } = &e.kind {
+            if let EventKind::Call { callee, args, .. } = &e.kind {
                 callee_name(callee).hash(&mut h);
+                if fine {
+                    let mut budget = 64;
+                    for x in args {
+                        arg_hash(x, params, &mut h, &mut budget);
+                    }
+                }
             }
         }
         a.sig.insert(tid, h.finish());

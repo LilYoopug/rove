@@ -2089,6 +2089,13 @@ impl<'a> Renderer<'a> {
                     extra.push("called here for replay: the script called it itself later, a call the log does not have".into());
                 }
                 let comment = self.finish_comment(shown, extra);
+                // Code the log only has as size + sha256 compiles to nothing: replaying gets a
+                // function that does nothing, never a nil to call (E2 #11).
+                let call = if last.is_some() && matches!(callee_name(callee), Some("loadstring" | "load")) && matches!(args.first(), Some(Value::Code { .. })) {
+                    format!("{call} or function() end")
+                } else {
+                    call
+                };
                 let code = match last {
                     // getgenv() / getrenv() kept in no local: the env reads and
                     // writes that follow say `getgenv().X` themselves.

@@ -42,6 +42,7 @@ impl B {
             flags: vec![],
             state: RunStateKind::Ended { reason: "script finished".into() },
             crypto: None,
+            insights: None,
         };
         Self { log, seq: 0 }
     }

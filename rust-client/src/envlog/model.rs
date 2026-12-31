@@ -109,6 +109,10 @@ pub struct EnvLog {
     /// The data trace and crypto report (envcrypto); absent in older logs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crypto: Option<Box<super::crypto::CryptoLog>>,
+    /// What the run did, put together (envmore: leaks, checks, executor API, functions,
+    /// revealed strings); set when the run ends, absent in older logs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub insights: Option<Box<super::insights::Report>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -463,6 +463,7 @@ fn start_inner(lua: &Lua, function: &Function, env: &Table, source: &str, mut op
             Err(e) => eprintln!("envlog: no spill for {}: {e}", opts.run),
         }
     }
+    builder.set_source(source);
     builder.chunk(ChunkInfo {
         id: 0,
         name: sanitize_name(&opts.script_name),
@@ -500,6 +501,7 @@ fn start_inner(lua: &Lua, function: &Function, env: &Table, source: &str, mut op
         sim: simulate::SimState::default(),
     };
     run.flush.source = Some(source.to_owned());
+    run.flush.literal_text = crate::envlog::insights::revealed::source_literals(source).join("\0");
     crypto::start(lua, &run.opts);
     collect_names(lua, env, &mut run).map_err(e)?;
     // Mark the root tree (chunk 0); calls into it are not events.
@@ -1067,8 +1069,11 @@ pub(crate) fn stop(lua: &Lua, reason: &str) -> Option<String> {
     run.builder.set_duration(duration);
     let total_now = run.builder.total_events();
     let spill = run.builder.seal_final();
+    let insights = run.builder.take_insights();
     let mut log = run.builder.finish(RunStateKind::Ended { reason: reason.into() });
     log.crypto = crypto::take_report(&id);
+    // envmore: made from every event, with the run's end and data trace.
+    log.insights = Some(Box::new(insights.report(&log, false)));
     let flags: Vec<Json> = log.flags.iter().map(|f| json!({"flag":f.flag,"n":f.n})).collect();
     // `total`: every event the run made (past the cut too), `events`: kept.
     let mut total = log.cut.as_ref().map_or(log.events.len() as u64, |c| c.total);
@@ -1579,7 +1584,12 @@ fn is_loadfile_name(name: &str) -> bool {
 fn is_script_literal(source: &[u8]) -> bool {
     source.len() <= 512
         && std::str::from_utf8(source).is_ok_and(|text| {
-            RUN.with(|r| r.try_borrow().ok().and_then(|r| r.as_ref().and_then(|run| run.flush.source.as_deref().map(|src| src.contains(text))))).unwrap_or(false)
+            RUN.with(|r| {
+                r.try_borrow().ok().and_then(|r| {
+                    r.as_ref().and_then(|run| run.flush.source.as_deref().map(|src| src.contains(text) || (!text.is_empty() && run.flush.literal_text.contains(text))))
+                })
+            })
+            .unwrap_or(false)
         })
 }
 
@@ -1774,7 +1784,15 @@ pub(crate) fn live_request(lua: &Lua, verb: &str, args: &Json) -> Result<Json, S
             let data_trace = view_trace(args);
             match big::summary_spilled(run, data_trace) {
                 Some(s) => Ok(s),
-                None => find_log(run, |log, _| if data_trace { summary(log) } else { summary_base(log) }).ok_or_else(missing),
+                None => find_log(run, |log, b| {
+                    let mut out = if data_trace { summary(log) } else { summary_base(log) };
+                    // envmore: the finished run's insights, or a running one's so far.
+                    if let Some(i) = log.insights.as_deref().cloned().or_else(|| b.map(EnvLogBuilder::insights_now)) {
+                        out["insights"] = serde_json::to_value(i).unwrap_or(Json::Null);
+                    }
+                    out
+                })
+                .ok_or_else(missing),
             }
         }
         "get" => {

@@ -9,7 +9,7 @@
 //! and upvalue budgets) -> print pass -> `check` (compile with Luau; on a
 //! failure the offending top-level statement becomes a marker comment).
 
-mod analyze;
+pub(crate) mod analyze;
 pub(crate) mod blocks;
 pub(crate) mod check;
 mod collapse;
@@ -418,7 +418,16 @@ fn header_n(log: &EnvLog, opts: &LuaOptions, with_guard: bool, events: u64) -> V
 }
 
 fn footer(log: &EnvLog) -> Vec<String> {
-    let mut f = vec!["===== summary =====".to_string()];
+    // envmore: one block of what the run did, put together, before the summary.
+    let mut f = match log.insights.as_deref() {
+        Some(r) => {
+            let mut v = super::insights::footer_lines(r);
+            v.push(String::new());
+            v
+        }
+        None => Vec::new(),
+    };
+    f.push("===== summary =====".to_string());
     let mut by_how: std::collections::BTreeMap<&'static str, u32> = std::collections::BTreeMap::new();
     for t in &log.threads {
         if t.how != SpawnHow::Root {

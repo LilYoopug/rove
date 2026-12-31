@@ -46,6 +46,8 @@ pub struct EnvLogBuilder {
     window_bytes: usize,
     /// The open window's .lua section, rendered for a live view (key: events in the run then).
     live_section: std::cell::RefCell<Option<(u64, Arc<super::lua_out::Section>)>>,
+    /// envmore: what the run did, put together as events come (every event, spilled or cut).
+    insights: super::insights::Insights,
 }
 
 /// Every string in a value (table entries included), with a byte budget.
@@ -110,6 +112,7 @@ impl EnvLogBuilder {
                 flags: Vec::new(),
                 state: RunStateKind::Running,
                 crypto: None,
+                insights: None,
             },
             caps,
             next_seq: 1,
@@ -131,6 +134,7 @@ impl EnvLogBuilder {
             spilled: 0,
             window_bytes: 0,
             live_section: std::cell::RefCell::new(None),
+            insights: Default::default(),
         }
     }
 
@@ -321,6 +325,7 @@ impl EnvLogBuilder {
         }
         self.log.flags.sort_by_key(|f| f.flag);
         self.log.duration_us = self.log.duration_us.max(ev.t_us);
+        self.insights.add(&ev);
         let seq = ev.seq;
         if self.spill.is_some() && self.log.cut.is_none() {
             // envbig: a full window goes to disk (sealed before this event is pushed, so the
@@ -590,6 +595,21 @@ impl EnvLogBuilder {
     /// off-thread rendering.
     pub fn frozen_chunks(&self) -> Vec<Arc<[Event]>> {
         self.log.events.chunks(FROZEN_CHUNK).map(Arc::from).collect()
+    }
+
+    /// envmore: the script's source (what counts as text in it, for the revealed strings).
+    pub fn set_source(&mut self, src: &str) {
+        self.insights.set_source(src);
+    }
+
+    /// envmore: the insights so far (a running run's summary: short lists).
+    pub fn insights_now(&self) -> super::insights::Report {
+        self.insights.report(&self.log, true)
+    }
+
+    /// envmore: the accumulator, to report on the finished log (its end and data trace).
+    pub fn take_insights(&mut self) -> super::insights::Insights {
+        std::mem::take(&mut self.insights)
     }
 
     pub fn set_duration(&mut self, us: u64) {

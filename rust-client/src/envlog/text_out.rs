@@ -168,6 +168,7 @@ pub fn foot_text_with(log: &EnvLog, data_trace: bool) -> String {
         if let Some(c) = log.crypto.as_deref().filter(|_| data_trace) {
             crypto_text(&mut out, c);
         }
+        insights_text(&mut out, log);
     }
     out
 }
@@ -219,7 +220,18 @@ pub fn render_with(log: &EnvLog, data_trace: bool) -> String {
     if let Some(c) = log.crypto.as_deref().filter(|_| data_trace) {
         crypto_text(&mut out, c);
     }
+    insights_text(&mut out, log);
     out
+}
+
+/// envmore: the insights block (a finished run's), after everything else.
+fn insights_text(out: &mut String, log: &EnvLog) {
+    if let Some(r) = log.insights.as_deref() {
+        out.push('\n');
+        for l in super::insights::footer_lines(r) {
+            let _ = writeln!(out, "-- {l}");
+        }
+    }
 }
 
 /// The data trace and the crypto section (envcrypto), after the events.

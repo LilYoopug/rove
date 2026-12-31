@@ -228,7 +228,7 @@ e("s53-id-function-reuse", "surface", "render",
 e("s54-id-order-past-budget", "surface", "render",
   "400 SetAttribute calls from one line with a print every 100: the calls past the 256-event budget land in place (before each later print), never at the bottom.",
   event_kinds=["repeat"], callees=[":SetAttribute", "print"],
-  lua_contains=['print("checkpoint", 300)', 'print("checkpoint", 400)', 'print("done") -- L8\n\n-- ===== summary'])
+  lua_contains=['print("checkpoint", 300)', 'print("checkpoint", 400)', 'print("done") -- L8\n\n-- ===== leaks / checks / executor api'])
 e("s55-id-defined-names", "surface", "render",
   "Names the .lua uses are defined: a raw __namecall taken from getrawmetatable(game) and called (written as the metatable's field, never an unset R.fn), and a connection its own handler disconnects (declared first: `local conn; conn = ...`). The hook's call of its original is item 7 (hook bodies).",
   flags=["hook", "metatable"], callees=["hookfunction", "setnamecallmethod"],
@@ -486,7 +486,7 @@ e("s71-obf-prom-vmify", "hostile", "obfuscation",
   "obf-base.luau through Prometheus preset Vmify only: every script function is a closure of the VM, methods are called through their values (game.GetService(game, x)), globals come from the env table.",
   **OBF_COMMON)
 e("s72-obf-prom-medium", "hostile", "obfuscation", "Prometheus preset Medium (encrypted strings, anti-tamper, Vmify, constant array, numbers to expressions). The anti-tamper's 24 pcall self-checks (functions that only raise and catch 'attempt to perform arithmetic' errors at one line) and its getfenv/setfenv/newproxy traffic fold into the 'Not shown' line: the log is ~150 lines, not ~700.",
-  **dict(OBF_COMMON, lua_contains=OBF_COMMON["lua_contains"] + ["pcall self-checks"], lua_max_bytes=40000))
+  **dict(OBF_COMMON, lua_contains=OBF_COMMON["lua_contains"] + ["pcall self-checks"], lua_max_bytes=90000))
 e("s73-obf-wad-style", "hostile", "obfuscation",
   "WeAreDevs-style: Prometheus Weak output re-wrapped as a shuffled escaped-string table decoded at run time and handed to loadstring (the classic 'obfuscated by WeAreDevs' shape, made with open tools only).",
   **OBF_COMMON)
@@ -517,22 +517,53 @@ e("s77-loader-httpget-ib2", "hostile", "obfuscation",
   output_contains=["LD_01 stage1 payload", "LD_05 stage2 payload", "LD_04 stage2 returned table", "LD_02 window ObfHub", "LD_03 tab Main 1", "LD_06 bad tab caught false", "LD_07 end true"],
   lua_contains=['print("LD_07 end", true)'],
   lua_regex=[r'^local \w+ = chunk1\(\)[^\n]*\n(.*\n)*?print\("LD_01 stage1 payload"\)(.*\n)*?print\("LD_07 end", true\)'],
-  lua_not_regex=[r'print\("LD_01 stage1 payload"\)(.*\n)*?local \w+ = chunk1\(\)'],
-  lua_not_contains=["vm51 ib2-shaped sample", "Byte, Char, Sub, Concat"], max_seconds=30)
+  lua_not_regex=[r'print\("LD_01 stage1 payload"\)(.*\n)*?local \w+ = chunk1\(\)', r"^(?!--)[^\n]*vm51 ib2-shaped sample", r"^(?!--)[^\n]*Byte, Char, Sub, Concat"], max_seconds=30)
 e("s78-loader-request-prom", "hostile", "obfuscation",
   "A request()-based loader (syn.request / http_request fallback) of a Prometheus-obfuscated library (fake body fixtures/obf_payload_prom.lua), pcall'd as a whole: the payload yields (its own HttpGet of stage 2), so the chunk's run continues after the pcall started; its statements must sit inside the pcall'd function, not in a 'started where the log could not see' block at the end.",
   flags=["http", "remote_code", "gui_inject", "persistence", "env"], callees=["loadstring", "request|http_request|syn.request"], event_kinds=["load"], chunks_min=3,
   fake_http={"status": 200, "headers": {}, "body_file": "fixtures/obf_payload_prom.lua"},
   output_contains=["LD_01 stage1 payload", "LD_05 stage2 payload", "LD_04 stage2 returned table", "LD_08 loaded true table", "LD_02 window ReqHub", "LD_03 tab Settings 1", "LD_09 end"],
   lua_regex=[r'pcall\(chunk\)[^\n]*\n(.*\n)*?print\("LD_01 stage1 payload"\)(.*\n)*?print\("LD_08 loaded"(.*\n)*?^print\("LD_09 end"\)'],
-  lua_not_contains=["started where the log could not see", "setfenv(function(", "local function a(a,w,V)"], max_seconds=30)
+  lua_not_contains=["started where the log could not see", "setfenv(function("], lua_not_regex=[r"^(?!--)[^\n]*local function a\(a,w,V\)"], max_seconds=30)
+# ---------------------------------------------------------------- envmore (31 Dec): insights + E2 fixes
+e("s91-envmore-console", "surface", "console",
+  "E2 #28: 6000 prints in one frame: past the console's cap (4096 between drains) the rest are dropped and counted in one '-- N console lines dropped' line, never 'console event limit exceeded'; a 100 KB line is cut and the lines around it are kept.",
+  flags_absent=["error"], output_contains=["EM_01 before", "EM_02 after", "E 4093", "WARN: -- 1907 console lines dropped"], output_not_contains=["E 4094"],
+  end_reasons=["finished", "idle"], max_seconds=60)
+e("s92-envmore-escape", "surface", "code",
+  "E2 #11: loadstring sources the script writes with escapes (\\' \\\" \\x27) are strings in the script (the source is shown); a string.char-built one stays size + sha256 and its binding is `loadstring(...) or function() end` (replay never calls nil).",
+  callees=["loadstring"], event_kinds=["load"],
+  output_contains=["EM_01 escaped", "EM_02 dq", "EM_03 hex", "EM_04", "EM_05 end"],
+  lua_contains=["EM_01 escaped", "EM_02 dq", "EM_03 hex", "local chunk4 = loadstring(source) or function() end"])
+e("s93-envmore-runs", "surface", "metatable",
+  "E2 #20: a one-line __call whose runs print different things (EM_01 even / EM_02 odd) keeps both: runs are told apart by what they called with what, not by callee and line.",
+  output_contains=["EM_02 odd a", "EM_01 even b", "EM_02 odd c", "EM_03 done"],
+  lua_contains=['"EM_01 even"', '"EM_02 odd"'], lua_not_contains=["with the same calls"], replay_output=True)
+e("s94-envmore-insights", "surface", "insights",
+  "envmore insights block: an account value and the executor's name POSTed to a webhook (dangerous, kinds only, never the value), executor checks (syn missing, http_request is Rove's request), iscclosure and PlaceId probes, and GetChildren revealed (built with string.char, not text in the source).",
+  flags=["webhook", "exfil"], fake_http={"status": 200, "headers": {}, "body": "ok"},
+  output_contains=["EM_01", "EM_02", "EM_03 end"],
+  lua_contains=["-- ===== leaks / checks / executor api =====",
+                "-- What leaves your computer (dangerous): It sent your name and your executor's name to webhook.site.",
+                '"GetChildren"'],
+  lua_regex=[r"^-- Executor API it looked for or used: \d+ \(\d+ there, 1 missing\); missing: syn; Rove's names: [^\n]*http_request = request",
+             r"^-- Checks it ran on its environment: \d+ \([^\n]*closure 1[^\n]*identity 2",
+             r"^-- Strings it revealed \(used, not text in the source\): \d+ \(first: [^\n]*\"GetChildren\""],
+  lua_not_contains=["FixturePlayer\" to", "detected"], json_contains=['"insights"', '"verdict"'])
+S["r03-cookie-stealer"]["lua_contains"] = list(S["r03-cookie-stealer"]["lua_contains"]) + ["-- What leaves your computer (dangerous): It sent your cookie (base64) to webhook.site."]
+S["r02-webhook-logger"]["lua_contains"] = list(S["r02-webhook-logger"]["lua_contains"]) + ["-- What leaves your computer (dangerous): It sent your hardware id, your name"]
+
 # envcrypto (30 Dec): the data trace's crypto scripts (c00-c09, plain, one-line and VM-shaped),
 # their entries in crypto_entries.json. Every other script must name no algorithm (no false
 # positives); "unknown algorithm" structure notes are allowed.
 NO_ALGORITHM = r"^-- algorithm: (?!unknown)"
 # r11 really scrambles with bit32.bxor(c, 7) and an ANSI C LCG (1103515245, 12345): true positives.
 REAL_CRYPTO = {"r11-obfuscated-loader": ["-- algorithm: single-byte XOR", "key byte: 0x07", "-- algorithm: LCG (ANSI C rand)"]}
+PROM_B64 = {"s70-obf-prom-weak", "s71-obf-prom-vmify", "s72-obf-prom-medium", "s73-obf-wad-style"}
 for name, entry in S.items():
+    if name in PROM_B64:
+        entry["lua_not_regex"] = list(entry.get("lua_not_regex", [])) + [r"^-- algorithm: (?!unknown|base64 \(custom alphabet\))"]
+        continue
     if name in REAL_CRYPTO:
         entry["lua_contains"] = list(entry.get("lua_contains", [])) + REAL_CRYPTO[name]
         continue

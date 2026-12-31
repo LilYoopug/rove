@@ -367,6 +367,7 @@ pub(super) fn summary_spilled(id: &str, data_trace: bool) -> Option<Json> {
         }
         let stats = sp.state.lock().unwrap().stats.clone();
         let mut s = summary_of(run.builder.snapshot(), Some(&stats), run.builder.total_events());
+        s["insights"] = serde_json::to_value(run.builder.insights_now()).unwrap_or(Json::Null);
         if !data_trace {
             if let Some(o) = s.as_object_mut() {
                 o.remove("crypto");
@@ -425,6 +426,10 @@ pub(super) fn summary_of(log: &EnvLog, stats: Option<&Stats>, total: u64) -> Jso
     // Optional (envcrypto), as in the classic summary.
     if let Some(c) = log.crypto.as_deref() {
         out["crypto"] = super::crypto::summary(c);
+    }
+    // Optional (envmore): set on the finished log.
+    if let Some(i) = log.insights.as_deref() {
+        out["insights"] = serde_json::to_value(i).unwrap_or(Json::Null);
     }
     out
 }

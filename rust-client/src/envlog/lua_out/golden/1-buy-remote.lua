@@ -18,7 +18,7 @@ task.spawn(function() -- L42 thread 2
 	Buy:FireServer("Potion", 3) -- L44 remote
 end)
 local body = game:HttpGet("https://raw.githubusercontent.com/x/hub/main/loader.lua") -- L50 http
-local chunk1 = loadstring(body) -- L50 !! remote code; chunk 1: 11.2 KB sha256:ab12cd34ef56 from https://raw.githubusercontent.com/x/hub/main/loader.lua
+local chunk1 = loadstring(body) or function() end -- L50 !! remote code; chunk 1: 11.2 KB sha256:ab12cd34ef56 from https://raw.githubusercontent.com/x/hub/main/loader.lua
 chunk1() -- L50
 print("hub loaded") -- chunk 1 L3
 
