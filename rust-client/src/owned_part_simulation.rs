@@ -210,6 +210,8 @@ pub(crate) struct Step {
     /// Handed-over parts floating at the water surface: a real client keeps
     /// their assembly awake and sends them at every send (they never sleep).
     pub afloat: Vec<u64>,
+    /// Handed-over parts partly or wholly in the received water (experiments).
+    pub wet: Vec<u64>,
     /// Handed-over parts this client simulates, at their simulated pose: the
     /// client's own scripts read that pose, as on a real client.
     pub granted: Vec<PartFrame>,
@@ -473,11 +475,16 @@ impl Simulation {
         output
     }
     /// Whether a body floats at the received water's surface (partly wet).
+    #[allow(dead_code)]
     fn afloat(&self, frame: &PartFrame, size: [f64; 3], shape: Option<i64>) -> bool {
-        let Some(grid) = self.water_grid() else { return false };
-        let wet = crate::rust_host::geometry::terrain_voxels::water::received_with_budget(
-            grid, shape.unwrap_or(1) as u8, frame.position, &frame.rotation, size, 4096, None);
-        wet.fraction > 0. && wet.fraction < 1.
+        let fraction = self.wet_fraction(frame, size, shape);
+        fraction > 0. && fraction < 1.
+    }
+    /// The share of a body in the received water.
+    fn wet_fraction(&self, frame: &PartFrame, size: [f64; 3], shape: Option<i64>) -> f64 {
+        let Some(grid) = self.water_grid() else { return 0. };
+        crate::rust_host::geometry::terrain_voxels::water::received_with_budget(
+            grid, shape.unwrap_or(1) as u8, frame.position, &frame.rotation, size, 4096, None).fraction
     }
     pub(super) fn water_grid(&self) -> Option<&Arc<crate::save_game::terrain::Liquid>> {
         self.scene.water.as_ref().filter(|grid| !grid.empty())
@@ -707,6 +714,13 @@ impl Simulation {
                 continue;
             }
 
+            // Only parts in the own character's tools (a cast bobber): a
+            // loose brick the server hands over (Crossroads) stays where the
+            // server puts it, as before this client simulated granted parts.
+            if !owner.inside_character(view, parents, &id) {
+                *self.grant_rejected.entry("outside_own_character").or_default() += u64::from(fresh);
+                continue;
+            }
             let (Some(created), Some(cframe), Some(received_owner)) = (
                 node.created_sequence(),
                 scene::received_cframe(view, &id),
@@ -1236,8 +1250,12 @@ impl Simulation {
                         self.grant_failures.remove(&id);
                         if !authored.contains(&id) {
                             output.granted.push(body.frame.clone());
-                            if self.afloat(&body.frame, size, loads.primitive) {
+                            let fraction = self.wet_fraction(&body.frame, size, loads.primitive);
+                            if fraction > 0. && fraction < 1. {
                                 output.afloat.push(body.frame.id);
+                            }
+                            if fraction > 0. {
+                                output.wet.push(body.frame.id);
                             }
                         }
                     }
@@ -7173,7 +7191,11 @@ mod scene_cache_tests {
     fn a_part_given_to_this_client_is_sent_with_its_received_pose_for_a_moment() {
         let nodes = json!([
             {"id":"1:1","class_name":"Workspace","received_creation_complete":true,"properties":{"Gravity":196.2}},
-            {"id":"1:7","class_name":"Part","parent":"1:1","received_creation_complete":true,
+            {"id":"1:2","class_name":"Players","properties":{}},
+            {"id":"1:3","class_name":"Player","parent":"1:2","properties":{"Character":{"$ref":"1:10"}}},
+            {"id":"1:10","class_name":"Model","parent":"1:1","properties":{}},
+            {"id":"1:11","class_name":"Tool","parent":"1:10","properties":{}},
+            {"id":"1:7","class_name":"Part","parent":"1:11","received_creation_complete":true,
              "properties":{"NetworkOwnerV3":9,"Anchored":false,"Size":{"$vector3":[4,1.2,2]},
                 "CFrame":{"$cframe":{"position":[0,-255,252],"rotation":[1,0,0,0,1,0,0,0,1]}}}},
             {"id":"1:8","class_name":"Part","parent":"1:1","received_creation_complete":true,
@@ -7206,10 +7228,18 @@ mod scene_cache_tests {
     /// and gives this client. Real 0.751 (29 Dec 2026): from 6 studs above
     /// Terrain water at -5.5 studs/s it sat at the water line within 0.53 s
     /// and floated there.
+    /// Index of the launched part in `launched_part`'s nodes.
+    const LAUNCHED: usize = 5;
+    /// The part sits in a Tool of this player's character: only those are
+    /// simulated for the server (wake_granted rejects anything else).
     fn launched_part(position: [f64; 3], velocity: [f64; 3]) -> Value {
         json!([
             {"id":"1:1","class_name":"Workspace","received_creation_complete":true,"properties":{"Gravity":196.2}},
-            {"id":"1:7","class_name":"Part","parent":"1:1","received_creation_complete":true,
+            {"id":"1:2","class_name":"Players","properties":{}},
+            {"id":"1:3","class_name":"Player","parent":"1:2","properties":{"Character":{"$ref":"1:10"}}},
+            {"id":"1:10","class_name":"Model","parent":"1:1","properties":{}},
+            {"id":"1:11","class_name":"Tool","parent":"1:10","properties":{}},
+            {"id":"1:7","class_name":"Part","parent":"1:11","received_creation_complete":true,
              "properties":{"NetworkOwnerV3":9,"Anchored":false,"CanCollide":false,"Size":{"$vector3":[1,1,1]},
                 "Mass":0.16,"AssemblyLinearVelocity":{"$vector3":velocity},
                 "AssemblyAngularVelocity":{"$vector3":[0,0,0]},
@@ -7222,12 +7252,32 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn a_granted_part_outside_this_players_character_is_not_simulated() {
+        // Only parts in the player's own character (Fisch's bobber in the rod
+        // Tool) are simulated for the server; a brick given to this client
+        // elsewhere (Crossroads) is left to the server.
+        let parents = HashMap::from([("Part".into(), "BasePart".into())]);
+        let mut nodes = launched_part([0., 50., 0.], [0., -1., 0.]);
+        nodes[LAUNCHED]["parent"] = json!("1:1");
+        let store = created(nodes.clone());
+        let view = store.view();
+        let mut sim = Simulation::default();
+        let mut owner = OwnedPartPoses::default();
+        sim.observe_scene_actions(&creations(&nodes));
+        for i in 0..30 {
+            let step = sim.advance(&mut owner, &view, &parents, 9, true, i as f64 / 60.);
+            assert!(step.parts.is_empty() && step.granted.is_empty(), "{i}: {:?}", step.parts);
+        }
+        assert_eq!(sim.grant_rejected.get("outside_own_character"), Some(&1), "{:?}", sim.grant_rejected);
+    }
+
+    #[test]
     fn parts_streaming_in_with_another_owner_are_not_rechecked_every_tick() {
         // Fisch, 29 Dec 2026: 59k parts streamed in within minutes, and each
         // one the server owned was rechecked every tick for two seconds.
         let parents = HashMap::from([("Part".into(), "BasePart".into())]);
         let mut nodes = launched_part([0., 50., 0.], [0., -1., 0.]);
-        nodes[1]["properties"]["NetworkOwnerV3"] = json!(2);
+        nodes[LAUNCHED]["properties"]["NetworkOwnerV3"] = json!(2);
         let store = created(nodes.clone());
         for (scope, retried) in [(9, 0), (u64::MAX, 1)] {
             let mut sim = Simulation::default();
@@ -7296,9 +7346,9 @@ mod scene_cache_tests {
         // Long asleep, then the server launches it.
         sim.advance(&mut owner, &store.view(), &parents, 9, true, 1.);
         assert!(sim.waking.is_empty());
-        let launch = vec![json!({"kind":"set","sequence":3,"id":"1:7",
+        let launch = vec![json!({"kind":"set","sequence":13,"id":"1:7",
             "fields":{"AssemblyLinearVelocity":{"$vector3":[10,0,0]}}})];
-        store.apply_delta(&json!({"version":1,"delta":true,"sequence":3,"actions":launch})).unwrap();
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":13,"actions":launch})).unwrap();
         sim.observe_scene_actions(&launch);
         sim.advance(&mut owner, &store.view(), &parents, 9, true, 2.);
         assert!(sim.granted.contains("1:7"), "{:?}", sim.grant_rejected);
@@ -7309,18 +7359,18 @@ mod scene_cache_tests {
         let p = &step.parts[0];
         assert!((p.position[0] - 5.).abs() < 0.1 && p.position[1] < 30., "{p:?}");
         // The server teleports it: simulation restarts from its write.
-        let teleport = vec![json!({"kind":"set","sequence":4,"id":"1:7","fields":{
+        let teleport = vec![json!({"kind":"set","sequence":14,"id":"1:7","fields":{
             "CFrame":{"$cframe":{"position":[100,50,0],"rotation":[1,0,0,0,1,0,0,0,1]}},
             "AssemblyLinearVelocity":{"$vector3":[0,0,0]}}})];
-        store.apply_delta(&json!({"version":1,"delta":true,"sequence":4,"actions":teleport})).unwrap();
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":14,"actions":teleport})).unwrap();
         sim.observe_scene_actions(&teleport);
         let step = sim.advance(&mut owner, &store.view(), &parents, 9, true, 2.5 + 1. / 60.);
         let p = &step.parts[0];
         assert!((p.position[0] - 100.).abs() < 1e-6 && p.position[1] > 49.9 && p.position[1] < 50., "{p:?}");
         assert_eq!(sim.granted_bodies_reseeded, 1);
         // A part another client owns is never launched here.
-        let other = vec![json!({"kind":"set","sequence":5,"id":"1:7","fields":{"NetworkOwnerV3":4}})];
-        store.apply_delta(&json!({"version":1,"delta":true,"sequence":5,"actions":other})).unwrap();
+        let other = vec![json!({"kind":"set","sequence":15,"id":"1:7","fields":{"NetworkOwnerV3":4}})];
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":15,"actions":other})).unwrap();
         sim.observe_scene_actions(&other);
         let step = sim.advance(&mut owner, &store.view(), &parents, 9, true, 3.);
         assert!(step.parts.is_empty() && sim.granted.is_empty() && sim.bodies.is_empty());
@@ -7340,7 +7390,7 @@ mod scene_cache_tests {
         for water in [true, false] {
             let mut nodes = launched_part([-4., 12., 4.], [0., -5.5, 0.]);
             if !water {
-                nodes[1]["properties"]["CanCollide"] = json!(true);
+                nodes[LAUNCHED]["properties"]["CanCollide"] = json!(true);
                 nodes.as_array_mut().unwrap().push(json!({"id":"1:30","class_name":"Part","parent":"1:1",
                     "received_creation_complete":true,"properties":{"Anchored":true,"CanCollide":true,
                     "Size":{"$vector3":[64,1,64]},
@@ -7469,9 +7519,9 @@ mod scene_cache_tests {
         sim.advance(&mut owner, &store.view(), &parents, 9, true, 0.);
         assert!(sim.granted.contains("1:7"));
         for i in 1..=8u64 {
-            let write = vec![json!({"kind":"set","sequence":2 + i,"id":"1:7","fields":{
+            let write = vec![json!({"kind":"set","sequence":12 + i,"id":"1:7","fields":{
                 "CFrame":{"$cframe":{"position":[0,50,i],"rotation":[1,0,0,0,1,0,0,0,1]}}}})];
-            store.apply_delta(&json!({"version":1,"delta":true,"sequence":2 + i,"actions":write})).unwrap();
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":12 + i,"actions":write})).unwrap();
             sim.observe_scene_actions(&write);
             sim.advance(&mut owner, &store.view(), &parents, 9, true, i as f64 / 60.);
         }

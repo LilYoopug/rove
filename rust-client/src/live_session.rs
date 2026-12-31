@@ -1159,6 +1159,20 @@ struct ReceivedWorld {
     /// simulates inside the character (character_co_send).
     owned_parts_co_sent: Option<u64>,
     owned_parts_co_sends: u64,
+    /// Character frames not sent on channel 6 while the root was co-sent
+    /// (ROVE_EXP_NO_CH6).
+    character_frames_withheld: u64,
+    /// ROVE_EXP_CHAR_ISR: the character's id-161 cadence and sleep, whether
+    /// this tick's frame went out that way (then not on channel 6), and how
+    /// many root records it queued.
+    character_isr_rate: crate::send_sleep::SendRate,
+    character_isr_sleep: crate::send_sleep::SendSleep,
+    character_isr_took_frame: bool,
+    character_isr_records: u64,
+    /// ROVE_EXP_FLOAT_RESIDUAL: floating records written so far.
+    float_residual_records: u64,
+    /// ROVE_EXP_WATER=stop: floating parts whose first floating record went out.
+    water_stopped: std::collections::HashSet<u64>,
     ready_physics_contacts: Vec<Vec<u8>>,
     /// Own-character contact packets, sent after the physics frame of their tick.
     ready_character_contacts: Vec<Vec<u8>>,
@@ -1317,6 +1331,13 @@ impl ReceivedWorld {
             owned_parts_written: std::collections::HashSet::new(),
             owned_parts_co_sent: None,
             owned_parts_co_sends: 0,
+            character_frames_withheld: 0,
+            character_isr_rate: Default::default(),
+            character_isr_sleep: Default::default(),
+            character_isr_took_frame: false,
+            character_isr_records: 0,
+            float_residual_records: 0,
+            water_stopped: Default::default(),
             ready_physics_contacts: Vec::new(),
             ready_character_contacts: Vec::new(),
             character_contacts_dropped: 0,
@@ -2237,6 +2258,8 @@ impl ReceivedWorld {
         // 0.751, Fisch 30 Dec 2026: a bobber in the water went out ~13 times
         // a second until it was removed): it is due at every send.
         self.owned_parts_written.extend(simulated.afloat.iter().copied());
+        let afloat_now: Vec<u64> = simulated.afloat.clone();
+        let wet_now: Vec<u64> = simulated.wet.clone();
         // The client's own scripts see the parts it simulates where it
         // simulates them (on a real client the per-frame Lua samples of a
         // cast bobber equal the poses it sends), not at their received pose.
@@ -2305,8 +2328,55 @@ impl ReceivedWorld {
         self.owned_parts_co_sends += u64::from(co_send.is_some());
         // The real client writes the root first, then the part (n=2 packets in
         // the Fisch capture: the character root, then the bobber).
+        let moving_root = crate::isr_sender::exp_root_moving();
+        let co_send = co_send.map(|mut root| {
+            if moving_root {
+                root.linear = crate::isr_sender::standing_root_linear(root.linear);
+            }
+            root.position[1] += crate::isr_sender::exp_root_dy();
+            root
+        });
+        let root_id = co_send.as_ref().map(|root| root.id);
         for part in co_send.into_iter().chain(parts) {
-            match crate::isr_sender::record(schema, &view, &part, send_adaptive) {
+            let water_exp = crate::isr_sender::exp_water().filter(|_| wet_now.contains(&part.id) && Some(part.id) != root_id);
+            if water_exp == Some(crate::isr_sender::WaterExp::Stop) {
+                if !self.water_stopped.insert(part.id) {
+                    // Its first floating record went out already.
+                    continue;
+                }
+            }
+            let part = match water_exp {
+                Some(crate::isr_sender::WaterExp::PinYz(y, z)) => {
+                    let mut part = part.clone();
+                    part.position[1] = y;
+                    part.position[2] = z;
+                    part.linear = [0.0; 3];
+                    part.angular = [0.0; 3];
+                    part
+                }
+                Some(crate::isr_sender::WaterExp::Pin(y)) => {
+                    let mut part = part.clone();
+                    part.position[1] = y;
+                    part.linear = [0.0; 3];
+                    part.angular = [0.0; 3];
+                    part
+                }
+                _ => part,
+            };
+            let floating = ((crate::isr_sender::exp_float_residual() && afloat_now.contains(&part.id))
+                || matches!(water_exp, Some(crate::isr_sender::WaterExp::Pin(_) | crate::isr_sender::WaterExp::PinYz(..))))
+                && Some(part.id) != root_id;
+            let record = if moving_root && Some(part.id) == root_id {
+                crate::isr_sender::root_record(schema, &view, &part, send_adaptive)
+            } else if floating {
+                let mut part = part.clone();
+                part.linear = crate::isr_sender::float_residual_linear(part.linear, self.float_residual_records);
+                self.float_residual_records += 1;
+                crate::isr_sender::root_record(schema, &view, &part, send_adaptive)
+            } else {
+                crate::isr_sender::record(schema, &view, &part, send_adaptive)
+            };
+            match record {
                 Ok(record) => {
                     if queue_owned_pose(&mut self.ready_owned_parts, (part.id, record, self.owned_part_clock.step)) {
                         self.owned_part_poses_superseded += 1;
@@ -2397,6 +2467,38 @@ impl ReceivedWorld {
             .entry("character_prediction")
             .or_default()
             .observe(stage);
+        self.character_isr_took_frame = false;
+        if crate::isr_sender::exp_character_isr() && local_owner != u64::MAX && !self.prediction.server_authority() {
+            if let (Some(f), Some(format)) = (frame.as_ref().filter(|f| f.fixed_steps > 0 || f.pivoted), pv_format) {
+                // The frame goes this way only (never also on channel 6).
+                self.character_isr_took_frame = true;
+                // While a coupled part is out its packets carry the root.
+                if self.owned_parts_co_sent.is_none() && self.character_isr_rate.ready(now) {
+                    let pose = crate::send_sleep::Pose { position: f.position, rotation: f.rotation, linear: f.velocity, angular: [0.; 3] };
+                    if self.character_isr_sleep.due(pose, f.pivoted || f.passed_state.is_some()) {
+                        let root = crate::owned_part_poses::PartFrame {
+                            id: f.binding.root_part_id,
+                            position: f.position,
+                            rotation: f.rotation,
+                            linear: crate::isr_sender::standing_root_linear(f.velocity),
+                            angular: [0.; 3],
+                        };
+                        let adaptive = format == rove_client_core::instance_state::PvSendFormat::Adaptive;
+                        match crate::isr_sender::root_record(schema, &view, &root, adaptive) {
+                            Ok(record) => {
+                                if self.ready_owned_parts_format != pv_format {
+                                    self.ready_owned_parts.clear();
+                                    self.ready_owned_parts_format = pv_format;
+                                }
+                                queue_owned_pose(&mut self.ready_owned_parts, (root.id, record, self.owned_part_clock.step));
+                                self.character_isr_records += 1;
+                            }
+                            Err(reason) => self.owned_parts.reject(reason),
+                        }
+                    }
+                }
+            }
+        }
         let stage = Instant::now();
         self.prepare_character_contacts(&view, &player, local_owner, frame.is_some());
         self.stage_timings
@@ -2735,7 +2837,12 @@ impl ReceivedWorld {
                     // Engine-raised updates (animation tracks) whose Instance left
                     // the world before the flush are dropped, as the engine would.
                     let payload = match encoded {
-                        Err(_) if event["best_effort"] == true => continue,
+                        Err(e) if event["best_effort"] == true => {
+                            if crate::isr_sender::anim_send_diag() {
+                                eprintln!("REFLECT-DROP {} {:?} {}", signal.name, e, event["arguments"].to_string().chars().take(200).collect::<String>());
+                            }
+                            continue
+                        }
                         other => other.map_err(|_| "remote-signal-encode-failed")?,
                     };
                     let summary = log.then(|| {
@@ -3376,6 +3483,9 @@ impl ReceivedWorld {
         report["owned_part_physics"]["poses_superseded"] = json!(self.owned_part_poses_superseded);
         report["owned_part_physics"]["vm_pose_mirrors"] = json!(self.owned_pose_mirrors);
         report["owned_part_physics"]["character_co_sends"] = json!(self.owned_parts_co_sends);
+        report["owned_part_physics"]["character_frames_withheld"] = json!(self.character_frames_withheld);
+        report["owned_part_physics"]["character_isr_records"] = json!(self.character_isr_records);
+        report["owned_part_physics"]["float_residual_records"] = json!(self.float_residual_records);
         report["owned_part_physics"]["contacts_dropped"] = json!(self.physics_contacts_dropped);
         // The own root as received: which part, its owner and pose fields.
         if let (Ok(Some(player)), Some(view)) = (self.local_player(), self.core.world_view()) {
@@ -4749,7 +4859,15 @@ fn worker(
                     }
                     output.coalesced += u64::from(output.latest.is_some());
                     output.produced += 1;
-                    output.latest = Some((frame, Instant::now()));
+                    if world.character_isr_took_frame
+                        || (world.owned_parts_co_sent.is_some() && crate::isr_sender::exp_no_ch6_while_co_sending())
+                    {
+                        // The root goes out in the owned-part stream instead.
+                        world.character_frames_withheld += 1;
+                        output.latest = None;
+                    } else {
+                        output.latest = Some((frame, Instant::now()));
+                    }
                 } else {
                     output.latest = None;
                 }

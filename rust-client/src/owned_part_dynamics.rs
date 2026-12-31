@@ -78,6 +78,12 @@ fn mean_rotated(v:[f64;3], spin:[f64;3], time:f64, h:f64) -> [f64;3] {
     })
 }
 
+fn owned_water_drag_scale() -> f64 {
+    static CELL: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *CELL.get_or_init(|| std::env::var("ROVE_EXP_DRAG").ok().and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0. && *v < 100.).unwrap_or(1.))
+}
+
 impl Loads {
     pub(crate) fn water_step(&self, grid:&crate::save_game::terrain::Liquid,
         p:&mut PartFrame,size:[f64;3],gravity:f64,h:f64,shared_vertical:bool) -> bool {
@@ -121,7 +127,10 @@ impl Loads {
                 p.angular=damp_wet_spin(w,load.map(|v|v*displaced),displaced,h,spin);
             }
         }
-        (p.linear,p.angular)=wet_point_drag(velocity,p.angular,arm,self.mass,ratio,h,stiffness,spin);
+        // Experiment (fisch3): ROVE_EXP_DRAG scales the drag of parts this client
+        // simulates for the server (round 3: 3.5 reproduces the real Fisch entry).
+        let drag_ratio=ratio*owned_water_drag_scale();
+        (p.linear,p.angular)=wet_point_drag(velocity,p.angular,arm,self.mass,drag_ratio,h,stiffness,spin);
         p.linear[1]+=gravity*h;
         if shared_vertical {p.linear[1]+=advance;}
         let lift=gravity*displaced;

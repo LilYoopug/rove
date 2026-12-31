@@ -200,9 +200,27 @@ fn content_id(ctx: &WorldRef, t: &TrackState) -> String {
 
 /// Queue the update for the server when `t` is a script-played track on the
 /// local character's Animator in a live, non-server-authoritative game.
+fn diag(reason: &str, detail: &str) {
+    // fisch3 A diagnostic: one stderr line per reason (ROVE_ANIM_SEND_DIAG=1).
+    use std::sync::Mutex;
+    static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("ROVE_ANIM_SEND_DIAG").is_some()) { return; }
+    let mut seen = SEEN.lock().unwrap();
+    if seen.len() < 64 && !seen.iter().any(|r| r == reason) {
+        seen.push(reason.to_owned());
+        eprintln!("ANIM-SEND {reason} {detail}");
+    }
+}
+
 pub(super) fn send(t: &TrackState, update: CombinedUpdate) -> mlua::Result<()> {
     let ctx = &t.world;
-    if t.id.starts_with(REPLICATED_TRACK_PREFIX) || !signature_matches(ctx) {
+    if t.id.starts_with(REPLICATED_TRACK_PREFIX) {
+        return Ok(());
+    }
+    if !signature_matches(ctx) {
+        let sig = ctx.borrow().snapshot.event_signature("Animator", EVENT);
+        diag("signature_mismatch", &format!("{sig:?}"));
         return Ok(());
     }
     // A track a script set to an infinite speed has no value the event's
@@ -210,10 +228,16 @@ pub(super) fn send(t: &TrackState, update: CombinedUpdate) -> mlua::Result<()> {
     if ![update.fade, update.weight, update.speed, update.time_position].iter().all(|n| n.is_finite()) {
         return Ok(());
     }
-    if !animator_is_local_character(ctx, &t.animator) || server_authority(ctx) {
+    if !animator_is_local_character(ctx, &t.animator) {
+        diag("not_local_character", &t.animator);
+        return Ok(());
+    }
+    if server_authority(ctx) {
+        diag("server_authority", "");
         return Ok(());
     }
     let content = content_id(ctx, t);
+    diag(&format!("sent {} {}", content, update.flags), &format!("animator={} {:?}", t.animator, update.arguments(&content)));
     if content.is_empty() || content.len() > 1024 {
         return Ok(());
     }
@@ -334,6 +358,7 @@ pub(super) fn receive(lua: &Lua, ctx: &WorldRef, animator: &str, args: &[Json]) 
         crate::net_inspector::note_ignored(1);
         return Ok(());
     }
+    diag(&format!("recv {}", args.first().map(|a| a.to_string()).unwrap_or_default()), &format!("{animator} {}", Json::Array(args.to_vec())));
     let Some((content, u)) = parse(args) else { return Ok(()) };
     if content.is_empty() || content.len() > 1024 || animator_is_local_character(ctx, animator) {
         return Ok(());

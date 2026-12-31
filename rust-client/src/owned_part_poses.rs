@@ -429,6 +429,23 @@ impl OwnedPartPoses {
         frames
     }
 
+    /// Whether `id` sits inside a player's character model below its own
+    /// parts (a Tool's part, such as a cast fishing bobber). A client is only
+    /// handed such a part inside its own character.
+    pub(crate) fn inside_character(&self, view: &WorldView, parents: &HashMap<String, String>, id: &str) -> bool {
+        self.ensure_topology(view, parents);
+        let topology = self.topology.borrow();
+        let mut cursor = view.parent(id);
+        for _ in 0..256 {
+            let Some(at) = cursor else { return false };
+            if topology.characters.contains(at) {
+                return true;
+            }
+            cursor = view.parent(at);
+        }
+        false
+    }
+
     fn frame(
         &self,
         view: &WorldView,

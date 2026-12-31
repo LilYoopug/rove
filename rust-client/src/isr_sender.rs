@@ -44,6 +44,22 @@ pub(crate) fn record_into(
     frame: &PartFrame,
     adaptive: bool,
 ) -> Result<(), &'static str> {
+    record_into_with(output, schema, view, frame, adaptive, false)
+}
+
+/// `simulated_root`: the frame is a character root this client simulates. A
+/// real client's simulated root is never exactly the identity rotation (the
+/// Humanoid's balance leaves f32 noise), so it always takes the lattice
+/// rotation mode (2, five bytes, all zero when upright); Rove's predicted
+/// root is exact, and choose_rot_mode would pick mode 0.
+pub(crate) fn record_into_with(
+    output: &mut Vec<u8>,
+    schema: &Schema,
+    view: &WorldView,
+    frame: &PartFrame,
+    adaptive: bool,
+    simulated_root: bool,
+) -> Result<(), &'static str> {
     output.clear();
     let guid = StackGuid::new(frame.id);
     let id = guid.as_str();
@@ -101,7 +117,10 @@ pub(crate) fn record_into(
         // vectors (applied in write_adaptive_pv). The GameNetPVHeader* cutoffs
         // (1e-6, 1e-2, never angular) belong to the LOD writer's header
         // (`sub_105162FB8`), not to this format.
-        let rot_mode = rove_client_core::instance_state::choose_rot_mode(matrix);
+        let mut rot_mode = rove_client_core::instance_state::choose_rot_mode(matrix);
+        if simulated_root && rot_mode == 0 {
+            rot_mode = 2;
+        }
         rove_client_core::instance_state::write_adaptive_pv(
             frame.position,
             frame.linear,
@@ -146,6 +165,118 @@ pub(crate) fn record(schema: &Schema, view: &WorldView, frame: &PartFrame, adapt
     let mut output = Vec::new();
     record_into(&mut output, schema, view, frame, adaptive)?;
     Ok(output)
+}
+
+pub(crate) fn root_record(schema: &Schema, view: &WorldView, frame: &PartFrame, adaptive: bool) -> Result<Vec<u8>, &'static str> {
+    let mut output = Vec::new();
+    record_into_with(&mut output, schema, view, frame, adaptive, true)?;
+    Ok(output)
+}
+
+fn env_flag(name: &str, cell: &'static OnceLock<bool>) -> bool {
+    *cell.get_or_init(|| std::env::var_os(name).is_some_and(|v| v != "0"))
+}
+
+/// Experiment (fisch3 suspect 1): the co-sent root goes out like the real
+/// client's standing root: lattice rotation mode and the Humanoid's residual
+/// (0, 2^-11, 0) linear velocity (header 0x50, 19 bytes), not a resting 0x60.
+pub(crate) fn exp_root_moving() -> bool {
+    static CELL: OnceLock<bool> = OnceLock::new();
+    env_flag("ROVE_EXP_ROOT_MOVING", &CELL)
+}
+
+/// Experiment (fisch3 suspect 2): no channel-6 character frames while the
+/// root goes out in the owned-part stream.
+pub(crate) fn exp_no_ch6_while_co_sending() -> bool {
+    static CELL: OnceLock<bool> = OnceLock::new();
+    env_flag("ROVE_EXP_NO_CH6", &CELL)
+}
+
+/// Experiment: every own-character frame goes out as an id-161 root record
+/// (at the owned-part cadence, sleeping like any assembly), never on channel 6.
+/// The real Fisch client (c4) sends its character only this way, walking and
+/// teleporting included.
+pub(crate) fn exp_character_isr() -> bool {
+    static CELL: OnceLock<bool> = OnceLock::new();
+    env_flag("ROVE_EXP_CHAR_ISR", &CELL)
+}
+
+/// Experiment: a floating part this client simulates goes out like the real
+/// floating bobber: lattice rotation mode and a residual vertical velocity
+/// (+-0.001..0.003, about one record in seven exactly still: header 0x70).
+pub(crate) fn exp_float_residual() -> bool {
+    static CELL: OnceLock<bool> = OnceLock::new();
+    env_flag("ROVE_EXP_FLOAT_RESIDUAL", &CELL)
+}
+
+/// The residual vertical velocity of the n-th record of a floating part whose
+/// simulated velocity is below the zero cutoff, in 2^-11 units like the real
+/// bobber's (c4: -0.002 x7, 0 x5, 0.003 x4, 0.002 x3, 0.001 x3, -0.003 x3).
+pub(crate) fn float_residual_linear(linear: [f64; 3], n: u64) -> [f64; 3] {
+    const CYCLE: [i8; 7] = [4, 6, 2, -4, -6, -2, 0];
+    let cutoff = rove_client_core::instance_state::ADAPTIVE_PV_ZERO_CUTOFF;
+    if linear.iter().all(|v| v.abs() <= cutoff) {
+        [0.0, f64::from(CYCLE[(n % 7) as usize]) * 2.0 * cutoff, 0.0]
+    } else {
+        linear
+    }
+}
+
+/// Experiment: what a floating part's records carry. `stop`: nothing after its
+/// first floating record; a number: every floating record pinned at that height
+/// (with the residual velocity of exp_float_residual).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum WaterExp {
+    Stop,
+    Pin(f64),
+    PinYz(f64, f64),
+}
+
+/// Experiment (fisch3 A): shift the co-sent character root's Y by this much
+/// (ROVE_EXP_ROOT_DY), to send the real client's standing height.
+pub(crate) fn exp_root_dy() -> f64 {
+    static CELL: OnceLock<f64> = OnceLock::new();
+    *CELL.get_or_init(|| std::env::var("ROVE_EXP_ROOT_DY").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(0.))
+}
+
+/// Experiment (fisch3 A): add this to the Humanoid's standing leg height (ROVE_EXP_LEG_DY).
+pub(crate) fn exp_leg_dy() -> f64 {
+    static CELL: OnceLock<f64> = OnceLock::new();
+    *CELL.get_or_init(|| std::env::var("ROVE_EXP_LEG_DY").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite() && v.abs() < 1.).unwrap_or(0.))
+}
+
+/// Diagnostic (fisch3 A): ROVE_ANIM_SEND_DIAG=1 logs dropped engine-raised events.
+pub(crate) fn anim_send_diag() -> bool {
+    static CELL: OnceLock<bool> = OnceLock::new();
+    *CELL.get_or_init(|| std::env::var_os("ROVE_ANIM_SEND_DIAG").is_some())
+}
+
+pub(crate) fn exp_water() -> Option<WaterExp> {
+    static CELL: OnceLock<Option<WaterExp>> = OnceLock::new();
+    *CELL.get_or_init(|| {
+        let v = std::env::var("ROVE_EXP_WATER").ok()?;
+        let v = v.trim();
+        if v == "stop" {
+            Some(WaterExp::Stop)
+        } else if let Some((y, z)) = v.split_once(',') {
+            let (y, z) = (y.trim().parse::<f64>().ok()?, z.trim().parse::<f64>().ok()?);
+            Some(WaterExp::PinYz(y, z))
+        } else {
+            v.parse::<f64>().ok().filter(|y| y.is_finite()).map(WaterExp::Pin)
+        }
+    })
+}
+
+/// The real standing root's residual velocity: the smallest AdaptivePV value
+/// above the 2^-12 zero cutoff, upward (189 of 210 co-sent root records in
+/// the real Fisch capture c4).
+pub(crate) fn standing_root_linear(linear: [f64; 3]) -> [f64; 3] {
+    let cutoff = rove_client_core::instance_state::ADAPTIVE_PV_ZERO_CUTOFF;
+    if linear.iter().all(|v| v.abs() <= cutoff) {
+        [0.0, 2.0 * cutoff, 0.0]
+    } else {
+        linear
+    }
 }
 
 #[allow(dead_code)]

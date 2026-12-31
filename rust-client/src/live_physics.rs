@@ -900,6 +900,24 @@ impl LivePhysicsSimulator {
                 }
             }
         }
+        static FLOOR_DIAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *FLOOR_DIAG.get_or_init(|| std::env::var_os("ROVE_FLOOR_DIAG").is_some()) {
+            // fisch3 A diagnostic: what the Humanoid stands on, every ~2 s.
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static LAST: AtomicU64 = AtomicU64::new(0);
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            if now >= LAST.load(Ordering::Relaxed) + 2 {
+                LAST.store(now, Ordering::Relaxed);
+                match self.motion.floor.filter(|f| f.collider != u32::MAX && (f.collider as usize) < self.surfaces.len()) {
+                    Some(f) => {
+                        let c = self.surfaces.collider(f.collider);
+                        eprintln!("FLOOR-DIAG pos={:?} dims={:?} floor={:.4} n={:?} idx={} kind={:?} center={:?} half={:?} rot={:?}",
+                            self.motion.position, dims, f.height, f.normal, f.collider, c.kind, c.center, c.half, c.rotation);
+                    }
+                    None => eprintln!("FLOOR-DIAG pos={:?} dims={:?} floor=None", self.motion.position, dims),
+                }
+            }
+        }
         if let Some(floor) = self.motion.floor {
             // A motor may suppress transport, but running speed is still
             // relative to the floor. Record that contact for replay too.
@@ -2128,9 +2146,11 @@ fn resolve_snapshot_parts(
             }
         }
         if rig == Some(1) || r6_leg.is_some() {
-            half_size[1] += hip + r6_leg.unwrap_or(0.);
+            // fisch3 A experiment: ROVE_EXP_LEG_DY shifts the standing height.
+            let exp = crate::isr_sender::exp_leg_dy();
+            half_size[1] += hip + r6_leg.unwrap_or(0.) + exp;
             // The legs below the root don't collide; the Humanoid stands this far up.
-            leg_height = hip + r6_leg.unwrap_or(0.);
+            leg_height = hip + r6_leg.unwrap_or(0.) + exp;
         }
     }
     // A newer motion update supersedes the creation velocity. Never copy
@@ -3746,6 +3766,38 @@ fn record_material(materials: &mut Vec<u16>, index: usize, code: u16) {
     }
 }
 
+/// The level floor that stands in for terrain is placed 3.5 studs under a
+/// received root pose. A pose taken a little above the ground (Fisch's dock
+/// after a teleport: 0.6975 high) put it 0.195 studs above the real dock mesh,
+/// and the Humanoid stood on it instead (root 131.756, real client 131.562).
+/// Keep it just under a real collider top that lies within a stud below it,
+/// so it only catches a body where there is no real ground.
+fn lower_phantom_floor_under_real_ground(surfaces: &mut [Collider], phantom: usize, at: [f64; 3]) {
+    let Some(floor) = surfaces.get(phantom).copied() else { return };
+    let top = floor.center[1] + floor.half[1];
+    const REACH: f64 = 64.;
+    let origin = [at[0], at[1].max(top) + 1., at[2]];
+    let mut highest: Option<f64> = None;
+    for (j, s) in surfaces.iter().enumerate() {
+        if j == phantom { continue; }
+        let r = (s.half[0] * s.half[0] + s.half[1] * s.half[1] + s.half[2] * s.half[2]).sqrt();
+        if (s.center[0] - origin[0]).abs() > r || (s.center[2] - origin[2]).abs() > r { continue; }
+        if let Some(hit) = s.raycast(origin, [0., -1., 0.], REACH) {
+            if hit.1[1] > 0.5 {
+                let y = origin[1] - hit.0;
+                if highest.is_none_or(|h| y > h) { highest = Some(y); }
+            }
+        }
+    }
+    // Only a real top just under it (within a stud): a part far below (a cave,
+    // a basement) must not pull the floor down through hills it stands for.
+    let Some(ground) = highest.filter(|y| *y < top && top - *y < 1.) else { return };
+    let new_top = ground - 0.01;
+    if let Some(bounds) = Aabb::new([-16_384., new_top - 512., -16_384.], [16_384., new_top, 16_384.]).ok().and_then(Collider::from_aabb) {
+        surfaces[phantom] = bounds;
+    }
+}
+
 fn received_surfaces_near(
     view: &WorldView,
     parents: &HashMap<String, String>,
@@ -3775,6 +3827,9 @@ fn received_surfaces_near(
     let mut blocked = std::collections::HashSet::new();
     memo.terrain_ids.clear();
     let mut terrain_ranges = Vec::new();
+    // The level floor standing in for undecoded terrain (placed from a received
+    // root pose), if this build added one.
+    let mut phantom_floor: Option<usize> = None;
     let mut mesh_parts = Vec::new();
     let previous = std::mem::take(&mut memo.previous_world).upgrade();
     memo.floor_members.clear();
@@ -3973,6 +4028,7 @@ fn received_surfaces_near(
                     (None, _) => None,
                 };
                 if let Some(bounds) = bounds.and_then(Collider::from_aabb) {
+                    if size.is_none() { phantom_floor = Some(surfaces.len()); }
                     terrain_ranges.push((node.shared_id(),surfaces.len()..surfaces.len()+1));
                     surfaces.push(bounds);
                 }
@@ -4293,6 +4349,9 @@ fn received_surfaces_near(
         memo.mesh_outcomes.retain(|id, _| parts.contains_key(&**id));
     }
     memo.floor_centers.retain(|key, saved| saved.is_some() && memo.parts.contains_key(key));
+    if let (Some(i), Some(c)) = (phantom_floor, focus) {
+        lower_phantom_floor_under_real_ground(&mut surfaces, i, c);
+    }
     memo.counts[0] = surfaces.len();
     if materials.capacity() > materials.len().saturating_mul(4).max(64) {
         materials.shrink_to_fit();
@@ -14534,5 +14593,45 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(prediction.terrain_floor.as_ref().map(|(_, _, top, _)| *top), Some(6.5));
+    }
+}
+
+#[cfg(test)]
+mod phantom_floor_tests {
+    use super::*;
+
+    fn level(top: f64) -> Collider {
+        Collider::from_aabb(Aabb::new([-16_384., top - 512., -16_384.], [16_384., top, 16_384.]).unwrap()).unwrap()
+    }
+    fn deck(top: f64) -> Collider {
+        Collider::from_aabb(Aabb::new([-5., top - 43., -5.], [5., top, 5.]).unwrap()).unwrap()
+    }
+    fn top(c: &Collider) -> f64 { c.center[1] + c.half[1] }
+
+    #[test]
+    fn the_terrain_stand_in_floor_goes_under_a_real_deck_just_below_it() {
+        // Fisch's Moosewood dock (31 Dec 2026): the stand-in floor was put at
+        // 128.7595 from a received root pose, 0.195 over the dock mesh (128.5616),
+        // and the R6 stood on it at 131.756 (real client: 131.562).
+        let mut s = vec![level(128.7595), deck(128.5616)];
+        lower_phantom_floor_under_real_ground(&mut s, 0, [0., 131.7595, 0.]);
+        assert!((top(&s[0]) - 128.5516).abs() < 1e-6, "{:?}", s[0]);
+        assert!((top(&s[1]) - 128.5616).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_terrain_stand_in_floor_stays_over_far_lower_parts_and_where_nothing_is_below() {
+        // A basement 30 studs down must not pull the floor through the hill above it.
+        let mut s = vec![level(100.), deck(70.)];
+        lower_phantom_floor_under_real_ground(&mut s, 0, [0., 103., 0.]);
+        assert!((top(&s[0]) - 100.).abs() < 1e-9);
+        // Real ground above it is left alone too (the body stands on that).
+        let mut s = vec![level(100.), deck(100.5)];
+        lower_phantom_floor_under_real_ground(&mut s, 0, [0., 103.5, 0.]);
+        assert!((top(&s[0]) - 100.).abs() < 1e-9);
+        // Nothing under the character elsewhere on the map.
+        let mut s = vec![level(100.), deck(99.8)];
+        lower_phantom_floor_under_real_ground(&mut s, 0, [50., 103., 50.]);
+        assert!((top(&s[0]) - 100.).abs() < 1e-9);
     }
 }
