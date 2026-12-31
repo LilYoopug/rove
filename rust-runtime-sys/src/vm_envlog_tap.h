@@ -1374,6 +1374,10 @@ static inline bool tap_write_op(RoveEnvlog* E, lua_State* L, RoveThread* t, cons
     const TValue* target = base + LUAU_INSN_B(insn);
     if (!ttistable(target) || is_watched(E, target))
         return false;
+    // A table with a metatable may run a script __newindex: the full hook
+    // records that write (rec_setkey / mm_access), so the op is not claimed.
+    if (hvalue(target)->metatable)
+        return false;
     if (op == LOP_SETTABLE)
     {
         const TValue* key = base + LUAU_INSN_C(insn);
