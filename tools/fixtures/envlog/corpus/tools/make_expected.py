@@ -424,7 +424,7 @@ e("s67-owner-env-test", "surface", "metatables",
              r'^print\(proxy\.UnknownKey\) -- L58', r'^proxy\.TestKey = 123 -- L59', r'^proxy\("TestArgument"\) -- L60',
              r'^pcall\(function\(\)[^\n]*\n\terror\("Intentional test error"\)'],
   lua_not_regex=[r'^print\("__index:"', r'^print\("__newindex:"', r'^rawset\(', r'getgenv\(\)\.ENV_LOGGER_TEST'],
-  lua_not_contains=["(cycle)", "setmetatable(setmetatable(", "persistence", "script function __index, line 42 ]] end"])
+  lua_not_contains=["(cycle)", "setmetatable(setmetatable(", "persistence", "script function __index, line 42 ]] end"], replay_output=True)
 e("s68-ob-shapes", "hostile", "obfuscation",
   "The owner's OB_ test findings (30 Dec) in plain Luau: 400 pcalls of a wrapper that raises the caught error again as 'LPH:3: ...' fold into one loop with each error once, inside its pcall, its value counting; the hook's body holds what its helper printed; game.HttpGet(game, url) is game:HttpGet(url); the Folder made inside a pcall'd function and the Heartbeat connection disconnected in a callback shown before it are bound (R fields), never nil; the metatable is the real one.",
   flags=["hook", "http"], callees=["hookfunction", "DataModel:HttpGet"],
@@ -437,6 +437,17 @@ e("s68-ob-shapes", "hostile", "obfuscation",
              r'^local proxy = setmetatable\(\{\}, \{__index = '],
   lua_not_regex=[r'^error\(', r'^\t*error\("LPH:3:', r'^print\("OB_31'],
   lua_not_contains=["httpget(game", "(cycle)", "nil-parented Folder", "(nil --[[ connection", "setmetatable(setmetatable("])
+
+e("s69-metatable-replay", "surface", "metatables",
+  "Review of the env test fixes (31 Dec): a metamethod run 100 times with different keys (every read is a run of __index, none merged by the read dedupe or the 32-per-metatable cap; the reads stay at the top level as statements and fold into one loop; __index's runs that returned different values get a run counter so a replay runs one per call), 30 __newindex writes (one body, shown once), getfenv(2) inside a function (the .lua asks getfenv(): getfenv(2) at its top level is an error), setfenv on a function the script calls itself (called where it is set), a table filled by rawset in a loop (bound once, never re-dumped per call), a newcclosure's runs with their parameter. Replaying the .lua prints the same lines.",
+  flags=["env"], replay_output=True,
+  output_contains=["S69 start", "idx key100", "set n30 30", "hits 100", "fenv 1", "in g userdata", "store 12", "ncc 2", "chain hi true", "self true", "S69 end"],
+  lua_regex=[r'^for i = 1, 100 do local _ = proxy\["key" \.\. i\] end', r'^for i = 1, 30 do proxy\["n" \.\. i\] = i end',
+             r'^\tR\.runs_\d+ = \(R\.runs_\d+ or 0\) \+ 1', r'^\t\treturn 4$', r'^\t\treturn 6$',
+             r'^local tbl\w* = \{\}\nfor i = 1, 12 do rawset\(tbl\w*, i, i\) end', r'^local env = getfenv\(\) -- L\d+ getfenv\(2\) in the script',
+             r'\)\(\)$', r'^\tprint\("ncc", a\)'],
+  lua_not_regex=[r'^rawset\(\{', r'getfenv\(2\)\s*--', r'^\t+for i = \d+, \d+ do print\("idx"'],
+  lua_not_contains=["(cycle)"])
 
 doc = {
   "schema": 1,

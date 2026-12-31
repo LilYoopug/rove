@@ -84,6 +84,7 @@ pub struct Drain {
     pub reads_dropped: u64,
     pub overflow: u64,
     pub unpinned: u64,
+    pub mm_dropped: u64,
 }
 
 unsafe extern "C-unwind" {

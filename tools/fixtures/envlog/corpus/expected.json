@@ -2375,6 +2375,7 @@
     "persistence",
     "script function __index, line 42 ]] end"
    ],
+   "replay_output": true,
    "kind": "surface",
    "group": "metatables",
    "notes": "The owner's environment logger test (30 Dec), as pasted. getfenv() is the script's own env, not getgenv(): `local env = getfenv()` then env.X writes. setmetatable's arguments as they were at the call (no metatable folded around its first one, the real metatable as its second). Clearing a key the script set (env.X = nil) is no persistence. The metamethods show what ran inside them, with their parameters (print(\"__index:\", key); return \"TestValue\"), and their triggers stay at the top level: print(proxy.UnknownKey), proxy.TestKey = 123, proxy(\"TestArgument\"). The caught error sits inside its pcall."
@@ -2423,6 +2424,47 @@
    "kind": "hostile",
    "group": "obfuscation",
    "notes": "The owner's OB_ test findings (30 Dec) in plain Luau: 400 pcalls of a wrapper that raises the caught error again as 'LPH:3: ...' fold into one loop with each error once, inside its pcall, its value counting; the hook's body holds what its helper printed; game.HttpGet(game, url) is game:HttpGet(url); the Folder made inside a pcall'd function and the Heartbeat connection disconnected in a callback shown before it are bound (R fields), never nil; the metatable is the real one."
+  },
+  "s69-metatable-replay": {
+   "flags": [
+    "env"
+   ],
+   "replay_output": true,
+   "output_contains": [
+    "S69 start",
+    "idx key100",
+    "set n30 30",
+    "hits 100",
+    "fenv 1",
+    "in g userdata",
+    "store 12",
+    "ncc 2",
+    "chain hi true",
+    "self true",
+    "S69 end"
+   ],
+   "lua_regex": [
+    "^for i = 1, 100 do local _ = proxy\\[\"key\" \\.\\. i\\] end",
+    "^for i = 1, 30 do proxy\\[\"n\" \\.\\. i\\] = i end",
+    "^\\tR\\.runs_\\d+ = \\(R\\.runs_\\d+ or 0\\) \\+ 1",
+    "^\\t\\treturn 4$",
+    "^\\t\\treturn 6$",
+    "^local tbl\\w* = \\{\\}\\nfor i = 1, 12 do rawset\\(tbl\\w*, i, i\\) end",
+    "^local env = getfenv\\(\\) -- L\\d+ getfenv\\(2\\) in the script",
+    "\\)\\(\\)$",
+    "^\\tprint\\(\"ncc\", a\\)"
+   ],
+   "lua_not_regex": [
+    "^rawset\\(\\{",
+    "getfenv\\(2\\)\\s*--",
+    "^\\t+for i = \\d+, \\d+ do print\\(\"idx\""
+   ],
+   "lua_not_contains": [
+    "(cycle)"
+   ],
+   "kind": "surface",
+   "group": "metatables",
+   "notes": "Review of the env test fixes (31 Dec): a metamethod run 100 times with different keys (every read is a run of __index, none merged by the read dedupe or the 32-per-metatable cap; the reads stay at the top level as statements and fold into one loop; __index's runs that returned different values get a run counter so a replay runs one per call), 30 __newindex writes (one body, shown once), getfenv(2) inside a function (the .lua asks getfenv(): getfenv(2) at its top level is an error), setfenv on a function the script calls itself (called where it is set), a table filled by rawset in a loop (bound once, never re-dumped per call), a newcclosure's runs with their parameter. Replaying the .lua prints the same lines."
   }
  }
 }
