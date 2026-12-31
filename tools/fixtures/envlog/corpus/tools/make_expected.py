@@ -449,6 +449,15 @@ e("s69-metatable-replay", "surface", "metatables",
   lua_not_regex=[r'^rawset\(\{', r'getfenv\(2\)\s*--', r'^\t+for i = \d+, \d+ do print\("idx"'],
   lua_not_contains=["(cycle)"])
 
+e("s99-e1-owner-items", "surface", "kick",
+  "Owner items of 31 Dec (envteam E1): the reply body the script kicks with is shown as its text (a short body carries it; never an unset R.body_N or the size+sha256 placeholder), print(\"row\", i, i * 3 + 1) in a loop folds with each number written from the counter, and the Workspace service is `Workspace`, not `Workspace_2`. No R field is used where nothing set it.",
+  flags=["kick", "http"], callees=["DataModel:HttpGet", "Player:Kick"],
+  fake_http={"status": 200, "headers": {}, "body": "Auth Error: invalid key given (HWID mismatch)"},
+  output_contains=["S99 start Workspace", "S99 parsed false", "S99 end Workspace"],
+  lua_regex=[r'^local Workspace = game:GetService\("Workspace"\)', r'^for i = 1, 20 do print\("row", i, i \* 3 \+ 1\) end -- x20',
+             r':Kick\("Auth Error: invalid key given \(HWID mismatch\)"', r'^warn\("Auth Error", body\)'],
+  lua_not_contains=["Workspace_2", "R.body", "R.LocalPlayer", "R.HttpService"])
+
 doc = {
   "schema": 1,
   "about": "Env logger corpus expectations (C3). Keys: tools/corpus_driver.py ENTRY_KEYS. Lists are 'must include' unless *_absent/_not_; a callee/lua string with '|' / '||' accepts any alternative. Callee names: executor/builtin canonical name or alias as used; Roblox methods as 'Class:Method' or ':Method'.",

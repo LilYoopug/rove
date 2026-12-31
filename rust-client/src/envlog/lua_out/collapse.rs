@@ -815,22 +815,26 @@ fn is_literal(v: &Value) -> bool {
 }
 
 /// The statement for `Repeat { of, n }`, built from the rendered `of`.
-pub fn repeat_stmt(mut inner: Stmt, n: u64, line: i32, _first_seq: u64, of: &EventKind) -> Stmt {
+/// `varied`: the instances had different receivers or arguments (only the
+/// last is known), so it is never a loop of the last one.
+pub fn repeat_stmt(mut inner: Stmt, n: u64, line: i32, _first_seq: u64, of: &EventKind, varied: bool) -> Stmt {
     let at = if line > 0 { format!(", L{line}") } else { String::new() };
     if inner.code.is_empty() {
         inner.comment = format!("{} (x{n}{at})", inner.comment);
         return inner;
     }
-    let literal_call = match of {
-        EventKind::Call { args, .. } => args.iter().all(is_literal),
-        _ => false,
-    };
+    let literal_call = !varied
+        && match of {
+            EventKind::Call { args, .. } => args.iter().all(is_literal),
+            _ => false,
+        };
     if literal_call && inner.simple && inner.bodies.is_empty() {
         inner.code = format!("for _ = 1, {n} do {} end", inner.code);
         inner.comment = if inner.comment.is_empty() { format!("x{n}{at}") } else { format!("x{n}, {}", inner.comment) };
     } else {
         let what = match of {
             EventKind::NewIndex { .. } => "last value shown",
+            EventKind::Call { .. } if varied && matches!(of, EventKind::Call { self_: Some(_), .. }) => "objects or args varied; last shown",
             EventKind::Call { .. } => "args varied; last shown",
             _ => "last shown",
         };

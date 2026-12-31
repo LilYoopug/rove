@@ -2275,9 +2275,9 @@ impl<'a> Renderer<'a> {
                 );
                 Some(Stmt::comment_only(seq, self.finish_comment(e, vec![s])))
             }
-            EventKind::Repeat { site, of, n, first_seq, .. } => {
+            EventKind::Repeat { site, of, n, first_seq, varied, .. } => {
                 let inner = self.stmt_for(e, None, of, false)?;
-                Some(collapse::repeat_stmt(inner, *n, site.line, *first_seq, of))
+                Some(collapse::repeat_stmt(inner, *n, site.line, *first_seq, of, *varied))
             }
         }
     }

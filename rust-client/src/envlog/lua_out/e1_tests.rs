@@ -180,3 +180,18 @@ fn local_budget_goes_to_the_most_used_values() {
     assert!(t.contains("local Hot = "), "{}", &t[..t.len().min(4000)]);
     assert!(super::unset_r_fields(&t).is_empty());
 }
+
+/// E2 #19: a Repeat whose instances had different receivers is written
+/// once with "xN (objects or args varied; last shown)", never as a loop.
+#[test]
+fn varied_repeat_is_not_a_loop_of_the_last_call() {
+    let mut b = B::new("rep.lua");
+    let ws = svc("Workspace");
+    let p = child(&ws, "iref:p3000", "P3000", "Part", SegVia::Index);
+    b.ev(1, 4, EventKind::Repeat { site: Site { chunk: 0, line: 4, pc: 3 }, of: Box::new(call(method("Part", "Destroy"), Some(p.clone()), vec![], None)), n: 2744, first_seq: 1, last_seq: 9, first: None, varied: true });
+    b.ev(1, 5, EventKind::Repeat { site: Site { chunk: 0, line: 5, pc: 3 }, of: Box::new(call(method("Part", "Destroy"), Some(p), vec![], None)), n: 3, first_seq: 1, last_seq: 9, first: None, varied: false });
+    let t = render_ok(&b.log).text;
+    assert!(t.contains("x2744 (objects or args varied; last shown)"), "{t}");
+    assert!(!t.contains("for _ = 1, 2744"), "{t}");
+    assert!(t.contains("for _ = 1, 3 do "), "{t}");
+}

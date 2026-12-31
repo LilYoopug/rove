@@ -419,6 +419,7 @@ pub fn example_spam_cut() -> EnvLog {
         first_seq: 1,
         last_seq: 5000,
         first: None,
+        varied: false,
     })
     .flags = vec![Flag::RemoteSpam, Flag::Remote];
     let line = Value::Userdata { vid: 80, ty: "Line".into() };
@@ -430,6 +431,7 @@ pub fn example_spam_cut() -> EnvLog {
         first_seq: 3,
         last_seq: 99_000,
         first: None,
+        varied: false,
     });
     for k in 0..3 {
         b.ev(1, 9, call(builtin("print"), None, vec![s("tick")], None));
@@ -777,9 +779,9 @@ fn r9_repeat_and_sentinels() {
     let mut b = B::new("repeat.lua");
     let rs = svc("ReplicatedStorage");
     let r = child(&rs, "iref:r", "R", "RemoteEvent", SegVia::Index);
-    b.ev(1, 2, EventKind::Repeat { site: Site { chunk: 0, line: 2, pc: 1 }, of: Box::new(call(method("RemoteEvent", "FireServer"), Some(r.clone()), vec![n(1.0)], None)), n: 37, first_seq: 1, last_seq: 40, first: None });
-    b.ev(1, 3, EventKind::Repeat { site: Site { chunk: 0, line: 3, pc: 1 }, of: Box::new(call(method("RemoteEvent", "FireServer"), Some(r.clone()), vec![table(3, vec![], vec![])], None)), n: 12, first_seq: 1, last_seq: 40, first: None });
-    b.ev(1, 4, EventKind::Repeat { site: Site { chunk: 0, line: 4, pc: 1 }, of: Box::new(EventKind::GlobalRead { name: "myFlag".into(), value: Value::Nil }), n: 9, first_seq: 1, last_seq: 40, first: None });
+    b.ev(1, 2, EventKind::Repeat { site: Site { chunk: 0, line: 2, pc: 1 }, of: Box::new(call(method("RemoteEvent", "FireServer"), Some(r.clone()), vec![n(1.0)], None)), n: 37, first_seq: 1, last_seq: 40, first: None, varied: false });
+    b.ev(1, 3, EventKind::Repeat { site: Site { chunk: 0, line: 3, pc: 1 }, of: Box::new(call(method("RemoteEvent", "FireServer"), Some(r.clone()), vec![table(3, vec![], vec![])], None)), n: 12, first_seq: 1, last_seq: 40, first: None, varied: false });
+    b.ev(1, 4, EventKind::Repeat { site: Site { chunk: 0, line: 4, pc: 1 }, of: Box::new(EventKind::GlobalRead { name: "myFlag".into(), value: Value::Nil }), n: 9, first_seq: 1, last_seq: 40, first: None, varied: false });
     b.ev(1, 5, call(builtin("print"), None, vec![Value::Budget, Value::Unpinned { ty: "table".into() }, Value::Code { size: 2048, sha256: "aa".into(), origin: CodeOrigin::Built }, Value::Body { size: 5, sha256: "bb".into(), url: None, text: None }], None));
     let out = render_ok(&b.log);
     let t = &out.text;
@@ -930,7 +932,7 @@ fn rkind(r: &mut Rng, tids: u32, depth: u32) -> EventKind {
             1 => EventKind::ThreadEnd { result: ThreadResult::Errored { message: rstr(r) } },
             _ => EventKind::HookRun { hook: 1, method: Some(rstr(r)), from_game: 1, from_script: 2, passed_through: 3 },
         },
-        _ if depth < 2 => EventKind::Repeat { site: Site { chunk: 0, line: 1, pc: 1 }, of: Box::new(rkind(r, tids, depth + 1)), n: r.below(100) + 2, first_seq: 1, last_seq: 9, first: None },
+        _ if depth < 2 => EventKind::Repeat { site: Site { chunk: 0, line: 1, pc: 1 }, of: Box::new(rkind(r, tids, depth + 1)), n: r.below(100) + 2, first_seq: 1, last_seq: 9, first: None, varied: false },
         _ => EventKind::Yield { values: vec![] },
     }
 }
@@ -1160,7 +1162,7 @@ fn counted_loop_over_the_site_budget_is_one_loop() {
     for i in 1..=256 {
         b.ev(1, 2, set_attr(&part, i as f64));
     }
-    b.ev(1, 2, EventKind::Repeat { site: Site { chunk: 0, line: 2, pc: 1 }, of: Box::new(set_attr(&part, 300.0)), n: 44, first_seq: 0, last_seq: 0, first: Some(Box::new(set_attr(&part, 257.0))) });
+    b.ev(1, 2, EventKind::Repeat { site: Site { chunk: 0, line: 2, pc: 1 }, of: Box::new(set_attr(&part, 300.0)), n: 44, first_seq: 0, last_seq: 0, first: Some(Box::new(set_attr(&part, 257.0))), varied: false });
     b.ev(1, 3, call(builtin("print"), None, vec![s("after")], None));
     let out = render_ok(&b.log);
     let t = &out.text;
