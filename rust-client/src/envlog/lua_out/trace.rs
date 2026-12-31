@@ -89,7 +89,11 @@ pub(crate) fn call_text(c: &CryptoLog, call: &TraceCall, names: &mut Namer) -> S
             } else {
                 format!("{name}({})", args.join(", "))
             };
-            format!("{text} -- {} script function (line {}){sample}{}", where_text(s), s.callee_line, ret(names))
+            let mut changed = String::new();
+            for (k, v) in &call.after {
+                changed.push_str(&format!("; argument {} after the call: {}", k + 1, names.val(v)));
+            }
+            format!("{text} -- {} script function (line {}){sample}{}{changed}", where_text(s), s.callee_line, ret(names))
         }
     }
 }
@@ -275,7 +279,7 @@ pub(crate) fn section(c: &CryptoLog) -> Vec<String> {
         if let Some(m) = &f.mode {
             v.push(format!("  mode: {m}"));
         }
-        for s in f.steps.iter().take(24) {
+        for s in f.steps.iter().take(48) {
             v.push(format!("  state: {s}"));
         }
     }

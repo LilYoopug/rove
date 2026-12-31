@@ -193,6 +193,9 @@ struct RoveThread
     const Instruction* skip_pc = nullptr;
     int skip_ci = -1;
     std::vector<uint32_t> tap_open; // data-trace rows of the script calls running (innermost last)
+    const Instruction* tap_fast_call = nullptr; // the CALL of the last traced fast call (its fallback)
+    uint32_t tap_fast_site = 0;
+    bool tap_fast_full = false;
 };
 
 struct RoveSeen

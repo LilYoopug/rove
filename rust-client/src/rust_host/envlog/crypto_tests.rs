@@ -193,3 +193,52 @@ setclipboard(hex(c))
     assert!(c.findings.iter().any(|f| f.algorithm == "RC4" && f.verified && f.material.iter().any(|m| m.contains("\"Key\""))), "{text}");
     assert!(text.contains("data lineage"), "{text}");
 }
+
+#[test]
+fn c5_review_fixes_values_in_place_fields_fallbacks_ascii85() {
+    let src = r#"
+local Gen = {}
+Gen.__index = Gen
+local function new(seed) return setmetatable({ state = seed }, Gen) end
+function Gen:next()
+	self.state = (self.state * 1664525 + 1013904223) % 4294967296
+	return bit32.extract(self.state, 24, 8)
+end
+local function scramble(st, g)
+	for i = 0, buffer.len(st) - 1 do buffer.writeu8(st, i, bit32.bxor(buffer.readu8(st, i), g:next())) end
+end
+local st = buffer.fromstring("sixteen byte blk")
+scramble(st, new(7))
+local s = "abc"
+local h = (s:gsub(".", function(c) return string.format("%02x", string.byte(c)) end))
+local function enc85(data)
+	local parts = {}
+	for i = 1, #data, 4 do
+		local b1, b2, b3, b4 = string.byte(data, i, i + 3)
+		local n = ((b1 * 256 + b2) * 256 + b3) * 256 + b4
+		local d = {}
+		for j = 5, 1, -1 do d[j] = string.char(n % 85 + 33) n = n // 85 end
+		parts[#parts + 1] = table.concat(d)
+	end
+	return "<~" .. table.concat(parts) .. "~>"
+end
+print(h, enc85("Rove says hi!..."))
+"#;
+    let (log, text) = run(src, json!({}));
+    let c = log.crypto.as_deref().unwrap();
+    // bit32.extract(x, 24, 8) with constant field/width: both arguments, not the packed constant.
+    assert!(text.contains("bit32.extract(") && text.contains(", 24, 8) -- L7 --> "), "{text}");
+    // A table's string-keyed state is shown.
+    assert!(text.contains("{state = 7}"), "{text}");
+    // An in-place transform shows its argument after the call.
+    let sc = c.calls.iter().find(|x| x.kind == crate::envlog::crypto::TraceKind::Script && c.sites[x.site as usize].name == "scramble").expect("scramble call");
+    assert!(sc.after.iter().any(|(k, v)| *k == 0 && matches!(v, crate::envlog::crypto::TVal::Buf { .. })), "{text}");
+    assert!(text.contains("argument 1 after the call: buffer[16]("), "{text}");
+    // string.byte(c) declines the fast path (one argument): counted once, no fallback rows.
+    let bytes: u64 = c.sites.iter().filter(|s| s.name == "string.byte" && s.line == 15).map(|s| s.n).sum();
+    assert_eq!(bytes, 3, "{text}");
+    assert!(!text.contains("(fallback)"), "{text}");
+    assert!(c.findings.iter().any(|f| f.algorithm == "Ascii85" && f.verified), "{text}");
+    assert!(c.findings.iter().any(|f| f.algorithm == "LCG (Numerical Recipes)"), "{text}");
+    assert!(c.findings.iter().any(|f| f.algorithm == "unknown algorithm" && f.evidence.iter().any(|e| e.contains("scramble()"))), "{text}");
+}

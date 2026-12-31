@@ -41,7 +41,15 @@ pub enum TVal {
     },
     Buf { hex: String, len: u64, id: u64 },
     /// The array part when it was passed (index 0 first when `zero`).
-    Table { id: u64, arr: Vec<TVal>, zero: bool, asize: u32 },
+    /// `fields`: up to 8 string-keyed fields holding plain values.
+    Table {
+        id: u64,
+        arr: Vec<TVal>,
+        zero: bool,
+        asize: u32,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        fields: Vec<(String, TVal)>,
+    },
     Func { name: Option<String>, line: i32 },
     Other { ty: String },
     /// Hidden: derived from a secret (a cookie's bytes).
@@ -148,6 +156,9 @@ pub struct TraceCall {
     pub args: Vec<TVal>,
     pub ret: Option<Vec<TVal>>,
     pub status: CallStatus,
+    /// A script call's arguments that it changed in place (index, value after the call).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<(u32, TVal)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -380,9 +391,17 @@ pub fn val_text(v: &TVal, max: usize) -> String {
             let shown = b.len().min(max / 2);
             format!("buffer[{len}]({}{})", hex(&b[..shown]), if (shown as u64) < *len { "…" } else { "" })
         }
-        TVal::Table { arr, zero, asize, .. } => {
+        TVal::Table { arr, zero, asize, fields, .. } => {
             let mut parts: Vec<String> = Vec::new();
             let mut budget = max * 2;
+            for (k, x) in fields {
+                let t = format!("{k} = {}", val_text(x, 24));
+                if budget < t.len() {
+                    break;
+                }
+                budget -= t.len();
+                parts.push(t);
+            }
             for (i, x) in arr.iter().enumerate() {
                 let t = val_text(x, 24);
                 if budget < t.len() {
@@ -693,6 +712,10 @@ const MAGIC: &[(&[u32], &str, &str)] = &[
     (&[214_013, 2_531_011], "LCG (MSVC rand)", "multiplier and increment"),
     (&[2_147_483_647, 16807], "LCG (MINSTD)", "modulus and multiplier"),
     (&[2_147_483_647, 48271], "LCG (MINSTD)", "modulus and multiplier"),
+    (&[1_664_525, 1_013_904_223], "LCG (Numerical Recipes)", "multiplier and increment"),
+    (&[22_695_477], "LCG (Borland)", "multiplier 22695477"),
+    (&[134_775_813], "LCG (Delphi/Turbo Pascal)", "multiplier 134775813"),
+    (&[0x2C9277B5, 0xAC564B05], "PCG", "32-bit multiplier/increment"),
 ];
 
 /// Small-int sequences (in code or table order).
@@ -733,6 +756,181 @@ fn alphabet_kind(s: &[u8]) -> Option<(String, String)> {
     }
     if s.windows(32).any(|w| w == b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567") {
         return Some(("base32".into(), "RFC 4648 alphabet".into()));
+    }
+    None
+}
+
+/// Base85 encodings of `d`: (name, variant, text).
+fn base85_forms(d: &[u8]) -> Vec<(&'static str, &'static str, Vec<u8>)> {
+    const Z85: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$#";
+    const RFC1924: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~";
+    let digits = |alpha: Option<&[u8]>, zero_z: bool| -> Vec<u8> {
+        let mut out = Vec::new();
+        for ch in d.chunks(4) {
+            let mut w = [0u8; 4];
+            w[..ch.len()].copy_from_slice(ch);
+            let mut n = u32::from_be_bytes(w);
+            if zero_z && n == 0 && ch.len() == 4 {
+                out.push(b'z');
+                continue;
+            }
+            let mut g = [0u8; 5];
+            for k in (0..5).rev() {
+                let v = (n % 85) as usize;
+                g[k] = match alpha {
+                    Some(a) => a[v],
+                    None => v as u8 + 33,
+                };
+                n /= 85;
+            }
+            out.extend_from_slice(&g[..ch.len() + 1]);
+        }
+        out
+    };
+    let a85 = digits(None, true);
+    let mut adobe = b"<~".to_vec();
+    adobe.extend_from_slice(&a85);
+    adobe.extend_from_slice(b"~>");
+    let mut v = vec![("Ascii85", "Adobe framing <~ ~>", adobe), ("Ascii85", "no framing", a85), ("Ascii85", "no z shortcut", digits(None, false))];
+    if d.len() % 4 == 0 {
+        v.push(("Z85", "ZeroMQ alphabet", digits(Some(Z85), false)));
+    }
+    v.push(("base85 (RFC 1924)", "RFC 1924 alphabet", digits(Some(RFC1924), false)));
+    v
+}
+
+/// `out` is `d` in base32 (RFC 4648, padded or not; upper or lower case).
+fn base32_of(d: &[u8], out: &[u8]) -> Option<&'static str> {
+    if d.is_empty() || out.len() < 8 {
+        return None;
+    }
+    const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    const HEX: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUV";
+    for (alpha, what) in [(A, "RFC 4648 alphabet"), (HEX, "base32hex alphabet")] {
+        let mut s = Vec::new();
+        let (mut acc, mut bits) = (0u32, 0u32);
+        for b in d {
+            acc = (acc << 8) | *b as u32;
+            bits += 8;
+            while bits >= 5 {
+                bits -= 5;
+                s.push(alpha[((acc >> bits) & 31) as usize]);
+            }
+            acc &= (1 << bits) - 1;
+        }
+        if bits > 0 {
+            s.push(alpha[((acc << (5 - bits)) & 31) as usize]);
+        }
+        let unpadded = s.clone();
+        while s.len() % 8 != 0 {
+            s.push(b'=');
+        }
+        let up = out.to_ascii_uppercase();
+        if up == s || up == unpadded {
+            return Some(what);
+        }
+    }
+    None
+}
+
+/// The key length of an AES key schedule of `b`'s length (176/208/240 B), when its words expand from its head.
+fn expanded_key_len(b: &[u8]) -> Option<usize> {
+    match b.len() {
+        176 => Some(16),
+        208 => Some(24),
+        240 => Some(32),
+        _ => None,
+    }
+}
+
+/// AES of a whole message: (mode, IV used, encrypt?) when `out` is `data` under `key` in ECB, CBC or CTR
+/// (PKCS#7, zero or no padding).
+fn aes_message<'a>(block: BlockFn, key: &[u8], data: &[u8], ivs: &[(usize, &'a Vec<u8>)], out: &[u8]) -> Option<(&'static str, Option<(usize, &'a Vec<u8>)>, bool, Vec<u8>)> {
+    let pads = |d: &[u8]| -> Vec<Vec<u8>> {
+        let n = 16 - d.len() % 16;
+        let mut v = Vec::new();
+        let mut p = d.to_vec();
+        p.extend(std::iter::repeat_n(n as u8, n));
+        v.push(p);
+        if d.len() % 16 == 0 {
+            v.push(d.to_vec());
+        } else {
+            let mut z = d.to_vec();
+            z.extend(std::iter::repeat_n(0u8, n));
+            v.push(z);
+        }
+        v
+    };
+    let enc = |b: &[u8]| -> Option<[u8; 16]> { block(key, b.try_into().ok()?).map(|x| x.0) };
+    let dec = |b: &[u8]| -> Option<[u8; 16]> { block(key, b.try_into().ok()?).map(|x| x.1) };
+    // Encryption: data padded -> out.
+    for p in pads(data) {
+        if p.len() != out.len() {
+            continue;
+        }
+        let ecb = p.chunks(16).zip(out.chunks(16)).all(|(a, b)| enc(a).is_some_and(|x| x[..] == *b));
+        if ecb {
+            return Some(("ECB", None, true, p));
+        }
+        for iv in ivs {
+            let mut prev: Vec<u8> = iv.1.clone();
+            let mut ok = true;
+            for (a, b) in p.chunks(16).zip(out.chunks(16)) {
+                let x: Vec<u8> = a.iter().zip(prev.iter()).map(|(m, n)| m ^ n).collect();
+                match enc(&x) {
+                    Some(e) if e[..] == *b => prev = b.to_vec(),
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                return Some(("CBC", Some(*iv), true, p));
+            }
+        }
+    }
+    // CTR (no padding): out = data XOR E(counter block), counter big-endian in the last 4 bytes.
+    if data.len() == out.len() {
+        for iv in ivs {
+            let mut ctr: [u8; 16] = iv.1.as_slice().try_into().ok()?;
+            let mut ok = true;
+            for (a, b) in data.chunks(16).zip(out.chunks(16)) {
+                let Some(ks) = enc(&ctr) else { return None };
+                if !a.iter().zip(b.iter()).zip(ks.iter()).all(|((x, y), k)| x ^ k == *y) {
+                    ok = false;
+                    break;
+                }
+                for i in (12..16).rev() {
+                    ctr[i] = ctr[i].wrapping_add(1);
+                    if ctr[i] != 0 {
+                        break;
+                    }
+                }
+            }
+            if ok && !data.is_empty() {
+                return Some(("CTR", Some(*iv), true, data.to_vec()));
+            }
+        }
+    }
+    // Decryption: data (whole blocks) -> out, maybe unpadded.
+    if data.len() % 16 == 0 && !data.is_empty() {
+        let ecb: Vec<u8> = data.chunks(16).filter_map(dec).flatten().collect();
+        if ecb.len() == data.len() && (ecb.starts_with(out) && out.len() + 16 > ecb.len()) {
+            return Some(("ECB", None, false, ecb));
+        }
+        for iv in ivs {
+            let mut prev: Vec<u8> = iv.1.clone();
+            let mut pt = Vec::new();
+            for a in data.chunks(16) {
+                let Some(d) = dec(a) else { return None };
+                pt.extend(d.iter().zip(prev.iter()).map(|(m, n)| m ^ n));
+                prev = a.to_vec();
+            }
+            if pt.starts_with(out) && out.len() + 16 > pt.len() {
+                return Some(("CBC", Some(*iv), false, pt));
+            }
+        }
     }
     None
 }
@@ -908,6 +1106,21 @@ pub fn analyze(log: &mut CryptoLog, protos: &[ProtoConsts], events: &[EventStrin
                 if *a == base64_std(o) {
                     hit("base64", vec!["standard alphabet".into()], "decodes base64".into());
                 }
+                for (alg, what, enc) in base85_forms(a) {
+                    if *o == enc {
+                        hit(alg, vec![what.into()], format!("returns the {alg} of its argument"));
+                    }
+                }
+                if a.len() >= 2 {
+                    for (alg, what, enc) in base85_forms(o) {
+                        if *a == enc {
+                            hit(alg, vec![what.into()], format!("decodes {alg}"));
+                        }
+                    }
+                }
+                if let Some(what) = base32_of(a, o) {
+                    hit("base32", vec![what.into()], "returns the base32 of its argument".into());
+                }
                 if o.as_slice() == hex(a).as_bytes() || o.as_slice() == hex(a).to_uppercase().as_bytes() {
                     hit("hex encoding", vec![], "returns the hex of its argument".into());
                 }
@@ -982,6 +1195,12 @@ pub fn analyze(log: &mut CryptoLog, protos: &[ProtoConsts], events: &[EventStrin
                 if let Some(b) = v.bytes() {
                     if matches!(b.len(), 16 | 24 | 32) && !keys.contains(&b) && keys.len() < 48 {
                         keys.push(b);
+                    } else if let Some(n) = expanded_key_len(&b) {
+                        // An expanded key schedule (176/208/240 B): the key is its head.
+                        let k = b[..n].to_vec();
+                        if !keys.contains(&k) && keys.len() < 48 {
+                            keys.push(k);
+                        }
                     }
                 }
             }
@@ -989,9 +1208,9 @@ pub fn analyze(log: &mut CryptoLog, protos: &[ProtoConsts], events: &[EventStrin
         let mut pairs: Vec<(&TraceCall, [u8; 16], [u8; 16])> = Vec::new();
         for c in &script {
             let ins: Vec<Vec<u8>> = c.args.iter().filter_map(TVal::bytes).filter(|b| b.len() == 16).collect();
-            let outs: Vec<Vec<u8>> = c.ret.iter().flatten().filter_map(TVal::bytes).filter(|b| b.len() == 16).collect();
-            // In-place block functions: the table argument after the call is
-            // not recorded, so a block's output is its return.
+            let mut outs: Vec<Vec<u8>> = c.ret.iter().flatten().filter_map(TVal::bytes).filter(|b| b.len() == 16).collect();
+            // In-place block functions: the argument after the call is the output.
+            outs.extend(c.after.iter().filter_map(|(_, v)| v.bytes()).filter(|b| b.len() == 16));
             for i in &ins {
                 for o in &outs {
                     if pairs.len() < 256 {
@@ -1037,10 +1256,22 @@ pub fn analyze(log: &mut CryptoLog, protos: &[ProtoConsts], events: &[EventStrin
                 }
                 let io = |c: &TraceCall| -> Option<(Vec<u8>, Vec<u8>)> {
                     let i = c.args.iter().filter_map(TVal::bytes).find(|b| b.len() == 16)?;
-                    let o = c.ret.iter().flatten().filter_map(TVal::bytes).find(|b| b.len() == 16)?;
+                    let o = c.ret.iter().flatten().filter_map(TVal::bytes).find(|b| b.len() == 16).or_else(|| c.after.iter().filter_map(|(_, v)| v.bytes()).find(|b| b.len() == 16))?;
                     Some((i, o))
                 };
-                for pt in p.args.iter().filter_map(TVal::bytes).filter(|b| b.len() >= 32) {
+                let padded: Vec<Vec<u8>> = p.args.iter().filter_map(TVal::bytes).filter(|b| b.len() >= 17).flat_map(|b| {
+                    if b.len() % 16 == 0 {
+                        vec![b]
+                    } else {
+                        let n = 16 - b.len() % 16;
+                        let mut pk = b.clone();
+                        pk.extend(std::iter::repeat_n(n as u8, n));
+                        let mut z = b;
+                        z.extend(std::iter::repeat_n(0u8, n));
+                        vec![pk, z]
+                    }
+                }).collect();
+                for pt in padded.iter() {
                     let ios: Vec<(Vec<u8>, Vec<u8>)> = blocks.iter().filter_map(|c| io(c)).collect();
                     if ios.len() < 2 {
                         continue;
@@ -1073,6 +1304,24 @@ pub fn analyze(log: &mut CryptoLog, protos: &[ProtoConsts], events: &[EventStrin
                     continue 'parents;
                 }
             }
+            // The state inside the first block: each step's 16-byte result (returned or written in place).
+            if let Some(c) = f.calls.first().and_then(|id| ix.by_id.get(id)).map(|i| &log.calls[*i]) {
+                let mut d = Vec::new();
+                ix.descendants(c.id, &mut d, 0);
+                let mut states: Vec<String> = Vec::new();
+                for x in d.iter().map(|i| &log.calls[*i]).filter(|x| x.kind == TraceKind::Script) {
+                    let o = x.ret.iter().flatten().filter_map(TVal::bytes).find(|b| b.len() == 16).or_else(|| x.after.iter().filter_map(|(_, v)| v.bytes()).find(|b| b.len() == 16));
+                    if let Some(o) = o {
+                        states.push(format!("inside {} block 1: {} -> {}", ix.label(c), ix.label(x), hex(&o)));
+                    }
+                    if states.len() >= 40 {
+                        break;
+                    }
+                }
+                if !states.is_empty() {
+                    f.steps.extend(states);
+                }
+            }
             if f.mode.is_none() {
                 let first = f.calls.first().and_then(|id| ix.by_id.get(id)).map(|i| &log.calls[*i]);
                 if let Some(c) = first {
@@ -1082,6 +1331,57 @@ pub fn analyze(log: &mut CryptoLog, protos: &[ProtoConsts], events: &[EventStrin
                         let o = x.ret.iter().flatten().find_map(TVal::bytes)?;
                         Some(format!("{} -> {}", ix.label(x), hex(&o[..o.len().min(32)])))
                     }).collect();
+                }
+            }
+        }
+    }
+
+    // AES over a whole message: f(key, iv, data) -> ciphertext (or plaintext), the block function inlined or not.
+    if let Some(block) = block {
+        let mut tried = 0usize;
+        for c in &script {
+            if tried > 64 {
+                break;
+            }
+            let ins: Vec<Vec<u8>> = c.args.iter().filter_map(TVal::bytes).collect();
+            let outs: Vec<Vec<u8>> = c.ret.iter().flatten().filter_map(TVal::bytes).filter(|o| o.len() >= 16 && o.len() <= 4096).collect();
+            if outs.is_empty() || !ins.iter().any(|b| matches!(b.len(), 16 | 24 | 32)) {
+                continue;
+            }
+            tried += 1;
+            'msg: for (ki, k) in ins.iter().enumerate().filter(|(_, b)| matches!(b.len(), 16 | 24 | 32)) {
+                for (di, d) in ins.iter().enumerate().filter(|(i, b)| *i != ki && !b.is_empty()) {
+                    let ivs: Vec<(usize, &Vec<u8>)> = ins.iter().enumerate().filter(|(i, b)| *i != ki && *i != di && b.len() == 16).collect();
+                    for o in &outs {
+                        if let Some((mode, iv, dir, plain)) = aes_message(block, k, d, ivs.as_slice(), o) {
+                            let alg = format!("AES-{}", k.len() * 8);
+                            let mut mat = vec![format!("key: {}", short_bytes(k))];
+                            if let Some((_, iv)) = iv {
+                                mat.push(format!("IV: {} ({})", short_bytes(iv), ix.label(c)));
+                            }
+                            let mut f = finding(&alg, "high", true, vec![format!("{}: AES-{} {mode} {} of argument {} reproduces its output", ix.label(c), k.len() * 8, if dir { "encryption" } else { "decryption" }, di + 1)], mat);
+                            f.mode = Some(format!("{mode} ({})", ix.label(c)));
+                            f.calls.push(c.id);
+                            let label = ix.label(c);
+                            let (src, dst) = if dir { (plain.as_slice(), o.as_slice()) } else { (plain.as_slice(), d.as_slice()) };
+                            f.steps = src.chunks(16).zip(dst.chunks(16)).take(3).enumerate().map(|(n, (a, b))| format!("{label} block {}: plaintext {} -> ciphertext {}", n + 1, hex(a), hex(b))).collect();
+                            if let Some(old) = findings.iter_mut().find(|x| x.algorithm == alg) {
+                                let m = format!("{mode} ({})", ix.label(c));
+                                match &old.mode {
+                                    Some(x) if x.contains(mode) => {}
+                                    Some(x) => old.mode = Some(format!("{x}; {m}")),
+                                    None => old.mode = Some(m),
+                                }
+                                for st in std::mem::take(&mut f.steps) {
+                                    if old.steps.len() < 10 && !old.steps.contains(&st) {
+                                        old.steps.push(st);
+                                    }
+                                }
+                            }
+                            add(&mut findings, f);
+                            break 'msg;
+                        }
+                    }
                 }
             }
         }
@@ -1346,7 +1646,11 @@ pub fn analyze(log: &mut CryptoLog, protos: &[ProtoConsts], events: &[EventStrin
     }
     // Round counts: how many times a script function ran per call of its caller.
     let mut per: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
-    for c in log.calls.iter().filter(|c| c.kind == TraceKind::Script) {
+    for c in log.calls.iter().filter(|c| c.kind == TraceKind::Script && !c.sample) {
+        // Only sites whose every call was kept count (past the budget the count is not the round count).
+        if ix.site(c).is_some_and(|s| s.n > s.full) {
+            continue;
+        }
         if let Some(p) = c.parent {
             if let Some(pi) = ix.by_id.get(&p) {
                 let ps = log.calls[*pi].site;
@@ -1381,6 +1685,78 @@ pub fn analyze(log: &mut CryptoLog, protos: &[ProtoConsts], events: &[EventStrin
             let pn = log.sites.get(*ps as usize).map(|s| s.name.clone()).unwrap_or_default();
             let cn = log.sites.get(*cs as usize).map(|s| s.name.clone()).unwrap_or_default();
             structure.push(format!("{cn}() runs {} times per {pn}() call (rounds?)", k[0]));
+        }
+    }
+    // Transforms nothing above explains: a script function that takes bytes and returns other
+    // bytes, doing bit32 / buffer work, with no known algorithm in or around it. Named as unknown,
+    // with what a reader needs to work it out (sizes, the per-byte difference when lengths match).
+    {
+        // By site: every call of a function a verified finding explains is explained.
+        let fn_of = |c: &TraceCall| ix.site(c).map(|s| (s.name.clone(), s.callee_line));
+        let explained_fns: HashSet<(String, i32)> = findings.iter().filter(|f| f.verified).flat_map(|f| f.calls.iter()).filter_map(|id| ix.by_id.get(id)).filter_map(|i| fn_of(&log.calls[*i])).collect();
+        let explained: HashSet<u32> = log.calls.iter().filter(|c| c.kind == TraceKind::Script && fn_of(c).is_some_and(|f| explained_fns.contains(&f))).map(|c| c.id).collect();
+        let mut unknown: Vec<String> = Vec::new();
+        let mut unknown_calls: Vec<u32> = Vec::new();
+        let mut seen_sites: HashSet<u32> = HashSet::new();
+        for c in script.iter() {
+            if unknown.len() >= 6 {
+                break;
+            }
+            if explained.contains(&c.id) || seen_sites.contains(&c.site) {
+                continue;
+            }
+            let Some(inp) = c.args.iter().filter_map(TVal::bytes).filter(|b| b.len() >= 4).max_by_key(|b| b.len()) else { continue };
+            let Some(out) = c.ret.iter().flatten().filter_map(TVal::bytes).chain(c.after.iter().filter_map(|(_, v)| v.bytes())).filter(|b| b.len() >= 4).max_by_key(|b| b.len()) else {
+                continue;
+            };
+            if out == inp || out.starts_with(&inp) || hex(&inp).as_bytes() == out.as_slice() || hex(&inp).to_uppercase().as_bytes() == out.as_slice() || base64_std(&inp) == out {
+                continue;
+            }
+            // Ancestors or descendants already explained: part of a known algorithm.
+            let mut up = c.parent;
+            let mut inside = false;
+            for _ in 0..32 {
+                let Some(p) = up else { break };
+                if explained.contains(&p) {
+                    inside = true;
+                    break;
+                }
+                up = ix.by_id.get(&p).and_then(|i| log.calls[*i].parent);
+            }
+            let mut d = Vec::new();
+            ix.descendants(c.id, &mut d, 0);
+            if inside || d.iter().any(|i| explained.contains(&log.calls[*i].id)) {
+                continue;
+            }
+            let work = d.iter().filter(|i| {
+                let x = &log.calls[**i];
+                x.kind == TraceKind::Light && ix.site(x).is_some_and(|s| s.name.starts_with("bit32.") || s.name.starts_with("buffer.write"))
+            }).count();
+            if work < 8 {
+                continue;
+            }
+            seen_sites.insert(c.site);
+            let mut line = format!("{}: {} B in -> {} B out", ix.label(c), inp.len(), out.len());
+            if out.len() == inp.len() {
+                let n = out.len().min(16);
+                let x: Vec<u8> = inp.iter().zip(out.iter()).take(n).map(|(a, b)| a ^ b).collect();
+                let sub: Vec<u8> = inp.iter().zip(out.iter()).take(n).map(|(a, b)| b.wrapping_sub(*a)).collect();
+                line.push_str(&format!(" (same length: a stream cipher or byte-wise transform?); out XOR in: {}; out - in: {}", hex(&x), hex(&sub)));
+            } else if out.len() % 16 == 0 && out.len() > inp.len() && out.len() - inp.len() <= 16 {
+                line.push_str(" (padded to 16-byte blocks: a block cipher?)");
+            } else if out.len() % 8 == 0 && out.len() > inp.len() && out.len() - inp.len() <= 8 {
+                line.push_str(" (padded to 8-byte blocks: a 64-bit block cipher?)");
+            } else if matches!(out.len(), 16 | 20 | 28 | 32 | 48 | 64) && out.len() < inp.len() {
+                line.push_str(" (fixed-size output: a hash or MAC?)");
+            }
+            line.push_str(&format!("; first input {}, first output {}", hex(&inp[..inp.len().min(16)]), hex(&out[..out.len().min(16)])));
+            unknown.push(line);
+            unknown_calls.push(c.id);
+        }
+        if !unknown.is_empty() {
+            let mut f = finding("unknown algorithm", "low", false, unknown, vec![]);
+            f.calls = unknown_calls;
+            add(&mut findings, f);
         }
     }
     if findings.is_empty() && !structure.is_empty() {
@@ -1443,6 +1819,9 @@ pub fn analyze(log: &mut CryptoLog, protos: &[ProtoConsts], events: &[EventStrin
             let args: Vec<String> = c.args.iter().take(4).map(|v| val_text(v, 24)).collect();
             let ret: Vec<String> = c.ret.iter().flatten().take(3).map(|v| val_text(v, 24)).collect();
             line.push_str(&format!("; ({}) --> {}", args.join(", "), if ret.is_empty() { "nothing".into() } else { ret.join(", ") }));
+            for (k, v) in c.after.iter().take(2) {
+                line.push_str(&format!(" (argument {} after: {})", k + 1, val_text(v, 24)));
+            }
         }
         functions.push(line);
     }
@@ -1456,6 +1835,24 @@ pub fn analyze(log: &mut CryptoLog, protos: &[ProtoConsts], events: &[EventStrin
     let mut next: HashMap<usize, Vec<String>> = HashMap::new();
     let mut fed: HashSet<usize> = HashSet::new();
     for (i, c) in log.calls.iter().enumerate() {
+        if c.kind == TraceKind::Light {
+            // Pieces and copies keep the lineage: string.sub(digest, 1, 16) is still the digest's.
+            if matches!(ix.name(c), "string.sub" | "string:sub" | "buffer.fromstring" | "buffer.tostring" | "string.reverse" | "string:reverse" | "buffer.readstring") {
+                if let Some(p) = c.args.first().map(TVal::id).filter(|id| *id != 0).and_then(|id| produced.get(&id).copied()) {
+                    for r in c.ret.iter().flatten() {
+                        if r.id() != 0 {
+                            produced.insert(r.id(), p);
+                        }
+                        if let TVal::Str { len, hex: h, .. } = r {
+                            if *len >= 4 {
+                                by_content.entry((*len, unhex(h).into_iter().take(32).collect())).or_insert(p);
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         if c.kind != TraceKind::Script {
             continue;
         }
@@ -1552,7 +1949,7 @@ mod tests {
     }
 
     fn call(id: u32, parent: Option<u32>, kind: TraceKind, site: u32, args: Vec<TVal>, ret: Vec<TVal>) -> TraceCall {
-        TraceCall { id, parent, kind, site, n: 1, tid: 1, t_us: id as u64, depth: 1, sample: false, cut: false, args, ret: Some(ret), status: CallStatus::Ok }
+        TraceCall { id, parent, kind, site, n: 1, tid: 1, t_us: id as u64, depth: 1, sample: false, cut: false, args, ret: Some(ret), status: CallStatus::Ok, after: Vec::new() }
     }
 
     #[test]

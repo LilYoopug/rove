@@ -154,6 +154,8 @@ struct RoveTapRes // mirrored
     uint32_t status;
     uint32_t r0;
     uint32_t nr;
+    uint32_t p0; // a script call's arguments after it returned (tables and buffers re-read; others nil): items [p0...), np values
+    uint32_t np;
 };
 
 struct RoveTapItem // mirrored: one value of a row (vals[val]); a table's array snapshot is items [sub0, sub0 + subn)
@@ -301,16 +303,16 @@ static const RoveTapName kTapNames[] = {
     {"tostring", LBF_TOSTRING},
     {"buffer.readi8", LBF_BUFFER_READI8},
     {"buffer.readu8", LBF_BUFFER_READU8},
-    {"buffer.writei8", LBF_BUFFER_WRITEU8},
     {"buffer.writeu8", LBF_BUFFER_WRITEU8},
+    {"buffer.writei8", LBF_BUFFER_WRITEU8},
     {"buffer.readi16", LBF_BUFFER_READI16},
     {"buffer.readu16", LBF_BUFFER_READU16},
-    {"buffer.writei16", LBF_BUFFER_WRITEU16},
     {"buffer.writeu16", LBF_BUFFER_WRITEU16},
+    {"buffer.writei16", LBF_BUFFER_WRITEU16},
     {"buffer.readi32", LBF_BUFFER_READI32},
     {"buffer.readu32", LBF_BUFFER_READU32},
-    {"buffer.writei32", LBF_BUFFER_WRITEU32},
     {"buffer.writeu32", LBF_BUFFER_WRITEU32},
+    {"buffer.writei32", LBF_BUFFER_WRITEU32},
     {"buffer.readf32", LBF_BUFFER_READF32},
     {"buffer.writef32", LBF_BUFFER_WRITEF32},
     {"buffer.readf64", LBF_BUFFER_READF64},
@@ -993,6 +995,37 @@ static void tap_item(RoveTap* T, const TValue* o, bool snapshot)
         T->items.push_back(s);
         subn++;
     }
+    // Then up to 8 string-keyed fields holding plain values (an object's state: {state = 5381}):
+    // a key item (asize 0xfffffffe) followed by its value.
+    uint32_t nf = 0;
+    for (int i = 0; i < sizenode(h) && i < 64 && nf < 8; i++)
+    {
+        const LuaNode* nd = gnode(h, i);
+        const TValue* v = gval(nd);
+        if (ttisnil(v) || nd->key.tt != LUA_TSTRING || !(ttisnumber(v) || ttisstring(v) || ttisboolean(v)))
+            continue;
+        TValue kv;
+        kv.value = nd->key.value;
+        memcpy(kv.extra, nd->key.extra, sizeof(kv.extra));
+        kv.tt = nd->key.tt;
+        if (tsvalue(&kv)->len > 32)
+            continue;
+        RoveTapItem k;
+        memset(&k, 0, sizeof(k));
+        k.val = uint32_t(T->vals.size());
+        T->vals.push_back(kv);
+        k.asize = 0xfffffffeu; // marks a field's key
+        T->items.push_back(k);
+        RoveTapItem s;
+        memset(&s, 0, sizeof(s));
+        s.val = uint32_t(T->vals.size());
+        T->vals.push_back(*v);
+        if (iscollectable(v))
+            s.id = uint64_t(uintptr_t(gcvalue(v)));
+        T->items.push_back(s);
+        subn += 2;
+        nf++;
+    }
     T->items[at].sub0 = sub0;
     T->items[at].subn = subn;
 }
@@ -1042,6 +1075,8 @@ static void tap_close(RoveEnvlog* E, lua_State* L, RoveThread* t, const RovePend
     r.status = status == RES_OK ? TS_OK : status == RES_ERRORED ? TS_ERRORED : status == RES_DROP ? TS_DROP : status == RES_NEVER ? TS_NEVER : TS_LOST;
     r.r0 = uint32_t(T->items.size());
     r.nr = 0;
+    r.p0 = 0;
+    r.np = 0;
     if (status == RES_OK)
     {
         StkId ra = restorestack(L, p.ra);
@@ -1059,23 +1094,48 @@ static void tap_close(RoveEnvlog* E, lua_State* L, RoveThread* t, const RovePend
                         tap_snap(E, T, b, 4);
         }
         r.nr = uint32_t(n);
+        // A script call's tables and buffers again: in-place transforms (an AES round on a state
+        // buffer, a block encrypted into its table) show what they did to their arguments.
+        if (!T->rows.empty() && id >= T->rows.front().id && id - T->rows.front().id < T->rows.size())
+        {
+            const RoveTapRow& row = T->rows[id - T->rows.front().id];
+            if (row.id == id && row.kind == TAP_SCRIPT && row.na > 0)
+            {
+                r.p0 = uint32_t(T->items.size());
+                uint32_t at = row.a0;
+                for (uint32_t k = 0; k < row.na && at < T->items.size(); k++)
+                {
+                    TValue v = T->vals[T->items[at].val];
+                    at += 1 + T->items[at].subn;
+                    if (ttisbuffer(&v) || ttistable(&v))
+                        tap_item(T, &v, true);
+                    else
+                    {
+                        TValue nil;
+                        setnilvalue(&nil);
+                        tap_item(T, &nil, false);
+                    }
+                }
+                r.np = row.na;
+            }
+        }
     }
     T->res.push_back(r);
 }
 
 // A light call (closure `f`, class FN_LIGHT, op from its entry): kept in full
 // under its site's budget, counted (ring, stats) past it.
-static void tap_light(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instruction* pc, const void* callee, uint8_t op, bool namecall, const TString* method,
+static uint32_t tap_light(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instruction* pc, const void* callee, uint8_t op, bool namecall, const TString* method,
     const TValue* const* a, int n, bool cut, const Instruction* expect, StkId ra, int nres, uint8_t flags)
 {
     RoveTap* T = E->tap;
     if (!T)
-        return;
+        return kNone;
     uint32_t id = tap_site(E, T, L, pc, callee, TAP_LIGHT, op, uint8_t(flags | (namecall ? TAP_F_NAMECALL : 0)), nullptr, method);
     if (id == kNone)
     {
         T->dropped++;
-        return;
+        return kNone;
     }
     RoveTapSite& s = T->sites[id];
     s.n++;
@@ -1089,7 +1149,7 @@ static void tap_light(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instruct
         double r = 0;
         bool has_r = op && tap_eval(op, a, n, &r);
         tap_ring(T, s, t->tid, a, n, has_r, r);
-        return;
+        return id;
     }
     if (full)
         T->light_rows++;
@@ -1101,6 +1161,7 @@ static void tap_light(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instruct
         tap_item(T, a[i], true);
     r->na = uint32_t(n);
     tap_wait(E, L, t, r->id, expect, ra, nres, pc);
+    return id;
 }
 
 static const int kTapArgs = 12;
@@ -1117,6 +1178,25 @@ static void tap_call_light(RoveEnvlog* E, lua_State* L, RoveThread* t, const Ins
     int n = 0;
     for (StkId x = ra + 1; x < top && n < kTapArgs; x++)
         a[n++] = x;
+    // The fallback of the fast call just counted (its builtin declined: string.byte(c), a multret
+    // use, ...): the CALL is the call, the fast call's count is taken back.
+    if (t->tap_fast_call == pc)
+    {
+        t->tap_fast_call = nullptr;
+        RoveTap* T = E->tap;
+        if (T && t->tap_fast_site < T->sites.size())
+        {
+            RoveTapSite& s = T->sites[t->tap_fast_site];
+            if (s.n > 0)
+                s.n--;
+            if (t->tap_fast_full && s.full > 0)
+            {
+                s.full--;
+                if (T->light_rows > 0)
+                    T->light_rows--;
+            }
+        }
+    }
     tap_light(E, L, t, pc, gcvalue(ra), e->op, namecall, method, a, n, top - (ra + 1) > kTapArgs, pc + 1, ra, nresults, 0);
 }
 
@@ -1125,6 +1205,7 @@ static void tap_fastcall(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instr
 {
     Instruction insn = pc[0];
     int bfid = LUAU_INSN_A(insn);
+    t->tap_fast_call = nullptr;
     if (!clvalue(L->ci->func)->env->safeenv || bfid < 0 || bfid > 255)
         return;
     if (!kTapFastLight[bfid] || E->tap->fast_off[bfid])
@@ -1141,7 +1222,7 @@ static void tap_fastcall(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instr
     int nresults = int(LUAU_INSN_C(*call)) - 1;
     const TValue* a[kTapArgs];
     int n = 0;
-    TValue kcopy;
+    TValue kcopy, kcopy2;
     switch (LuauOpcode(LUAU_INSN_OP(insn)))
     {
     case LOP_FASTCALL:
@@ -1166,6 +1247,14 @@ static void tap_fastcall(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instr
         {
             kcopy = *kv;
             a[n++] = &kcopy;
+            // bit32.extract(x, f, w) with constant f/w: the compiler packs them as f | (w - 1) << 5.
+            if (bfid == LBF_BIT32_EXTRACTK && ttisnumber(kv))
+            {
+                int fw = int(nvalue(kv));
+                setnvalue(&kcopy, double(fw & 31));
+                setnvalue(&kcopy2, double((fw >> 5) + 1));
+                a[n++] = &kcopy2;
+            }
         }
         break;
     case LOP_FASTCALL3:
@@ -1176,7 +1265,12 @@ static void tap_fastcall(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instr
     default:
         return;
     }
-    tap_light(E, L, t, pc, (const void*)(uintptr_t)(bfid + 1), uint8_t(bfid), false, nullptr, a, n, false, call + 1, ra, nresults, TAP_F_FAST);
+    uint64_t before = E->tap->light_rows;
+    uint32_t site = tap_light(E, L, t, pc, (const void*)(uintptr_t)(bfid + 1), uint8_t(bfid), false, nullptr, a, n, false, call + 1, ra, nresults, TAP_F_FAST);
+    // Remembered until the next fast call: when the builtin declines, the CALL right after runs.
+    t->tap_fast_call = site == kNone ? nullptr : call;
+    t->tap_fast_site = site;
+    t->tap_fast_full = E->tap->light_rows != before;
 }
 
 // CALL of one of the script's own functions.

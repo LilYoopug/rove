@@ -109,6 +109,8 @@ struct TapRes {
     status: u32,
     r0: u32,
     nr: u32,
+    p0: u32,
+    np: u32,
 }
 
 #[repr(C)]
@@ -312,15 +314,31 @@ fn conv(run: &Run, st: &mut State, items: &[TapItem], pool: &[u8], vals: &[LValu
         }
         LValue::Table(_) => {
             let mut arr = Vec::new();
+            let mut fields = Vec::new();
             let mut zero = false;
-            for k in 0..it.subn as usize {
+            let mut k = 0usize;
+            while k < it.subn as usize {
                 let j = it.sub0 as usize + k;
+                if items.get(j).is_some_and(|x| x.asize == 0xffff_fffe) {
+                    // A field: key item, then its value.
+                    let key = match vals.get(items[j].val as usize) {
+                        Some(LValue::String(s)) => String::from_utf8_lossy(&s.as_bytes()).into_owned(),
+                        _ => String::new(),
+                    };
+                    let v = conv(run, st, items, pool, vals, j + 1, secret);
+                    if !key.is_empty() {
+                        fields.push((key, v));
+                    }
+                    k += 2;
+                    continue;
+                }
                 if k == 0 && items.get(j).is_some_and(|x| x.asize == u32::MAX) {
                     zero = true;
                 }
                 arr.push(conv(run, st, items, pool, vals, j, secret));
+                k += 1;
             }
-            TVal::Table { id: it.id, arr, zero, asize: it.asize }
+            TVal::Table { id: it.id, arr, zero, asize: it.asize, fields }
         }
         LValue::Buffer(_) => {
             let from = it.bytes0 as usize;
@@ -422,6 +440,7 @@ pub(crate) fn drain(lua: &Lua, run: &mut Run) {
             args,
             ret: None,
             status: if kind == TraceKind::Write { CallStatus::Ok } else { CallStatus::Open },
+            after: Vec::new(),
         };
         if secret || call.parent.is_some_and(|p| st.secret.contains(&p)) {
             st.secret.insert(r.id);
@@ -435,8 +454,17 @@ pub(crate) fn drain(lua: &Lua, run: &mut Run) {
     for x in &res {
         let mut secret = false;
         let ret = values(run, &mut st, &items, &pool, &vals, x.r0, x.nr, &mut secret);
+        let post = if x.np > 0 { values(run, &mut st, &items, &pool, &vals, x.p0, x.np, &mut secret) } else { Vec::new() };
         let Some(&i) = st.at.get(&x.id) else { continue };
         let c = &mut st.calls[i];
+        for (k, v) in post.into_iter().enumerate() {
+            if matches!(v, TVal::Nil) {
+                continue;
+            }
+            if c.args.get(k).is_some_and(|a| *a != v) {
+                c.after.push((k as u32, v));
+            }
+        }
         c.status = status_of(x.status);
         if c.status == CallStatus::Dropped {
             c.ret = None;
@@ -468,7 +496,7 @@ fn scalar(s: &TapScalar, run: &Run) -> TVal {
             TVal::Str { hex: model::hex(head), len: s.len as u64, sha256: None, id: 0, redacted: false, full: if s.slen as u32 == s.len { head.to_vec() } else { Vec::new() } }
         }
         4 => TVal::Buf { hex: model::hex(&s.s[..s.slen as usize]), len: s.len as u64, id: 0 },
-        5 => TVal::Table { id: 0, arr: Vec::new(), zero: false, asize: s.len },
+        5 => TVal::Table { id: 0, arr: Vec::new(), zero: false, asize: s.len, fields: Vec::new() },
         _ => TVal::Other { ty: "value".into() },
     }
 }
@@ -657,6 +685,8 @@ pub(crate) fn finish(lua: &Lua, run: &mut Run) {
     // call inside it and every call later handed what it returned.
     let mut hidden_ids: HashSet<u64> = HashSet::new();
     let mut calls = std::mem::take(&mut st.calls);
+    // A fast call whose builtin declined: its fallback CALL is the call (recorded as itself).
+    calls.retain(|c| c.status != CallStatus::Dropped);
     for i in 0..calls.len() {
         let id = calls[i].id;
         let parent_hidden = calls[i].parent.is_some_and(|p| st.secret.contains(&p));
@@ -664,7 +694,7 @@ pub(crate) fn finish(lua: &Lua, run: &mut Run) {
         if st.secret.contains(&id) || parent_hidden || fed {
             st.secret.insert(id);
             let c = &mut calls[i];
-            for v in c.args.iter_mut().chain(c.ret.iter_mut().flatten()) {
+            for v in c.args.iter_mut().chain(c.ret.iter_mut().flatten()).chain(c.after.iter_mut().map(|(_, v)| v)) {
                 if v.id() != 0 {
                     hidden_ids.insert(v.id());
                 }

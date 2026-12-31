@@ -531,5 +531,168 @@
   "output_contains": [
    "CRYPTO_C09 026f96f5cad08f8043168aecd39ad732"
   ]
+ },
+ "c10-aes-cbc-sha256kdf": {
+  "kind": "surface",
+  "group": "crypto",
+  "lua_contains": [
+   "-- ===== crypto =====",
+   "-- algorithm: AES-128 (high confidence, verified",
+   "mode: CBC",
+   "IV: \"rove.iv.16bytes!\"",
+   "key: c4bbcb1fbec99d65bf59d85c8cb62ee2",
+   "-- algorithm: SHA-256 (high confidence, verified",
+   "input: \"correct horse battery staple\"",
+   "-- algorithm: base64",
+   "plaintext 6c61756e636820636f646520666f7220 -> ciphertext 08298ce4ffab2c9335fd09ba36b13031"
+  ],
+  "json_contains": [
+   "\"crypto\""
+  ],
+  "notes": "review 31 Dec: password -> SHA-256 (K/IV computed at run time) -> AES-128-CBC on a buffer state with a run-time S-box, in-place block function -> base64 -> clipboard; the block is verified from the buffer argument after the call and the whole message from sealCBC(key, iv, data)",
+  "lua_regex": [
+   "digest\\(\\) L\\d+ -> sealCBC\\(\\) L\\d+ -> b64\\(\\) L\\d+ -> setclipboard"
+  ]
+ },
+ "c10-aes-cbc-sha256kdf-1l": {
+  "kind": "surface",
+  "group": "crypto",
+  "lua_contains": [
+   "-- ===== crypto =====",
+   "-- algorithm: AES-128 (high confidence, verified",
+   "mode: CBC",
+   "IV: \"rove.iv.16bytes!\"",
+   "key: c4bbcb1fbec99d65bf59d85c8cb62ee2",
+   "-- algorithm: SHA-256 (high confidence, verified",
+   "input: \"correct horse battery staple\"",
+   "-- algorithm: base64",
+   "plaintext 6c61756e636820636f646520666f7220 -> ciphertext 08298ce4ffab2c9335fd09ba36b13031"
+  ],
+  "json_contains": [
+   "\"crypto\""
+  ],
+  "notes": "review 31 Dec: password -> SHA-256 (K/IV computed at run time) -> AES-128-CBC on a buffer state with a run-time S-box, in-place block function -> base64 -> clipboard; the block is verified from the buffer argument after the call and the whole message from sealCBC(key, iv, data) (1l variant)",
+  "lua_regex": [
+   "digest\\(\\) L\\d+ -> sealCBC\\(\\) L\\d+ -> b64\\(\\) L\\d+ -> setclipboard"
+  ]
+ },
+ "c10-aes-cbc-sha256kdf-vm": {
+  "kind": "surface",
+  "group": "crypto",
+  "lua_contains": [
+   "-- ===== crypto =====",
+   "-- algorithm: AES-128 (high confidence, verified",
+   "mode: CBC",
+   "IV: \"rove.iv.16bytes!\"",
+   "key: c4bbcb1fbec99d65bf59d85c8cb62ee2",
+   "-- algorithm: SHA-256 (high confidence, verified",
+   "input: \"correct horse battery staple\"",
+   "-- algorithm: base64",
+   "plaintext 6c61756e636820636f646520666f7220 -> ciphertext 08298ce4ffab2c9335fd09ba36b13031"
+  ],
+  "json_contains": [
+   "\"crypto\""
+  ],
+  "notes": "review 31 Dec: password -> SHA-256 (K/IV computed at run time) -> AES-128-CBC on a buffer state with a run-time S-box, in-place block function -> base64 -> clipboard; the block is verified from the buffer argument after the call and the whole message from sealCBC(key, iv, data) (vm variant)",
+  "lua_regex": [
+   "digest\\(\\) L\\d+ -> sealCBC\\(\\) L\\d+ -> b64\\(\\) L\\d+ -> setclipboard"
+  ]
+ },
+ "c11-lcg-stream": {
+  "kind": "surface",
+  "group": "crypto",
+  "lua_contains": [
+   "-- ===== crypto =====",
+   "-- algorithm: LCG (Numerical Recipes)",
+   "-- algorithm: unknown algorithm",
+   "apply() L",
+   "{state = 0x625BBD4D}",
+   "out XOR in: a0d4283cb777a5dfc65ca8f4069ac515"
+  ],
+  "json_contains": [
+   "\"crypto\""
+  ],
+  "notes": "review 31 Dec: a home-made stream cipher (djb2 seed, Numerical Recipes LCG keystream, add + rotate): named unknown with the per-byte difference, the LCG named by its constants, the generator's state visible as a table field",
+  "lua_regex": [
+   "bit32\\.extract\\(0x[0-9A-F]{8}, 24, 8\\)"
+  ]
+ },
+ "c11-lcg-stream-1l": {
+  "kind": "surface",
+  "group": "crypto",
+  "lua_contains": [
+   "-- ===== crypto =====",
+   "-- algorithm: LCG (Numerical Recipes)",
+   "-- algorithm: unknown algorithm",
+   "{state = 0x625BBD4D}",
+   "out XOR in: a0d4283cb777a5dfc65ca8f4069ac515"
+  ],
+  "json_contains": [
+   "\"crypto\""
+  ],
+  "notes": "review 31 Dec: a home-made stream cipher (djb2 seed, Numerical Recipes LCG keystream, add + rotate): named unknown with the per-byte difference, the LCG named by its constants, the generator's state visible as a table field (1l variant)",
+  "lua_regex": [
+   "bit32\\.extract\\(0x[0-9A-F]{8}, 24, 8\\)"
+  ]
+ },
+ "c11-lcg-stream-vm": {
+  "kind": "surface",
+  "group": "crypto",
+  "lua_contains": [
+   "-- ===== crypto =====",
+   "-- algorithm: LCG (Numerical Recipes)",
+   "-- algorithm: unknown algorithm",
+   "{state = 0x625BBD4D}",
+   "out XOR in: a0d4283cb777a5dfc65ca8f4069ac515"
+  ],
+  "json_contains": [
+   "\"crypto\""
+  ],
+  "notes": "review 31 Dec: a home-made stream cipher (djb2 seed, Numerical Recipes LCG keystream, add + rotate): named unknown with the per-byte difference, the LCG named by its constants, the generator's state visible as a table field (vm variant)",
+  "lua_regex": [
+   "bit32\\.extract\\(0x[0-9A-F]{8}, 24, 8\\)"
+  ]
+ },
+ "c12-ascii85": {
+  "kind": "surface",
+  "group": "crypto",
+  "lua_contains": [
+   "-- ===== crypto =====",
+   "-- algorithm: Ascii85 (high confidence, verified",
+   "Adobe framing"
+  ],
+  "json_contains": [
+   "\"crypto\""
+  ],
+  "notes": "review 31 Dec: Ascii85 with arithmetic only (no bit32)",
+  "lua_regex": []
+ },
+ "c12-ascii85-1l": {
+  "kind": "surface",
+  "group": "crypto",
+  "lua_contains": [
+   "-- ===== crypto =====",
+   "-- algorithm: Ascii85 (high confidence, verified",
+   "Adobe framing"
+  ],
+  "json_contains": [
+   "\"crypto\""
+  ],
+  "notes": "review 31 Dec: Ascii85 with arithmetic only (no bit32) (1l variant)",
+  "lua_regex": []
+ },
+ "c12-ascii85-vm": {
+  "kind": "surface",
+  "group": "crypto",
+  "lua_contains": [
+   "-- ===== crypto =====",
+   "-- algorithm: Ascii85 (high confidence, verified",
+   "Adobe framing"
+  ],
+  "json_contains": [
+   "\"crypto\""
+  ],
+  "notes": "review 31 Dec: Ascii85 with arithmetic only (no bit32) (vm variant)",
+  "lua_regex": []
  }
 }
