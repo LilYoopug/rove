@@ -151,6 +151,10 @@ pub(crate) struct FlushState {
     pub hooked: HashMap<usize, Vid>,
     /// The script's __namecall hook replacement, once it hooked one.
     pub namecall_hook: Option<Vid>,
+    /// Its __index / __newindex hook replacements (hookmetamethod on an
+    /// Instance): a logged instance read / write runs them.
+    index_hook: Option<Vid>,
+    newindex_hook: Option<Vid>,
     /// Events kept on their own past a site's budget because they ran a
     /// body or raised an error, per site key.
     kept_extra: HashMap<Site, u32>,
@@ -490,6 +494,10 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
                         run.flush.protected.entry(r.tid).or_default().push((r.token, r.depth, vid));
                     }
                 }
+                // An instance read with the script's __index hook in place.
+                if let (Some(hv), Value::Instance { .. }) = (run.flush.index_hook, &target) {
+                    run.flush.hooked_runs.entry(r.tid).or_default().push((r.token, r.depth, hv));
+                }
                 run.flush.pending.insert(r.token, new_pending(PendKind::Key { target, key, env }));
             }
             raw::REC_SETKEY if n >= 3 => {
@@ -503,6 +511,10 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
                     if let Some(vid) = metamethod_vid(lua, run, &values[v0], "__newindex") {
                         run.flush.protected.entry(r.tid).or_default().push((0, r.depth, vid));
                     }
+                }
+                // An instance write with the script's __newindex hook in place.
+                if let (Some(hv), true, LValue::UserData(_)) = (run.flush.newindex_hook, env.is_none(), &values[v0]) {
+                    run.flush.hooked_runs.entry(r.tid).or_default().push((0, r.depth, hv));
                 }
                 let kind = match env {
                     Some(table) => EventKind::EnvWrite { table, key, value },
@@ -676,6 +688,20 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
                     run.flush.namecall_hooked = true;
                     if let Some(f @ LValue::Function(_)) = raw_args.get(2) {
                         run.flush.namecall_hook = Some(vid_of(lua, run, ptr_of(f)));
+                    }
+                }
+                // hookmetamethod(game, "__index" / "__newindex", hook): a
+                // logged instance read / write runs it. A VM-style
+                // obfuscator runs the hook's code in its own closures, so
+                // only this says what is the hook's.
+                if name.as_deref().is_some_and(|n| super::canonical(n) == "hookmetamethod") && matches!(raw_args.first(), Some(LValue::UserData(_))) {
+                    if let (Some(LValue::String(m)), Some(f @ LValue::Function(_))) = (raw_args.get(1), raw_args.get(2)) {
+                        let hv = vid_of(lua, run, ptr_of(f));
+                        match m.as_bytes().as_ref() {
+                            b"__index" => run.flush.index_hook = Some(hv),
+                            b"__newindex" => run.flush.newindex_hook = Some(hv),
+                            _ => {}
+                        }
                     }
                 }
                 // hookfunction(target, hook): a later call of target runs

@@ -783,6 +783,16 @@ fn collect_names(lua: &Lua, env: &Table, run: &mut Run) -> mlua::Result<()> {
             }
         }
     }
+    // The iterators pairs() / ipairs() hand out: a VM-style obfuscator
+    // (Prometheus) calls them itself on every loop step (`it(t, k)`), so past
+    // the budget they are only counted, like rawget.
+    for name in ["pairs", "ipairs"] {
+        if let Ok(Value::Function(f)) = lua.globals().raw_get::<Value>(name) {
+            if let Ok((Value::Function(it), _, _)) = f.call::<(Value, Value, Value)>(lua.create_table()?) {
+                fold.push((it, 1));
+            }
+        }
+    }
     for f in quiet {
         unsafe { lua.exec_raw::<()>((f,), |state| raw::rove_envlog_quiet_fn(state, -1))? };
     }

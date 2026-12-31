@@ -457,6 +457,75 @@ e("s99-e1-owner-items", "surface", "kick",
   lua_regex=[r'^local Workspace = game:GetService\("Workspace"\)', r'^for i = 1, 20 do print\("row", i, i \* 3 \+ 1\) end -- x20',
              r':Kick\("Auth Error: invalid key given \(HWID mismatch\)"', r'^warn\("Auth Error", body\)'],
   lua_not_contains=["Workspace_2", "R.body", "R.LocalPlayer", "R.HttpService"])
+# ---------------------------------------------------------------- E3: obfuscators and loaders (31 Dec)
+# tools/obf/gen.sh makes s70-s79 from tools/obf/src with open-source tools only: Prometheus
+# (github.com/prometheus-lua/Prometheus, presets Weak/Vmify/Medium; based on Prometheus by Elias
+# Oelschner, see tools/obf/README.md), a WeAreDevs-style string-table + loadstring wrapper, and
+# IronBrew2- / MoonSec-shaped register VMs (tools/obf/vm51.py). Every form prints the same OBF_ tags
+# (MoonSec-shaped errors carry its "Sec:" prefix). A protector's runtime bookkeeping (getfenv /
+# setfenv on its own env, newproxy(true) probes, setmetatable({}, mt) decoys, the MoonSec wrapper's
+# pcall around every call, Prometheus's anti-tamper pcall self-checks) is counted in one
+# "-- Not shown" line instead of filling the log.
+OBF_RAN = ["OBF_%02d" % i for i in range(1, 19) if i not in (7, 9)]
+OBF_COMMON = dict(flags=["hook", "metatable", "tamper", "http", "file_write", "env"],
+                  callees=["hookmetamethod", "writefile", "loadstring"], event_kinds=["connect", "load"],
+                  output_contains=OBF_RAN,
+                  lua_contains=['print("OBF_01 start", "FixturePlayer")', 'print("OBF_18 end")', 'game:HttpGet("https://example.com/")',
+                                'writefile("obf_state.json"', "simulated by the env logger", "a protector's own bookkeeping"],
+                  lua_regex=[r'^local \w+ = Instance\.new\("ScreenGui"\)', r'\w+:Connect\(function',
+                             r'hookmetamethod\(game, "__index", function\([^\n]*\n\tprint\("OBF_05 hook saw", "Name"\)',
+                             r'\n\terror\("[^"\n]*OBF_07 boom"\)', r'^print\("OBF_18 end"\)'],
+                  lua_not_regex=[r'^error\("[^"\n]*OBF_07', r'^\t+print\("OBF_18 end"\)', r'^print\("OBF_05', r'^\t*setfenv\(',
+                                 r'^\t*(local \w+ = )?newproxy\(', r'^\t*getfenv\(\d*\)'],
+                  lua_not_contains=["the same table", "called here for replay", "(cycle)"],
+                  max_seconds=30, end_reasons=["idle", "finished"])
+e("s70-obf-prom-weak", "hostile", "obfuscation",
+  "obf-base.luau through Prometheus preset Weak (Vmify + constant array + wrap in function). Its VM sets every closure's env with setfenv(f, getfenv()) and probes newproxy(true): both are bookkeeping and only counted. The error OBF_07 stays inside its pcall's function; the rethrow wrapper's inner function is declared before the function that calls it (replay).",
+  **OBF_COMMON)
+e("s71-obf-prom-vmify", "hostile", "obfuscation",
+  "obf-base.luau through Prometheus preset Vmify only: every script function is a closure of the VM, methods are called through their values (game.GetService(game, x)), globals come from the env table.",
+  **OBF_COMMON)
+e("s72-obf-prom-medium", "hostile", "obfuscation", "Prometheus preset Medium (encrypted strings, anti-tamper, Vmify, constant array, numbers to expressions). The anti-tamper's 24 pcall self-checks (functions that only raise and catch 'attempt to perform arithmetic' errors at one line) and its getfenv/setfenv/newproxy traffic fold into the 'Not shown' line: the log is ~150 lines, not ~700.",
+  **dict(OBF_COMMON, lua_contains=OBF_COMMON["lua_contains"] + ["pcall self-checks"], lua_max_bytes=40000))
+e("s73-obf-wad-style", "hostile", "obfuscation",
+  "WeAreDevs-style: Prometheus Weak output re-wrapped as a shuffled escaped-string table decoded at run time and handed to loadstring (the classic 'obfuscated by WeAreDevs' shape, made with open tools only).",
+  **OBF_COMMON)
+e("s74-obf-ib2-shape", "hostile", "obfuscation",
+  "IronBrew2-shaped VM (tools/obf/vm51.py ib2): luac 5.1 bytecode of obf-base re-encoded with an XOR key, a gBits deserializer, an opcode-shuffled interpreter whose closures all share one proto, and setmetatable({}, {__index=...}) decoys. Decoys are counted, not shown.",
+  **OBF_COMMON)
+e("s75-obf-ms-shape", "hostile", "obfuscation",
+  "MoonSec-shaped VM (tools/obf/vm51.py ms): every call goes through a per-closure wrapper that pcalls the function and raises the error again with a 'Sec:' prefix. The wrappers are dropped (counted as 'the VM's pcall around every function call'), so each pcall shows the script's own function and the error inside it, as plain code does.",
+  **dict(OBF_COMMON, output_contains=[t for t in OBF_RAN if t not in ("OBF_08", "OBF_10")] + ["OBF_08 caught false Sec:OBF_07 boom", "OBF_10 rethrown false Sec:wrapped: Sec:OBF_09 inner"],
+         lua_contains=OBF_COMMON["lua_contains"] + ["the VM's pcall around every function call"]))
+LT_VM_RAN = [t for t in LT_RAN if t != "LT_29"]
+e("s76-lt-ib2-shape", "hostile", "obfuscation",
+  "The owner's LT_ test (tools/lt/lt-plain.luau) through the IronBrew2-shaped VM. Methods are called through their values, so __namecall never runs and LT_29 (printed inside the namecall hook) cannot print under any VM; every other tag and every simulated handler must.",
+  flags=["hook", "metatable", "tamper"], event_kinds=["connect"], output_contains=LT_VM_RAN, output_not_contains=["LT_49"],
+  lua_contains=LT_HANDLERS + ["simulated by the env logger", "handler never ran", 'print("LT_45 end")'],
+  lua_regex=[r'^print\("LT_45 end"\)', r'^local \w+ = Instance\.new\("ScreenGui"\)'],
+  lua_not_regex=[r'^\t+print\("LT_45 end"\)'], lua_not_contains=["R.LT_", "the same table"], max_seconds=30)
+e("s79-lt-ms-shape", "hostile", "obfuscation",
+  "s76 through the MoonSec-shaped VM (per-closure pcall wrapper, 'Sec:' prefixed re-raises): the wrappers are counted, not shown; the handlers and errors read as in s76.",
+  flags=["hook", "metatable", "tamper"], event_kinds=["connect"], output_contains=LT_VM_RAN, output_not_contains=["LT_49"],
+  lua_contains=LT_HANDLERS + ["simulated by the env logger", "handler never ran", 'print("LT_45 end")', "the VM's pcall around every function call"],
+  lua_regex=[r'^print\("LT_45 end"\)', r'^local \w+ = Instance\.new\("ScreenGui"\)'],
+  lua_not_regex=[r'^\t+print\("LT_45 end"\)'], lua_not_contains=["R.LT_", "the same table"], max_seconds=30)
+e("s77-loader-httpget-ib2", "hostile", "obfuscation",
+  "loadstring(game:HttpGet(url))() of an IronBrew2-shaped UI library (fake body fixtures/obf_payload_ib2.lua) that loads a second stage from the same URL once, then the script uses the library (Lib.new, win:Tab, a failing Tab call in a pcall). The loaded chunk's call comes before what it ran (not after its body), the payload's code is not dumped, and the failing Tab's error stays inside its pcall.",
+  flags=["http", "remote_code", "gui_inject", "persistence", "env"], callees=["loadstring", "HttpGet|:HttpGet|httpget"], event_kinds=["load"], chunks_min=3,
+  fake_http={"status": 200, "headers": {}, "body_file": "fixtures/obf_payload_ib2.lua"},
+  output_contains=["LD_01 stage1 payload", "LD_05 stage2 payload", "LD_04 stage2 returned table", "LD_02 window ObfHub", "LD_03 tab Main 1", "LD_06 bad tab caught false", "LD_07 end true"],
+  lua_contains=['print("LD_07 end", true)'],
+  lua_regex=[r'^local \w+ = chunk1\(\)[^\n]*\n(.*\n)*?print\("LD_01 stage1 payload"\)(.*\n)*?print\("LD_07 end", true\)'],
+  lua_not_regex=[r'print\("LD_01 stage1 payload"\)(.*\n)*?local \w+ = chunk1\(\)'],
+  lua_not_contains=["vm51 ib2-shaped sample", "Byte, Char, Sub, Concat"], max_seconds=30)
+e("s78-loader-request-prom", "hostile", "obfuscation",
+  "A request()-based loader (syn.request / http_request fallback) of a Prometheus-obfuscated library (fake body fixtures/obf_payload_prom.lua), pcall'd as a whole: the payload yields (its own HttpGet of stage 2), so the chunk's run continues after the pcall started; its statements must sit inside the pcall'd function, not in a 'started where the log could not see' block at the end.",
+  flags=["http", "remote_code", "gui_inject", "persistence", "env"], callees=["loadstring", "request|http_request|syn.request"], event_kinds=["load"], chunks_min=3,
+  fake_http={"status": 200, "headers": {}, "body_file": "fixtures/obf_payload_prom.lua"},
+  output_contains=["LD_01 stage1 payload", "LD_05 stage2 payload", "LD_04 stage2 returned table", "LD_08 loaded true table", "LD_02 window ReqHub", "LD_03 tab Settings 1", "LD_09 end"],
+  lua_regex=[r'pcall\(chunk\)[^\n]*\n(.*\n)*?print\("LD_01 stage1 payload"\)(.*\n)*?print\("LD_08 loaded"(.*\n)*?^print\("LD_09 end"\)'],
+  lua_not_contains=["started where the log could not see", "setfenv(function(", "local function a(a,w,V)"], max_seconds=30)
 # envcrypto (30 Dec): the data trace's crypto scripts (c00-c09, plain, one-line and VM-shaped),
 # their entries in crypto_entries.json. Every other script must name no algorithm (no false
 # positives); "unknown algorithm" structure notes are allowed.

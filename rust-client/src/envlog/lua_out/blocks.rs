@@ -419,6 +419,8 @@ pub struct Renderer<'a> {
     prefix_ix: usize,
     #[cfg(test)]
     pub dbg_seq: u64,
+    /// getfenv calls left out (the env already named), print pass.
+    pub getfenv_again: u64,
 }
 
 impl<'a> Renderer<'a> {
@@ -466,6 +468,7 @@ impl<'a> Renderer<'a> {
             prefix_ix: 0,
             #[cfg(test)]
             dbg_seq: 0,
+            getfenv_again: 0,
         };
         if mode == Mode::Plan {
             r.plan.fn_parent.clear();
@@ -1524,10 +1527,31 @@ impl<'a> Renderer<'a> {
     fn args(&mut self, args: &[Value], seq: u64) -> String {
         let mut v: Vec<String> = Vec::with_capacity(args.len().min(MAX_ARGS) + 1);
         let over = self.arg_override.take();
-        for (k, a) in args.iter().take(MAX_ARGS).enumerate() {
-            match &over {
-                Some((p, x)) if *p == k => v.push(x.clone()),
-                _ => v.push(self.val(a, seq).s),
+        // Functions handed over together are bound last-first: binding one
+        // runs nothing, and the first's body may call a later one
+        // (pcall(f, g) with f calling g), which must be declared before it.
+        let funcs = args.iter().take(MAX_ARGS).filter(|a| matches!(a, Value::Func { kind: FuncKind::Script, .. })).count();
+        if funcs >= 2 {
+            let mut out: Vec<Option<String>> = vec![None; args.len().min(MAX_ARGS)];
+            for (k, a) in args.iter().take(MAX_ARGS).enumerate().rev() {
+                if matches!(a, Value::Func { kind: FuncKind::Script, .. }) && !matches!(&over, Some((p, _)) if *p == k) {
+                    out[k] = Some(self.val(a, seq).s);
+                }
+            }
+            for (k, a) in args.iter().take(MAX_ARGS).enumerate() {
+                let x = match (&over, out[k].take()) {
+                    (Some((p, x)), _) if *p == k => x.clone(),
+                    (_, Some(x)) => x,
+                    _ => self.val(a, seq).s,
+                };
+                v.push(x);
+            }
+        } else {
+            for (k, a) in args.iter().take(MAX_ARGS).enumerate() {
+                match &over {
+                    Some((p, x)) if *p == k => v.push(x.clone()),
+                    _ => v.push(self.val(a, seq).s),
+                }
             }
         }
         let mut s = v.join(", ");
@@ -1949,7 +1973,7 @@ impl<'a> Renderer<'a> {
                 // nothing in it was logged.
                 // (task.spawn / task.delay are Spawn events: their thread says.)
                 if callee_name(callee).is_some_and(|n| matches!(n, "pcall" | "xpcall" | "ypcall")) {
-                    let quiet = args.first().is_some_and(|v| matches!(v, Value::Func { vid, kind: FuncKind::Script | FuncKind::LoadedChunk { .. }, .. } if !self.an.func_group.contains_key(vid)));
+                    let quiet = args.first().is_some_and(|v| matches!(v, Value::Func { vid, kind: FuncKind::Script | FuncKind::LoadedChunk { .. }, .. } if !self.an.func_group.contains_key(vid) && !self.an.chunk_roots.contains(vid)));
                     if quiet {
                         extra.push("the function ran, with no logged calls".into());
                     }
@@ -2051,6 +2075,9 @@ impl<'a> Renderer<'a> {
                 let call_here = last.is_none()
                     && callee_name(callee) == Some("setfenv")
                     && match args.first() {
+                        // Not when a later event hands the function on
+                        // (pcall(f), a Connect): that one runs it in the replay.
+                        Some(Value::Func { vid, .. }) if self.an.func_last_use.get(vid).is_some_and(|&s| s > seq) => false,
                         Some(Value::Func { vid, kind: FuncKind::Script, .. }) => self
                             .an
                             .func_group
@@ -2073,10 +2100,34 @@ impl<'a> Renderer<'a> {
                         return None;
                     }
                     None => {
+                        // getfenv(n) whose result the log does not have (the
+                        // VM threw it away): nothing to replay, same count.
+                        if callee_name(callee) == Some("getfenv")
+                            && bodies.is_empty()
+                            && e.flags.is_empty()
+                            && e.errored.is_none()
+                            && ret.as_ref().is_none_or(|r| r.is_empty())
+                            && args.iter().all(|a| matches!(a, Value::Num { .. }))
+                        {
+                            if self.mode == Mode::Print {
+                                self.getfenv_again += 1;
+                            }
+                            return None;
+                        }
                         // getfenv(1) again: the env the .lua already named.
                         let env_getter = matches!(callee_name(callee), Some("getfenv" | "getgenv" | "getrenv" | "getreg"));
                         if was_ref && env_getter && bodies.is_empty() && e.flags.is_empty() {
                             let named = ret.as_ref().and_then(|r| r.first()).map(|v| self.val(v, seq).s).filter(|n| is_ident(n));
+                            // getfenv again for the env the .lua already named:
+                            // an obfuscator's VM asks for it on every global
+                            // (thousands of times); left out, counted in the
+                            // summary.
+                            if named.is_some() && callee_name(callee) == Some("getfenv") && e.errored.is_none() {
+                                if self.mode == Mode::Print {
+                                    self.getfenv_again += 1;
+                                }
+                                return None;
+                            }
                             if let Some(n) = named {
                                 let mut c = self.line_comment(e);
                                 if !c.is_empty() {

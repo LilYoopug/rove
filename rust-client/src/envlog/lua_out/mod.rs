@@ -228,9 +228,20 @@ fn render_pass(log: &EnvLog, opts: &LuaOptions, an: &analyze::Analysis, force_r:
             r.comment_line(&line);
         }
     }
+    let mut plumbing: Vec<String> = Vec::new();
+    if r.getfenv_again > 0 {
+        plumbing.push(format!("getfenv x{} (the env already named, or the result unused)", thousands(r.getfenv_again)));
+    }
+    for (what, n) in &an.plumbing_counts {
+        plumbing.push(format!("{what} x{}", thousands(*n)));
+    }
     r.blank_line();
     let foot = footer(log);
-    let foot_lines = foot.len() as u32 + 1;
+    let mut foot_lines = foot.len() as u32 + 1;
+    if !plumbing.is_empty() {
+        r.comment_line(&format!("Not shown (a protector's own bookkeeping, no effect on what the script did): {}", plumbing.join("; ")));
+        foot_lines += 1;
+    }
     for line in foot {
         r.comment_line(&line);
     }
