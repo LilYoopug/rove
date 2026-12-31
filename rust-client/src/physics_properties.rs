@@ -71,6 +71,7 @@ pub fn property(view: &WorldView, id: &str, name: &str) -> Option<Value> {
         "Anchored"
             | "CanCollide"
             | "CanTouch"
+            | "CustomPhysicalProperties"
             | "Gravity"
             | "WalkSpeed"
             | "HipHeight"
@@ -87,6 +88,11 @@ pub fn property(view: &WorldView, id: &str, name: &str) -> Option<Value> {
         ("Humanoid", "RigType") => return Some(Value::from(0)),
         ("Part", "Shape") => return Some(Value::from(1)),
         (_, "CanTouch") if is_basepart_class(class) => return Some(Value::Bool(true)),
+        // Every BasePart is constructed with nil custom physical properties;
+        // a creation that leaves the field out keeps that default (a MeshPart
+        // made by a server script, like a cast fishing bobber, reports only
+        // the fields it changed).
+        (_, "CustomPhysicalProperties") if is_basepart_class(class) => return Some(Value::Null),
         _ => {}
     }
     constructors()

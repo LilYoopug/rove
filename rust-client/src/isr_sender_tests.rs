@@ -201,3 +201,33 @@ fn adaptive_records_decode_exactly_with_the_received_isr_reader() {
         }
     }
 }
+
+/// The real client's co-sent standing root (Fisch, Moosewood dock, capture c4,
+/// 189 of 210 co-sent root records): header 0x50, linear (0, 2^-11, 0), the
+/// lattice rotation mode with word 0.
+const REAL_CLIENT_STANDING_ROOT_PV: &str = "5049915f3f0ef2982000000100000000000000";
+
+#[test]
+fn a_simulated_standing_root_goes_out_byte_for_byte_like_the_real_one() {
+    let real = unhex(REAL_CLIENT_STANDING_ROOT_PV);
+    let decoded = rove_client_core::instance_state::read_adaptive_pv(
+        &mut rove_client_core::wire::Reader::new(&real),
+    )
+    .unwrap();
+    let frame = PartFrame {
+        id: 1234u64 << 32 | 42,
+        position: vec3(&decoded["position"]),
+        rotation: crate::physics_sender::IDENTITY,
+        linear: [0.0; 3],
+        angular: [0.0; 3],
+    };
+    let schema = schema(3, 2);
+    // The plain record of an exact identity at rest is the resting 0x60 form.
+    let plain = record(&schema, &view(), &frame, true).unwrap();
+    assert_eq!(record_body(&plain, 1)[0], 0x60);
+    let standing = PartFrame { linear: standing_root_linear(frame.linear), ..frame.clone() };
+    let root = root_record(&schema, &view(), &standing, true).unwrap();
+    assert_eq!(hex(record_body(&root, 1)), REAL_CLIENT_STANDING_ROOT_PV);
+    // A root that really moves keeps its own velocity.
+    assert_eq!(standing_root_linear([0.0, -5.6, 0.0]), [0.0, -5.6, 0.0]);
+}

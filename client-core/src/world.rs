@@ -2070,6 +2070,53 @@ impl WorldStore {
         Ok(())
     }
 
+    /// A change this client makes to its own world and replicates itself (a
+    /// Tool it equips moves to its character, the RightGrip weld it makes:
+    /// Humanoid:EquipTool on a real client). The server never echoes it, so
+    /// the received world takes it here, at the current sequence and with no
+    /// journal record (the scripts made it already); any later received
+    /// change supersedes it. `set` changes an existing instance, `create`
+    /// adds one (a node record, as in a snapshot), `remove` drops one.
+    pub fn apply_local(&mut self, kind: &str, id: &str, value: &Value) -> Result<(), String> {
+        let sequence = self.data.sequence;
+        let mut next = self.data.as_ref().clone();
+        match kind {
+            "set" => {
+                let fields = value.as_object().ok_or("local set fields must be an object")?;
+                let record = next.get(id).cloned().ok_or("local set target is not present")?;
+                let mut changed = record.as_ref().clone();
+                apply_set_to_record(&mut changed, &next, &mut self.pool, sequence, fields, None,
+                    &mut |_| None, None, None)?;
+                next.replace_record(changed);
+            }
+            "create" => {
+                if next.get(id).is_some() {
+                    return Err("local create target is already present".into());
+                }
+                let mut node = NodeRecord::parse_in_world(value, &mut self.pool, None, Some(&next))?;
+                if node.id.as_ref() != id {
+                    return Err("local create id differs from node id".into());
+                }
+                node.set_created_sequence(sequence)?;
+                next.insert(node);
+                if next.node_count > MAX_NODES {
+                    return Err("local create exceeds 400000 nodes".into());
+                }
+            }
+            "remove" => {
+                if next.get(id).is_none() {
+                    return Ok(());
+                }
+                remove_subtree(&mut next, id);
+                next.compact_if_sparse();
+            }
+            _ => return Err(format!("unsupported local change {kind:?}")),
+        }
+        self.data = Arc::new(next);
+        self.prune_interns();
+        Ok(())
+    }
+
     /// Serialize a normalized snapshot. This is an allocation-heavy boundary
     /// operation; Actor simulation should use `view()` instead.
     pub fn to_snapshot(&self) -> Value {
@@ -3373,6 +3420,35 @@ impl InternPool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn local_changes_reach_the_received_world_without_a_sequence_and_yield_to_received_ones() {
+        use serde_json::json;
+        let mut store = WorldStore::from_snapshot(&json!({"version":1,"sequence":5,"nodes":[
+            {"id":"ws","class_name":"Workspace","properties":{}},
+            {"id":"char","class_name":"Model","parent":"ws","properties":{}},
+            {"id":"pack","class_name":"Backpack","properties":{}},
+            {"id":"tool","class_name":"Tool","parent":"pack","properties":{}},
+            {"id":"handle","class_name":"Part","parent":"tool","properties":{}}
+        ]})).unwrap();
+        store.apply_local("set", "tool", &json!({"Parent":{"$ref":"char"}})).unwrap();
+        store.apply_local("create", "1:9", &json!({"id":"1:9","class_name":"Weld","parent":"char",
+            "properties":{"Part0":{"$ref":"char"},"Part1":{"$ref":"handle"}}})).unwrap();
+        let view = store.view();
+        assert_eq!((store.sequence(), view.parent("tool")), (5, Some("char")));
+        let children: Vec<String> = view.child_nodes("char").iter().map(|n| n.id().to_owned()).collect();
+        assert_eq!(children, ["tool", "1:9"]);
+        assert!(view.child_nodes("pack").is_empty());
+        assert_eq!(view.read_only_node("1:9").unwrap().created_sequence(), Some(5));
+        assert!(store.apply_local("set", "missing", &json!({"Parent":null})).is_err());
+        assert!(store.apply_local("create", "1:9", &json!({"id":"1:9","class_name":"Weld"})).is_err());
+        // The server moves the tool back: the received change wins.
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":6,"actions":[
+            {"kind":"set","sequence":6,"id":"tool","fields":{"Parent":{"$ref":"pack"}}}]})).unwrap();
+        assert_eq!(store.view().parent("tool"), Some("pack"));
+        store.apply_local("remove", "1:9", &Value::Null).unwrap();
+        assert!(!store.contains("1:9") && store.sequence() == 6);
+    }
+
     #[test]
     #[cfg(target_pointer_width = "64")]
     fn node_record_fits_the_128_byte_allocation_class() {

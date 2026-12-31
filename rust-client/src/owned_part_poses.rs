@@ -35,19 +35,41 @@ struct TopologyCache {
     idle_ticks: u16,
     characters: HashSet<Arc<str>>,
     connected: HashSet<Arc<str>>,
+    /// The parts each active assembly link joins (both ends known).
+    links: HashMap<Arc<str>, Vec<Arc<str>>>,
+    /// Parts in a link whose other end is not known (yet).
+    dangling: HashSet<Arc<str>>,
     hinge_frames: HashMap<Arc<str>,bool>,
     pending_frames: HashSet<Arc<str>>,
     pending_enabled: Vec<String>,
+    /// When the last whole-world scan ran, how long it took (seconds) and
+    /// how many instances it walked.
+    last_scan: Option<(std::time::Instant, f64, usize)>,
+    /// The next check rescans whatever the last scan cost.
+    forced: bool,
+    scans: u64,
+    scans_deferred: u64,
 }
+/// Any creation or removal anywhere invalidates the topology, and its rescan
+/// walks the whole world (Fisch's Moosewood streams parts in all the time:
+/// a quarter of the world thread went into rescans). While the last scan
+/// was costly, the next waits up to this many times its cost (at most
+/// TOPOLOGY_STALE_LIMIT) and the old links stand meanwhile; a part about
+/// to be simulated from a grant, and a change this client made, rescan at
+/// once. Cheap scans (a tenth of TOPOLOGY_DEFER_MIN) and small worlds (fewer
+/// than DEFER_WORLD_NODES instances) never wait.
+const TOPOLOGY_COST_FACTOR: f64 = 10.;
+const TOPOLOGY_STALE_LIMIT: f64 = 2.;
+const TOPOLOGY_DEFER_MIN: f64 = 0.005;
+pub(crate) const DEFER_WORLD_NODES: usize = 20_000;
 
 #[derive(Default)]
 pub(crate) struct OwnedPartPoses {
     pub python_submitted_model: bool,
-    /// The server's own records show legacy PV: parts it hands over are sent
-    /// only then (an AdaptivePV server such as Crossroads ends the session on
-    /// a legacy record, and a part handed over at spawn would go out before
-    /// any record arrived).
-    pub legacy_pv_confirmed: bool,
+    /// The own character's parts at their predicted poses (the previous
+    /// tick's): a rope or drive from an owned part to one of them (a fishing
+    /// bobber's rope to the rod tip) pulls at that pose.
+    pub kinematic_supports: HashMap<String, crate::owned_part_scene::KinematicSupport>,
     pending: BTreeMap<String, Value>,
     topology: RefCell<TopologyCache>,
     accepted: u64,
@@ -158,6 +180,32 @@ impl OwnedPartPoses {
     pub(crate) fn receive_water(&mut self,packet:&[u8]) {
         self.simulation.receive_water(packet);
     }
+    /// The received world took a change this client made itself (a Tool
+    /// it equipped, the grip it made): what it joins and contains is read
+    /// again.
+    pub fn local_world_changed(&mut self) {
+        self.simulation.local_world_changed();
+        let t = self.topology.get_mut();
+        t.ready = false;
+        t.forced = true;
+        t.pending_frames.clear();
+        t.pending_enabled.clear();
+    }
+    /// Whether the assembly topology reflects every change seen so far.
+    pub(crate) fn topology_current(&self) -> bool {
+        self.topology.borrow().ready
+    }
+    /// The next topology check rescans the world even if the last scan was
+    /// costly (a part is about to be simulated on what it reports).
+    pub(crate) fn force_topology(&self) {
+        self.topology.borrow_mut().forced = true;
+    }
+    pub(crate) fn topology_report(&self) -> Value {
+        let t = self.topology.borrow();
+        json!({"scans":t.scans,"scans_deferred":t.scans_deferred,
+            "last_scan_us":t.last_scan.map(|(_, cost, _)| (cost * 1e6) as u64),
+            "last_scan_nodes":t.last_scan.map(|(_, _, nodes)| nodes)})
+    }
     pub fn observe_replication(&mut self, record: &SessionRecord) {
         self.simulation.observe_replication(record);
         let t = self.topology.get_mut();
@@ -201,7 +249,8 @@ impl OwnedPartPoses {
             t.ready = false;
             t.pending_frames.clear();
             t.pending_enabled.clear();
-            if t.idle_ticks > 0 && (t.characters.capacity() > 0 || t.connected.capacity() > 0 || t.hinge_frames.capacity()>0) {
+            if t.idle_ticks > 0 && (t.characters.capacity() > 0 || t.connected.capacity() > 0 || t.hinge_frames.capacity()>0
+                || t.links.capacity() > 0 || t.dangling.capacity() > 0) {
                 *t = TopologyCache::default();
             }
         }
@@ -220,9 +269,22 @@ impl OwnedPartPoses {
             view.class_name(&id).is_some_and(|class| assembly_link(class,parents))) {
             return;
         }
+        if !topology.forced {
+            if let Some((at, cost, nodes)) = topology.last_scan {
+                let wait = (cost * TOPOLOGY_COST_FACTOR).min(TOPOLOGY_STALE_LIMIT);
+                if nodes >= DEFER_WORLD_NODES && wait >= TOPOLOGY_DEFER_MIN && at.elapsed().as_secs_f64() < wait {
+                    topology.ready = false;
+                    topology.scans_deferred += 1;
+                    return;
+                }
+            }
+        }
+        let started = std::time::Instant::now();
         let TopologyCache {
             characters,
             connected,
+            links,
+            dangling,
             hinge_frames,
             pending_enabled,
             ..
@@ -231,7 +293,11 @@ impl OwnedPartPoses {
         hinge_frames.clear();
         characters.clear();
         connected.clear();
+        links.clear();
+        dangling.clear();
+        let mut walked = 0usize;
         view.for_each_node(|node| {
+            walked += 1;
             if node.class_name() == "Player" {
                 if let Some(v) = node.property("Character") {
                     if let Some(id) = v.get("$ref").and_then(Value::as_str) {
@@ -277,6 +343,13 @@ impl OwnedPartPoses {
                 })
             };
             if !inactive_link(view,node.id(),&parts,legacy) {
+                match &parts {
+                    [Some(a), Some(b)] => {
+                        links.entry(a.clone()).or_default().push(b.clone());
+                        links.entry(b.clone()).or_default().push(a.clone());
+                    }
+                    _ => dangling.extend(parts.iter().flatten().cloned()),
+                }
                 connected.extend(parts.into_iter().flatten());
             }
         });
@@ -286,10 +359,19 @@ impl OwnedPartPoses {
         if connected.capacity() > connected.len().saturating_mul(4).max(64) {
             connected.shrink_to(connected.len().max(16));
         }
+        if links.capacity() > links.len().saturating_mul(4).max(64) {
+            links.shrink_to(links.len().max(16));
+        }
+        if dangling.capacity() > dangling.len().saturating_mul(4).max(64) {
+            dangling.shrink_to(dangling.len().max(16));
+        }
         if hinge_frames.capacity()>hinge_frames.len().saturating_mul(4).max(32) {
             hinge_frames.shrink_to_fit();
         }
         topology.ready = true;
+        topology.forced = false;
+        topology.scans += 1;
+        topology.last_scan = Some((started, started.elapsed().as_secs_f64(), walked));
     }
 
     pub fn observe(&mut self, intents: &[Value]) {
@@ -347,6 +429,23 @@ impl OwnedPartPoses {
         frames
     }
 
+    /// Whether `id` sits inside a player's character model below its own
+    /// parts (a Tool's part, such as a cast fishing bobber). A client is only
+    /// handed such a part inside its own character.
+    pub(crate) fn inside_character(&self, view: &WorldView, parents: &HashMap<String, String>, id: &str) -> bool {
+        self.ensure_topology(view, parents);
+        let topology = self.topology.borrow();
+        let mut cursor = view.parent(id);
+        for _ in 0..256 {
+            let Some(at) = cursor else { return false };
+            if topology.characters.contains(at) {
+                return true;
+            }
+            cursor = view.parent(at);
+        }
+        false
+    }
+
     fn frame(
         &self,
         view: &WorldView,
@@ -377,7 +476,7 @@ impl OwnedPartPoses {
             return Err("part_not_known_unanchored");
         }
         self.ensure_topology(view, parents);
-        if self.topology.borrow().connected.contains(id)
+        if (self.topology.borrow().connected.contains(id) && !self.massless_assembly_root(view, id))
             || [
                 "PhysicsRepRootPart",
                 "PhysicsRepRootRef",
@@ -398,8 +497,12 @@ impl OwnedPartPoses {
             let topology = self.topology.borrow();
             let mut cursor = id;
             let mut in_workspace = false;
-            for _ in 0..256 {
-                if topology.characters.contains(cursor) {
+            for depth in 0..256 {
+                // The character's own parts (its model's children: the root
+                // and limbs) move with the character controller. A part deeper
+                // in it that no joint connects (a Tool's fishing bobber on a
+                // rope) is an assembly of its own, simulated like any other.
+                if depth <= 1 && topology.characters.contains(cursor) {
                     return Err("character_pose_excluded");
                 }
                 if view.class_name(cursor) == Some("Workspace") {
@@ -436,6 +539,36 @@ impl OwnedPartPoses {
             },
             source,
         ))
+    }
+
+    /// `id` joined only to massless parts (directly or through each other):
+    /// the assembly's root, whose pose and velocity are the assembly's. Its
+    /// welded massless parts follow it on the server and add no mass, so it
+    /// is simulated and sent alone. Fisch's bobber carries its bait this way
+    /// (a "Stock" Sphere on a WeldConstraint, a Ball welded to that: real
+    /// 0.751 reports the bobber's AssemblyMass as its own, 0.02).
+    fn massless_assembly_root(&self, view: &WorldView, id: &str) -> bool {
+        let topology = self.topology.borrow();
+        let massless = |part: &str| view.read_only_node(part).is_some_and(|n|
+            n.property_bool("Massless") == Some(true) && n.property_bool("Anchored") != Some(true));
+        if massless(id) || topology.dangling.contains(id) {
+            return false;
+        }
+        let mut seen: HashSet<&str> = HashSet::from([id]);
+        let mut stack = vec![id];
+        while let Some(part) = stack.pop() {
+            for next in topology.links.get(part).into_iter().flatten() {
+                let next: &str = next;
+                if !seen.insert(next) {
+                    continue;
+                }
+                if seen.len() > 64 || topology.dangling.contains(next) || !massless(next) {
+                    return false;
+                }
+                stack.push(next);
+            }
+        }
+        seen.len() > 1
     }
 
     pub(crate) fn reject(&mut self, reason: &'static str) {
@@ -491,7 +624,7 @@ impl OwnedPartPoses {
     pub fn report(&self) -> Value {
         json!({"authored_pose_writes":self.accepted,"records_prepared":self.prepared,
             "pending_parts":self.pending.len(),"coalesced":self.coalesced,"rejected":self.rejected,
-            "velocity_sources":self.velocity_sources,"local_dynamics":self.simulation.report(self.python_submitted_model)})
+            "velocity_sources":self.velocity_sources,"topology":self.topology_report(),"local_dynamics":self.simulation.report(self.python_submitted_model)})
     }
 }
 
