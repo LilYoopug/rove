@@ -270,7 +270,9 @@ pub(crate) fn reconstruct(g: &Graph, secret: &dyn Fn(&[u8]) -> bool) -> Vec<Reco
             }
             // Partial, named nothing, and nothing reproduced or several branches unseen: an
             // obfuscator's own machinery more likely than an algorithm; counted, not shown.
-            let named = a.structure.iter().any(|x| !x.starts_with("no known algorithm") && !x.starts_with("loop:"));
+            // "state:" (a table changed in place, state kept between calls) names no algorithm: a
+            // Prometheus VM's interpreter has it too, and came out as a 34,000-line unchecked block.
+            let named = a.structure.iter().any(|x| !x.starts_with("no known algorithm") && !x.starts_with("loop:") && !x.starts_with("state:"));
             let branches = a.notes.iter().filter(|n| n.contains("a branch on the data")).count();
             if a.status != "verified" && !named && (a.matched == 0 || branches >= 2) {
                 DROPPED.with(|d| d.set(d.get() + 1));
