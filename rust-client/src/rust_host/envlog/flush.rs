@@ -543,9 +543,8 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
                 // line (often one CALL), and one budget for all of them would
                 // fold a single print into thousands of other calls.
                 let callee_tag = if namecall { tag_pc(method.as_deref().unwrap_or("")) } else { callee_ptr as u32 ^ (callee_ptr >> 32) as u32 };
-                let seen = run.flush.call_seen.entry(Site { pc: tag_pc("call") ^ callee_tag.rotate_left(7), ..site }).or_default();
-                *seen += 1;
-                let light = *seen > run.builder.caps().site_budget as u64 + 1
+                let seen = site_count_add(&mut run.flush.call_seen, Site { pc: tag_pc("call") ^ callee_tag.rotate_left(7), ..site }, 1);
+                let light = seen > run.builder.caps().site_budget as u64 + 1
                     && light_callee(namecall, method.as_deref(), named.as_ref())
                     && raw_args.iter().all(|a| match a {
                         LValue::Table(_) | LValue::Function(_) | LValue::Thread(_) => false,
@@ -1624,9 +1623,7 @@ fn submit_inner(run: &mut Run, ev: Event, light: bool, keep: bool) -> (Site, boo
         }
     };
     if !exempt {
-        let n = run.flush.site_counts.entry(site_key).or_default();
-        *n += 1;
-        over = *n > budget;
+        over = site_count_add(&mut run.flush.site_counts, site_key, 1) > budget;
         if let EventKind::NewIndex { target, key, value, .. } = &ev.kind {
             let id = match target {
                 Value::Instance { iref, .. } => iref.clone(),
@@ -1764,7 +1761,7 @@ fn fold_count(run: &mut Run, slot: u32, n: u64) {
         return;
     };
     let site_key = meta.site_key;
-    *run.flush.site_counts.entry(site_key).or_default() += n;
+    site_count_add(&mut run.flush.site_counts, site_key, n);
     let (last_seq, order) = (run.flush.last_seq, run.flush.agg_order);
     let sample = run.flush.samples.get(&site_key);
     let agg = run.flush.repeats.entry(site_key).or_default();
@@ -1817,6 +1814,23 @@ const LAND_TRIGGERS: u32 = 16;
 /// around them: they happened after `first_seq` and before `last_seq + 1`.
 /// Bodied pcalls / raising calls kept per site past its budget.
 const KEPT_FOR_BODY: u32 = 4096;
+
+/// envbig: distinct sites a per-site count table follows. With no event cap a script that keeps
+/// loading new code makes new sites for as long as it runs (each entry about 50 bytes, in two
+/// tables): past this a new site isn't counted, so its calls never fold (every one shows; the
+/// log only gets longer) and the tables stay near 25 MB.
+pub(crate) const SITE_TABLE_MAX: usize = 1 << 18;
+
+/// Adds `n` to a site's count and returns it; a new site past `SITE_TABLE_MAX` counts as seen
+/// once (not followed).
+fn site_count_add(map: &mut HashMap<Site, u64>, key: Site, n: u64) -> u64 {
+    if map.len() >= SITE_TABLE_MAX && !map.contains_key(&key) {
+        return n.min(1);
+    }
+    let c = map.entry(key).or_default();
+    *c += n;
+    *c
+}
 
 fn land_repeats(run: &mut Run) {
     let budget = run.builder.caps().site_budget as u64;
@@ -2040,5 +2054,25 @@ fn note_input_enums(run: &mut Run, kind: &EventKind) {
         }
         EventKind::Repeat { of, .. } => note_input_enums(run, of),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod site_table_tests {
+    use super::*;
+
+    #[test]
+    fn a_site_table_stops_following_new_sites_at_its_cap() {
+        let mut map = HashMap::new();
+        for i in 0..SITE_TABLE_MAX as i32 {
+            assert_eq!(site_count_add(&mut map, Site { chunk: 1, line: i, pc: 0 }, 1), 1);
+        }
+        let old = Site { chunk: 1, line: 7, pc: 0 };
+        assert_eq!(site_count_add(&mut map, old, 2), 3, "a followed site still counts");
+        let new = Site { chunk: 2, line: 1, pc: 0 };
+        for _ in 0..10 {
+            assert_eq!(site_count_add(&mut map, new, 1), 1, "a new site past the cap never goes over a budget");
+        }
+        assert_eq!(map.len(), SITE_TABLE_MAX);
     }
 }

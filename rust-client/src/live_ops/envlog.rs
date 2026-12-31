@@ -8,6 +8,8 @@
 //! | `envlog.get` | `{run, seq}` | `{value}` |
 //! | `envlog.lua` / `envlog.text` | `{run, offset?}` | `{text, bytes, offset, complete, total_bytes, ...}` (≤3.5 MiB chunks) |
 //! | `envlog.json` | `{run, offset?}` | the same chunking, `enc:"zstd+b64"` |
+//! | `envlog.lua_page` / `envlog.text_page` | `{run, page?, line?}` | one page (about 4 MiB) of the paged output (envbig) |
+//! | `envlog.search` | `{run, kind, q, from?, limit?}` | `{hits: [[line, excerpt]], next}` |
 //! | `envlog.stop` / `envlog.extend` / `envlog.runs` / `envlog.drop` | | |
 //!
 //! Pushed: `live_event envlog` `{type: started | start_failed | progress | flag | ended, run, ...}`.
@@ -27,7 +29,7 @@ pub fn run(state: &mut State, vm: &mut Runtime, verb: &str, args: &Value, emit: 
     if !CAPABLE {
         return Err("no env log on this client".into());
     }
-    if !matches!(verb, "page" | "summary" | "get" | "lua" | "text" | "json" | "stop" | "extend" | "runs" | "drop") {
+    if !matches!(verb, "page" | "summary" | "get" | "lua" | "text" | "json" | "lua_page" | "text_page" | "search" | "stop" | "extend" | "runs" | "drop") {
         return Err(format!("Unknown envlog request envlog.{verb}"));
     }
     vm.live_native(&format!("envlog_{verb}"), args)
