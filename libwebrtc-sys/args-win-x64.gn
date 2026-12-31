@@ -1,0 +1,30 @@
+# Rove voice: libwebrtc M154 (branch-heads/8037) for Windows x64, against the same OpenSSL
+# 3.5.0 static build the Rove Windows worker links (configured as .github/actions/openssl:
+# VC-WIN64A no-shared no-legacy no-module no-apps). The checkout's clang-cl compiles it with
+# the MSVC STL (use_custom_libcxx=false) and the static CRT (/MT, a non-component release
+# build), which is what the Rust x86_64-pc-windows-msvc target links with +crt-static
+# (.cargo/config.toml).
+is_debug = false
+is_component_build = false
+target_os = "win"
+target_cpu = "x64"
+is_clang = true
+use_custom_libcxx = false
+enable_iterator_debugging = false
+rtc_build_ssl = false
+rtc_ssl_root = "@OPENSSL_INCLUDE@"
+libsrtp_build_boringssl = false
+libsrtp_ssl_root = "@OPENSSL_INCLUDE@"
+use_siso = false
+use_remoteexec = false
+clang_use_chrome_plugins = false
+treat_warnings_as_errors = false
+symbol_level = 0
+rtc_include_tests = false
+rtc_build_examples = false
+rtc_build_tools = false
+rtc_enable_protobuf = false
+rtc_include_internal_audio_device = false
+rtc_use_h264 = false
+enable_libaom = false
+rtc_include_dav1d_in_internal_decoder_factory = false

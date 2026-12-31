@@ -1,7 +1,7 @@
 //! Received voice audio: Opus decoding and the WAV file the listen-only voice
 //! prototype writes (`ROVE_VOICE_LISTEN=1`, see `rust_host::voice_listen`).
 //!
-//! Opus comes from the system's libopus (`libopus.so.0`, `libopus.0.dylib`),
+//! Opus comes from the system's libopus (`libopus.so.0`, `libopus.0.dylib`, `opus.dll`),
 //! opened at run time, so a build without the voice feature links nothing new and
 //! a machine without libopus still runs (voice then records RTP levels only).
 //! Real 0.751 clients carry libopus 1.5.2; Opus decoding is deterministic, so the
@@ -26,19 +26,44 @@ struct Lib {
     destroy: DestroyFn,
 }
 
+#[cfg(unix)]
+const OPUS_NAMES: &[&str] = &["libopus.so.0", "libopus.so", "libopus.0.dylib", "/opt/homebrew/lib/libopus.0.dylib"];
+#[cfg(unix)]
+unsafe fn open_lib(c: &CString) -> *mut c_void {
+    libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL)
+}
+#[cfg(unix)]
+unsafe fn lib_sym(handle: *mut c_void, c: &CString) -> *mut c_void {
+    libc::dlsym(handle, c.as_ptr() as *const c_char)
+}
+
+#[cfg(windows)]
+const OPUS_NAMES: &[&str] = &["opus.dll", "libopus-0.dll", "libopus.dll"];
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn LoadLibraryA(filename: *const c_char) -> *mut c_void;
+    fn GetProcAddress(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+}
+#[cfg(windows)]
+unsafe fn open_lib(c: &CString) -> *mut c_void {
+    LoadLibraryA(c.as_ptr())
+}
+#[cfg(windows)]
+unsafe fn lib_sym(handle: *mut c_void, c: &CString) -> *mut c_void {
+    GetProcAddress(handle, c.as_ptr())
+}
+
 fn lib() -> Option<&'static Lib> {
     static LIB: OnceLock<Option<Lib>> = OnceLock::new();
     LIB.get_or_init(|| unsafe {
-        for name in ["libopus.so.0", "libopus.so", "libopus.0.dylib", "/opt/homebrew/lib/libopus.0.dylib"] {
-            let c = CString::new(name).ok()?;
-            let handle = libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+        for name in OPUS_NAMES {
+            let c = CString::new(*name).ok()?;
+            let handle = open_lib(&c);
             if handle.is_null() {
                 continue;
             }
-            let sym = |s: &str| {
-                let c = CString::new(s).unwrap();
-                libc::dlsym(handle, c.as_ptr() as *const c_char)
-            };
+            let sym = |s: &str| lib_sym(handle, &CString::new(s).unwrap());
             let (c, d, x) = (sym("opus_decoder_create"), sym("opus_decode"), sym("opus_decoder_destroy"));
             if c.is_null() || d.is_null() || x.is_null() {
                 continue;

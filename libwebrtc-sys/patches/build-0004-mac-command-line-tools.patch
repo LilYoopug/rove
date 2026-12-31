@@ -1,0 +1,86 @@
+# Rove: lets the Chromium build config run on a Mac with only the Command Line Tools
+# (no Xcode.app): sdk_info.py falls back to the CLT package version when there is no
+# xcodebuild, and find_sdk.py finds the SDKs in <CLT>/SDKs and the tools in <CLT>/usr/bin.
+# Only the SDK lookup changes; compiler and flags are the same.
+diff --git a/config/apple/sdk_info.py b/config/apple/sdk_info.py
+index 646cc5e..c84fa34 100755
+--- a/config/apple/sdk_info.py
++++ b/config/apple/sdk_info.py
+@@ -62,11 +62,22 @@ def FillXcodeVersion(settings, developer_dir):
+         settings['xcode_build'] = version_plist['ProductBuildVersion']
+         return
+ 
+-    lines = (
+-        subprocess.check_output(['xcodebuild', '-version'])
+-        .decode('UTF-8')
+-        .splitlines()
+-    )
++    try:
++        lines = (
++            subprocess.check_output(
++                ['xcodebuild', '-version'], stderr=subprocess.DEVNULL
++            )
++            .decode('UTF-8')
++            .splitlines()
++        )
++    except (subprocess.CalledProcessError, OSError):
++        # Rove: only the Command Line Tools are installed (no Xcode.app, so no
++        # xcodebuild). Report the CLT package version in Xcode's format.
++        info = subprocess.check_output(
++            ['pkgutil', '--pkg-info=com.apple.pkg.CLTools_Executables']
++        ).decode('UTF-8')
++        clt = re.search(r'^version: (\d+)\.(\d+)', info, re.M)
++        lines = ['Xcode %s.%s' % clt.groups(), 'Build version CLT']
+     version_verbatim = lines[0].split()[-1]
+     settings['xcode_version'] = FormatVersion(version_verbatim)
+     settings['xcode_version_int'] = int(settings['xcode_version'], 10)
+@@ -98,13 +109,18 @@ def FillSDKPathAndVersion(settings, platform, xcode_version):
+         .decode('UTF-8')
+         .strip()
+     )
+-    settings['sdk_platform_path'] = (
+-        subprocess.check_output(
+-            ['xcrun', '-sdk', platform, '--show-sdk-platform-path']
++    try:
++        settings['sdk_platform_path'] = (
++            subprocess.check_output(
++                ['xcrun', '-sdk', platform, '--show-sdk-platform-path'],
++                stderr=subprocess.DEVNULL,
++            )
++            .decode('UTF-8')
++            .strip()
+         )
+-        .decode('UTF-8')
+-        .strip()
+-    )
++    except subprocess.CalledProcessError:
++        # Rove: the Command Line Tools have no platform directory.
++        settings['sdk_platform_path'] = os.path.dirname(settings['sdk_path'])
+     settings['sdk_build'] = (
+         subprocess.check_output(
+             ['xcrun', '-sdk', platform, '--show-sdk-build-version']
+diff --git a/mac/find_sdk.py b/mac/find_sdk.py
+index 4cb7184..ddafa02 100755
+--- a/mac/find_sdk.py
++++ b/mac/find_sdk.py
+@@ -83,6 +83,11 @@ def main():
+         raise Exception('Error %d running xcode-select' % job.returncode)
+     dev_dir = out.decode('UTF-8').rstrip()
+     sdk_dir = os.path.join(dev_dir, 'Platforms/MacOSX.platform/Developer/SDKs')
++    # Rove: the Command Line Tools keep their SDKs in <dev dir>/SDKs and their
++    # tools in <dev dir>/usr/bin.
++    clt = not os.path.isdir(sdk_dir) and os.path.isdir(os.path.join(dev_dir, 'SDKs'))
++    if clt:
++        sdk_dir = os.path.join(dev_dir, 'SDKs')
+ 
+     if not os.path.isdir(sdk_dir):
+         raise SdkError(
+@@ -110,7 +115,7 @@ def main():
+         print(sdk_path)
+ 
+     if options.print_bin_path:
+-        bin_path = 'Toolchains/XcodeDefault.xctoolchain/usr/bin/'
++        bin_path = 'usr/bin/' if clt else 'Toolchains/XcodeDefault.xctoolchain/usr/bin/'
+         print(os.path.join(dev_dir, bin_path))
+ 
+     if options.print_sdk_build:
