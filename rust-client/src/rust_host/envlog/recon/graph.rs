@@ -521,7 +521,14 @@ impl Graph {
     pub fn build(&mut self, w: &[u64]) {
         self.prepass(w);
         let mut r = Rd { w, i: 0 };
+        let mut steps = 0u32;
         while r.i < w.len() {
+            steps = steps.wrapping_add(1);
+            if steps & 0xffff == 0 && super::over() {
+                // Out of time: what is built so far (a cut).
+                self.cut = true;
+                break;
+            }
             let w0 = r.next();
             let kind = (w0 & 0xff) as u8;
             let nv = ((w0 >> 8) & 0xff) as usize;

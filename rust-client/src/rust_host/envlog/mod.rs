@@ -1809,8 +1809,8 @@ fn summary(log: &EnvLog) -> Json {
     if let Some(c) = log.crypto.as_deref() {
         out["crypto"] = crypto::summary(c);
         // Optional (envrecon): the reconstructed algorithms, by name and status.
-        if !c.recon.is_empty() {
-            out["recon"] = Json::Array(
+        if !c.recon.is_empty() && out["crypto"].is_object() {
+            out["crypto"]["recon"] = Json::Array(
                 c.recon
                     .iter()
                     .map(|a| serde_json::json!({"name": a.name, "status": a.status, "detail": a.detail, "structure": a.structure, "calls": a.calls, "matched": a.matched}))

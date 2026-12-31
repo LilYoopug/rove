@@ -383,7 +383,11 @@ pub(crate) fn recon(r: &mut super::blocks::Renderer, c: &CryptoLog) {
         for n in &a.notes {
             r.comment_line(n);
         }
-        r.comment_line(&format!("rebuilt from {} recorded operations (the VM's dataflow, not the source text); run this block to replay the recorded calls", thousands(a.ops)));
+        r.comment_line(&format!(
+            "rebuilt from {} recorded operations (the VM's dataflow, not the source text); {}",
+            thousands(a.ops),
+            if a.status == "verified" { "the block replays the recorded calls and asserts each gives what the script got" } else { "the block defines the functions; what the replays gave is listed in it" }
+        ));
         for l in &a.code {
             r.raw_line(l);
         }

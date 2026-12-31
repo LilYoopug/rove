@@ -45,9 +45,9 @@ unsafe extern "C-unwind" {
 }
 
 /// Budgets (normal; deep is 8x).
-const OPS: u64 = 3_000_000;
-const WORDS: u64 = 24_000_000;
-const SNAP: u64 = 2_000_000;
+const OPS: u64 = 1_500_000;
+const WORDS: u64 = 12_000_000;
+const SNAP: u64 = 1_000_000;
 const STR: u64 = 8 << 20;
 const MAX_ALGS: usize = 6;
 
@@ -63,6 +63,7 @@ pub(crate) fn wanted(mode: &str, recon: &str, source_len: usize) -> Option<u64> 
 
 /// Starts the trace (after rove_envlog_begin).
 pub(crate) fn start(lua: &Lua, mult: u64) {
+    MULT.with(|m| m.set(mult));
     unsafe {
         let _ = lua.exec_raw::<()>((), |state| rove_envlog_recon_config(state, OPS * mult, WORDS * mult, SNAP * mult, STR * mult));
     }
@@ -86,7 +87,7 @@ pub(crate) fn finish(lua: &Lua, names: &HashMap<usize, String>, secret: &dyn Fn(
     }
     let cnames: HashMap<u64, String> = names.iter().map(|(k, v)| (*k as u64, v.clone())).collect();
     let t0 = Instant::now();
-    set_deadline();
+    set_deadline(MULT.with(|m| m.get()).max(1));
     let mut g = Graph::new(cnames);
     g.build(&words);
     drop(words);
@@ -109,16 +110,17 @@ pub(crate) fn finish(lua: &Lua, names: &HashMap<usize, String>, secret: &dyn Fn(
 }
 
 thread_local! {
+    static MULT: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
     static DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
 
-/// The reconstruction's time is up (ROVE_RECON_MS, default 1500 ms of wall time for all of it).
+/// The reconstruction's time is up (ROVE_RECON_MS, default 700 ms of wall time for all of it; deep 8x).
 pub(crate) fn over() -> bool {
     DEADLINE.with(|d| d.get().is_some_and(|t| Instant::now() > t))
 }
 
-fn set_deadline() {
-    let ms: u64 = std::env::var("ROVE_RECON_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(1500);
+fn set_deadline(mult: u64) {
+    let ms: u64 = std::env::var("ROVE_RECON_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(700 * mult);
     DEADLINE.with(|d| d.set(Some(Instant::now() + Duration::from_millis(ms))));
 }
 
@@ -670,7 +672,7 @@ fn rebuild(g: &Graph, ix: &Index, closure: u32, frames: &[u32], secret: &dyn Fn(
         body.push(String::new());
         body.extend(f.lines.iter().cloned());
     }
-    let check_lines = |verify: bool| -> Vec<String> {
+    let check_lines = |verify: bool, results: &[(bool, String)], log_asserts: bool| -> Vec<String> {
         let mut v = Vec::new();
         for (i, (setup, call, exp, inplace)) in calls.iter().enumerate() {
             let expected = format!("{{n = {}, {}}}", exp.len(), exp.join(", "));
@@ -684,7 +686,16 @@ fn rebuild(g: &Graph, ix: &Index, closure: u32, frames: &[u32], secret: &dyn Fn(
                     i + 1
                 ));
             } else {
-                v.push(format!("do {setup} local r = table.pack({call}) print(\"replay {}:\", __same(r, {expected}){extra} and \"same as recorded\" or \"DIFFERS\", __show(r[1])) end", i + 1));
+                // The log: a verified one asserts its replays (silent); a partial one says what the check found.
+                match results.get(i) {
+                    Some((true, _)) if log_asserts => {
+                        v.push(format!("do {setup} assert(__same(table.pack({call}), {expected}){extra}, \"replay {} differs\") end", i + 1));
+                    }
+                    Some((ok, got)) => {
+                        v.push(format!("-- replay {}: {call} --> {} (recorded); the reconstruction gave {got}: {}", i + 1, exp.join(", "), if *ok { "the same" } else { "DIFFERENT" }));
+                    }
+                    None => v.push(format!("-- replay {}: {call} --> {} (recorded); not checked", i + 1, exp.join(", "))),
+                }
             }
         }
         v
@@ -708,7 +719,7 @@ fn rebuild(g: &Graph, ix: &Index, closure: u32, frames: &[u32], secret: &dyn Fn(
     let mut prog = prelude.clone();
     prog.extend(body.iter().cloned());
     prog.push("local __R = {}".into());
-    prog.extend(check_lines(true));
+    prog.extend(check_lines(true, &[], false));
     for (i, c) in inv_checks.iter().enumerate() {
         prog.push(format!("do local ok, r = pcall(function() return {c} end) __R[{}] = {{ok and r == true, \"inverse\"}} end", calls.len() + i + 1));
     }
@@ -716,11 +727,15 @@ fn rebuild(g: &Graph, ix: &Index, closure: u32, frames: &[u32], secret: &dyn Fn(
     let program = prog.join("\n");
     let mut matched = 0u32;
     let mut detail_fail: Option<String> = None;
+    let mut results: Vec<(bool, String)> = Vec::new();
+    let mut inv_ok = false;
     match verify::run(&program, Duration::from_millis(1500)) {
         Ok(res) => {
             let inv_res: Vec<bool> = res.iter().skip(calls.len()).map(|r| r.ok).collect();
+            results = res.iter().take(calls.len()).map(|r| (r.ok, r.got.clone())).collect();
             if let Some((_, inv_name, _)) = &inverse {
                 if !inv_res.is_empty() && inv_res.iter().all(|x| *x) {
+                    inv_ok = true;
                     notes.push(format!("inverse: {inv_name} (the rounds run backwards) recovers the inputs of every recorded call (checked)"));
                 } else {
                     notes.push(format!("inverse: {inv_name} (the rounds run backwards) did not recover the recorded inputs: kept as a sketch"));
@@ -768,18 +783,24 @@ fn rebuild(g: &Graph, ix: &Index, closure: u32, frames: &[u32], secret: &dyn Fn(
     };
     let const_vals: Vec<Vec<f64>> = nm.consts.iter().map(|(_, v)| v.iter().filter_map(|x| x.as_num()).collect()).collect();
     let structure = structure::describe(g, &texts_lf, &rolled_loops, &fns, &captured_desc, &captured_vals, &const_vals);
-    // The block as it goes in the log: replays print.
+    // The block as it goes in the log: a verified one asserts its replays (no output, nothing
+    // else touched); a partial one lists what the check found.
     let mut code = vec!["do".to_string()];
-    for l in prelude.iter().chain(body.iter()) {
+    let log_prelude: Vec<String> = if status_ok { verify::SAME.lines().map(str::to_string).collect() } else { Vec::new() };
+    for l in log_prelude.iter().chain(body.iter()) {
         code.push(if l.is_empty() { String::new() } else { format!("\t{l}") });
     }
     code.push(String::new());
-    code.push("\t-- the recorded calls, replayed".into());
-    for l in check_lines(false) {
+    code.push(if status_ok { "\t-- the recorded calls, replayed (each must give what the script got)".into() } else { "\t-- the recorded calls, as the check replayed them".into() });
+    for l in check_lines(false, &results, status_ok) {
         code.push(format!("\t{l}"));
     }
     for (i, c) in inv_checks.iter().enumerate() {
-        code.push(format!("\tprint(\"inverse {}:\", {c} and \"recovers the recorded inputs\" or \"DIFFERS\")", i + 1));
+        if status_ok && inv_ok {
+            code.push(format!("\tassert({c}, \"inverse {} differs\")", i + 1));
+        } else {
+            code.push(format!("\t-- inverse {}: {c}", i + 1));
+        }
     }
     code.push("end".into());
     // It must compile (the log is checked as a whole): else it is shown as comments.

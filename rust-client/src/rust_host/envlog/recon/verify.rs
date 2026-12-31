@@ -12,6 +12,17 @@ pub struct CallCheck {
     pub got: String,
 }
 
+/// The deep comparison the replays use (the log's asserts too).
+pub const SAME: &str = r#"local function __same(a, b, depth)
+	depth = depth or 0
+	if a == b then return true end
+	if type(a) == "number" and type(b) == "number" then return a ~= a and b ~= b end
+	if type(a) ~= "table" or type(b) ~= "table" or depth > 8 then return false end
+	for k, v in pairs(a) do if not __same(v, b[k], depth + 1) then return false end end
+	for k, v in pairs(b) do if a[k] == nil and v ~= nil then return false end end
+	return true
+end"#;
+
 pub const PRELUDE: &str = r#"local function __same(a, b, depth)
 	depth = depth or 0
 	if a == b then return true end

@@ -109,6 +109,10 @@ fn feistel_owner_test() {
     assert_eq!(a.status, "verified", "{r}");
     assert!(a.structure.iter().any(|s| s.contains("Feistel network, 12 rounds, 8-bit halves")), "{r}");
     assert!(text.contains("reconstructed algorithm"), "{text}");
+    // A verified block checks itself silently: asserts, no prints (the log's own prints stay as they were).
+    assert!(a.code.iter().any(|l| l.contains("assert(__same(table.pack(encrypt(")), "{r}");
+    assert!(!a.code.iter().any(|l| l.contains("print(")), "{r}");
+    assert!(a.notes.iter().any(|n| n.contains("recovers the inputs")), "{r}");
     assert!(mlua::chunk::Compiler::new().compile(text.as_bytes()).is_ok(), "{text}");
 }
 
@@ -179,6 +183,7 @@ fn verify_detects_a_mismatch() {
 /// Off: no trace, no reconstruction.
 #[test]
 fn recon_off() {
-    let (log, _) = run(FEISTEL, json!({"recon": "off"}));
+    let (log, text) = run(FEISTEL, json!({"recon": "off"}));
+    assert!(!text.contains("reconstructed algorithm"));
     assert!(log.crypto.as_ref().is_none_or(|c| c.recon.is_empty()));
 }
