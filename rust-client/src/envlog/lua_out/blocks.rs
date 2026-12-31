@@ -133,6 +133,18 @@ pub struct Plan {
     /// Per nil-parented instance value: a binding of it was known (it is
     /// then written by that binding, never bound again).
     pub nil_hits: Vec<bool>,
+    /// Per counted Repeat (`first` known): whether the plan pass joined it to
+    /// the fold as a loop. The print pass follows (the fold reads the code,
+    /// which differs between the passes: names are only known in print).
+    pub run_hits: Vec<bool>,
+    /// Per instance path: whether the plan saw a bound prefix (a candidate
+    /// is visible there; in print it may have no local). The service
+    /// binding below follows the plan.
+    pub prefix_hits: Vec<bool>,
+    #[cfg(test)]
+    pub def_dbg: Vec<(String, u64)>,
+    #[cfg(test)]
+    pub nil_dbg: Vec<(String, u64)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,7 +194,11 @@ pub fn allocate(plan: &Plan, namer: &mut Namer, force_r: bool) -> Decisions {
     let over = |f: u32| locals.get(f as usize).copied().unwrap_or(0) + wanted.get(f as usize).copied().unwrap_or(0) > MAX_LOCALS;
     let over: Vec<bool> = (0..nfn.max(1) as u32).map(over).collect();
     let mut order: Vec<usize> = (0..plan.defs.len()).collect();
-    if over.iter().any(|o| *o) {
+    #[cfg(test)]
+    let no_priority = std::env::var_os("ENVLOG_NO_PRIORITY").is_some();
+    #[cfg(not(test))]
+    let no_priority = false;
+    if over.iter().any(|o| *o) && !no_priority {
         order.sort_by_key(|&id| {
             let f = plan.defs[id].fn_id as usize;
             (if over.get(f).copied().unwrap_or(false) { std::cmp::Reverse(plan.refs[id].len()) } else { std::cmp::Reverse(usize::MAX) }, id)
@@ -399,6 +415,10 @@ pub struct Renderer<'a> {
     /// Tables bound at their first use as an argument -> the literal then.
     arg_tables: HashMap<Vid, Value>,
     nil_ix: usize,
+    run_ix: usize,
+    prefix_ix: usize,
+    #[cfg(test)]
+    pub dbg_seq: u64,
 }
 
 impl<'a> Renderer<'a> {
@@ -442,6 +462,10 @@ impl<'a> Renderer<'a> {
             defs_made: 0,
             arg_tables: HashMap::new(),
             nil_ix: 0,
+            run_ix: 0,
+            prefix_ix: 0,
+            #[cfg(test)]
+            dbg_seq: 0,
         };
         if mode == Mode::Plan {
             r.plan.fn_parent.clear();
@@ -454,6 +478,26 @@ impl<'a> Renderer<'a> {
 
     pub fn into_plan(self) -> Plan {
         self.plan
+    }
+
+    /// Print pass only: whether it used exactly the plan's decisions, in
+    /// order (every binding call, nil-parent hit, field hit and counted
+    /// Repeat the plan recorded). A mismatch shifts every later binding.
+    pub fn in_step_with_plan(&self) -> Result<(), String> {
+        let p = &self.plan;
+        let checks = [
+            ("binding calls", self.call_ix, p.def_calls.len()),
+            ("nil-parent hits", self.nil_ix, p.nil_hits.len()),
+            ("field hits", self.field_ix, p.field_hits.len()),
+            ("counted repeats", self.run_ix, p.run_hits.len()),
+            ("instance prefixes", self.prefix_ix, p.prefix_hits.len()),
+        ];
+        for (what, used, planned) in checks {
+            if used != planned {
+                return Err(format!("{what}: print used {used}, plan made {planned}"));
+            }
+        }
+        Ok(())
     }
 
     // ---------------------------------------------------------------- scopes
@@ -526,6 +570,8 @@ impl<'a> Renderer<'a> {
     fn def_or_ref(&mut self, keys: &[VKey], derivable: bool, hint: &str, always: bool) -> Option<Decision> {
         match self.mode {
             Mode::Plan => {
+                #[cfg(test)]
+                self.plan.def_dbg.push((hint.to_string(), self.dbg_seq));
                 for k in keys {
                     if let Some(&id) = self.visible.get(k).and_then(|v| v.last()) {
                         self.record_ref(id, false);
@@ -558,7 +604,23 @@ impl<'a> Renderer<'a> {
             Mode::Print => {
                 let ix = self.call_ix;
                 self.call_ix += 1;
+                #[cfg(test)]
+                if std::env::var_os("ENVLOG_SYNC_DEBUG").is_some() {
+                    if let Some((ph, ps)) = self.plan.def_dbg.get(ix) {
+                        if ph != hint || *ps != self.dbg_seq {
+                            eprintln!("SYNC call {ix}: plan {ph:?} at seq {ps}, print {hint:?} at seq {}", self.dbg_seq);
+                        }
+                    }
+                }
                 let Some(Some(id)) = self.plan.def_calls.get(ix).copied() else { return None };
+                #[cfg(test)]
+                if std::env::var_os("ENVLOG_SYNC_DEBUG").is_some() && self.plan.defs[id as usize].hint != hint {
+                    eprintln!("SYNC def call {ix}: plan hint {:?} print hint {hint:?} (id {id})", self.plan.defs[id as usize].hint);
+                    if std::env::var_os("ENVLOG_SYNC_BT").is_some() {
+                        eprintln!("{}", std::backtrace::Backtrace::force_capture());
+                        std::env::remove_var("ENVLOG_SYNC_BT");
+                    }
+                }
                 self.last_def = Some(id);
                 let dec = self.dec.map(|d| d.dec[id as usize].clone()).unwrap_or(Decision::None);
                 if !matches!(dec, Decision::None) {
@@ -950,10 +1012,20 @@ impl<'a> Renderer<'a> {
                         Mode::Plan => {
                             let h = self.known_anywhere(&keys);
                             self.plan.nil_hits.push(h);
+                            #[cfg(test)]
+                            self.plan.nil_dbg.push((iref.clone(), seq));
                             h
                         }
                         Mode::Print => {
                             let h = self.plan.nil_hits.get(self.nil_ix).copied().unwrap_or(false);
+                            #[cfg(test)]
+                            if std::env::var_os("ENVLOG_SYNC_DEBUG").is_some() {
+                                if let Some((pi, ps)) = self.plan.nil_dbg.get(self.nil_ix) {
+                                    if pi != iref || *ps != seq {
+                                        eprintln!("SYNC nil {}: plan {pi} seq {ps} print {iref} seq {seq}", self.nil_ix);
+                                    }
+                                }
+                            }
                             self.nil_ix += 1;
                             h
                         }
@@ -976,6 +1048,19 @@ impl<'a> Renderer<'a> {
                 }
                 // The chain first: it must not see this value's own new binding.
                 let (mut e, bound_prefix) = self.instance_path_from(path, &hs, class, name);
+                // Both passes decide the same (the plan's lookup sees every
+                // candidate, the print's only real locals).
+                let bound_prefix = match self.mode {
+                    Mode::Plan => {
+                        self.plan.prefix_hits.push(bound_prefix);
+                        bound_prefix
+                    }
+                    Mode::Print => {
+                        let h = self.plan.prefix_hits.get(self.prefix_ix).copied().unwrap_or(bound_prefix);
+                        self.prefix_ix += 1;
+                        h
+                    }
+                };
                 // A service used under two or more paths gets its own local
                 // (not when the chain already starts at a bound name: the
                 // service's binding would never be written).
@@ -2308,7 +2393,11 @@ impl<'a> Renderer<'a> {
         if self.take_cut(e.seq) {
             return;
         }
-        if let EventKind::Repeat { of, n, first: Some(first), .. } = &e.kind {
+        #[cfg(test)]
+        {
+            self.dbg_seq = e.seq;
+        }
+        if let EventKind::Repeat { of, n, first: Some(first), site, first_seq, varied, .. } = &e.kind {
             self.bodies.clear();
             let f = self.stmt_for(e, None, first, false);
             let l = self.stmt_for(e, None, of, false);
@@ -2317,8 +2406,33 @@ impl<'a> Renderer<'a> {
                 self.emit(p);
             }
             if let (Some(f), Some(l)) = (f, l) {
-                if self.bodies.is_empty() && self.emit_run(f, l, *n) {
-                    return;
+                if self.bodies.is_empty() {
+                    // Both passes take the same branch: rendering the Repeat
+                    // again below makes binding calls the other branch does
+                    // not. The plan decides.
+                    match self.mode {
+                        Mode::Plan => {
+                            let joined = self.emit_run(f, l, *n);
+                            self.plan.run_hits.push(joined);
+                            if joined {
+                                return;
+                            }
+                        }
+                        Mode::Print => {
+                            let joined = self.plan.run_hits.get(self.run_ix).copied().unwrap_or(false);
+                            self.run_ix += 1;
+                            if joined {
+                                let last = l.clone();
+                                if !self.emit_run(f, l, *n) {
+                                    // Not a loop with the print's names: the
+                                    // last turn, with its count.
+                                    let st = collapse::repeat_stmt(last, *n, site.line, *first_seq, of, *varied);
+                                    self.emit(st);
+                                }
+                                return;
+                            }
+                        }
+                    }
                 }
             }
             self.bodies.clear();

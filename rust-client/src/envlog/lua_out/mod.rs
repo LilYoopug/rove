@@ -156,6 +156,14 @@ fn render_pass(log: &EnvLog, opts: &LuaOptions, an: &analyze::Analysis, force_r:
     r.fallback_bad = bad.clone();
     r.banned_r = banned.clone();
     r.render_head();
+    // The print pass must follow the plan step for step (tests: always
+    // checked; a cut stops both passes at different places).
+    #[cfg(test)]
+    if r.out.cut_at.is_none() && log.flagged_after_cut.is_empty() {
+        if let Err(e) = r.in_step_with_plan() {
+            panic!("print pass out of step with the plan: {e}");
+        }
+    }
     fold_block_runs(&mut r.out);
     let body_cut = r.out.cut_at;
     // The .lua's own cut is where the body stopped: said there, before the

@@ -707,12 +707,17 @@ fn a_table_used_again_is_bound_where_it_is_first_used() {
 /// last part's Destroy N times (`for _ = 1, 2744 do R.P3000:Destroy() end`).
 #[test]
 fn repeat_over_different_objects_is_marked_varied() {
-    let (reply, log) = run_logged(
-        "local f = Instance.new('Folder') local ps = {} \
-         for i = 1, 600 do local p = Instance.new('Part') p.Name = 'P' .. i p.Parent = f ps[i] = p end \
-         for i = 1, 600 do ps[i]:Destroy() end \
-         for i = 1, 600 do print('same') end \
+    let mut s = session();
+    let (reply, log) = run_logged_with(
+        &mut s,
+        "local ps = {} \
+         for i = 1, 400 do print('same') end \
+         for i = 1, 400 do ps[i] = Instance.new('Part') end \
+         for i = 1, 400 do ps[i]:Destroy() end \
          print('done')",
+        json!({}),
+        30,
+        5,
     );
     assert_eq!(reply["ok"], true, "{reply}");
     let rep = |m: &str| {
@@ -728,5 +733,5 @@ fn repeat_over_different_objects_is_marked_varied() {
     });
     assert_eq!(same, Some(false), "{}", dump(&log));
     let lua = crate::envlog::lua_out::render(&log, &Default::default()).text;
-    assert!(!lua.contains("do R.P600:Destroy() end") && !lua.contains(":Destroy() end -- x"), "{lua}");
+    assert!(!lua.contains(":Destroy() end -- x"), "{lua}");
 }

@@ -195,3 +195,14 @@ fn varied_repeat_is_not_a_loop_of_the_last_call() {
     assert!(!t.contains("for _ = 1, 2744"), "{t}");
     assert!(t.contains("for _ = 1, 3 do "), "{t}");
 }
+
+/// Writes a fuzz log as JSON (ENVLOG_FUZZ_DUMP=path, ENVLOG_FUZZ_SEED=n,
+/// ENVLOG_FUZZ_KIND=structured|random), for render_exported_log.
+#[test]
+#[ignore]
+fn dump_fuzz_log() {
+    let Ok(path) = std::env::var("ENVLOG_FUZZ_DUMP") else { return };
+    let seed: u64 = std::env::var("ENVLOG_FUZZ_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let log = if std::env::var("ENVLOG_FUZZ_KIND").as_deref() == Ok("random") { fuzz_log(seed) } else { fuzz_structured(seed) };
+    std::fs::write(path, crate::envlog::json_out::render(&log)).unwrap();
+}
