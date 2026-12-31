@@ -230,11 +230,26 @@ pub struct Finding {
     pub calls: Vec<u32>,
 }
 
+const JSON_CALLS: usize = 500;
+const JSON_SITES: usize = 200;
+
+fn first_calls<S: serde::Serializer>(v: &[TraceCall], s: S) -> Result<S::Ok, S::Error> {
+    s.collect_seq(v.iter().take(JSON_CALLS))
+}
+
+fn first_sites<S: serde::Serializer>(v: &[TraceSite], s: S) -> Result<S::Ok, S::Error> {
+    s.collect_seq(v.iter().take(JSON_SITES))
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct CryptoLog {
     /// "normal" or "deep".
     pub trace: String,
+    /// The JSON export keeps the first `JSON_CALLS` calls and `JSON_SITES` lines
+    /// (the .lua and .txt have them all): a busy run's trace is 10 MB+ in full.
+    #[serde(serialize_with = "first_calls")]
     pub calls: Vec<TraceCall>,
+    #[serde(serialize_with = "first_sites")]
     pub sites: Vec<TraceSite>,
     pub buffers: Vec<BufSnap>,
     pub findings: Vec<Finding>,
@@ -1185,41 +1200,25 @@ pub fn analyze(log: &mut CryptoLog, protos: &[ProtoConsts], events: &[EventStrin
 
     // HMAC pads: 0x36 / 0x5c as XOR operands, 64 times or more.
     {
-        let mut n36 = 0u64;
-        let mut n5c = 0u64;
-        for c in &log.calls {
-            if ix.name(c) == "bit32.bxor" {
-                for a in &c.args {
-                    match a.as_num() {
-                        Some(v) if v == 54.0 => n36 += 1,
-                        Some(v) if v == 92.0 => n5c += 1,
-                        _ => {}
-                    }
-                }
-            }
-        }
-        for s in &log.sites {
-            if s.name == "bit32.bxor" {
-                for r in &s.ring {
-                    for a in &r.args {
-                        match a.as_num() {
-                            Some(v) if v == 54.0 => n36 += 1,
-                            Some(v) if v == 92.0 => n5c += 1,
-                            _ => {}
-                        }
-                    }
-                }
-            }
-        }
+        // A pad is a bxor line whose operand is always 0x36 (or 0x5c), over a block's worth of calls.
+        let pad = |v: f64, w: f64| -> u64 {
+            log.sites
+                .iter()
+                .filter(|s| s.name == "bit32.bxor" && s.n >= 16 && s.ranges.iter().any(|r| *r == (v, v) || *r == (w, w)))
+                .map(|s| s.n)
+                .sum()
+        };
+        let n36 = pad(54.0, 909_522_486.0);
+        let n5c = pad(92.0, 1_549_556_828.0);
         let pads_in_code = protos.iter().any(|p| p.ints.contains(&0x36) && p.ints.contains(&0x5c));
-        if (n36 >= 8 && n5c >= 8) || (pads_in_code && findings.iter().any(|f| f.algorithm.starts_with("SHA") || f.algorithm == "MD5")) {
+        if (n36 >= 16 && n5c >= 16) || (pads_in_code && findings.iter().any(|f| f.algorithm.starts_with("SHA") || f.algorithm == "MD5")) {
             let hash = findings.iter().find(|f| f.algorithm.starts_with("SHA") || f.algorithm == "MD5").map(|f| f.algorithm.clone());
             let name = match hash {
                 Some(h) => format!("HMAC-{}", h.replace("SHA-", "SHA")),
                 None => "HMAC".into(),
             };
             if !findings.iter().any(|f| f.algorithm.starts_with("HMAC") && f.verified) {
-                add(&mut findings, finding(&name, "medium", false, vec![format!("ipad 0x36 / opad 0x5c XOR pads ({n36} / {n5c} uses recorded{})", if pads_in_code { ", both in the code's constants" } else { "" })], vec![]));
+                add(&mut findings, finding(&name, "medium", false, vec![format!("ipad 0x36 / opad 0x5c XOR pads ({n36} / {n5c} bxor calls with a constant pad{})", if pads_in_code { ", both in the code's constants" } else { "" })], vec![]));
             }
         }
     }
@@ -1229,7 +1228,9 @@ pub fn analyze(log: &mut CryptoLog, protos: &[ProtoConsts], events: &[EventStrin
         let range = s.ranges.first().copied().unwrap_or((0.0, 0.0));
         if range.0 <= 1.0 && range.1 >= 255.0 && range.1 <= 256.0 {
             let swaps = log.sites.iter().filter(|w| w.kind == TraceKind::Write && w.proto == s.proto && w.id != s.id && w.n >= 256).count();
-            if swaps >= 1 && !findings.iter().any(|f| f.algorithm == "RC4" && f.verified) {
+            // A VM runs every script line in one function: dozens of busy write lines are not a KSA.
+            let lines = log.sites.iter().filter(|w| w.kind == TraceKind::Write && w.proto == s.proto).count();
+            if swaps >= 1 && lines <= 12 && !findings.iter().any(|f| f.algorithm == "RC4" && f.verified) {
                 let mut f = finding("RC4", "medium", false, vec![format!("L{}: a 256-entry table set to t[i] = i, then swapped ({} other write lines in {})", s.line, swaps, s.func.as_deref().unwrap_or("the same function"))], vec![]);
                 // The key: a string read with string.byte in the same function.
                 for c in &log.calls {
