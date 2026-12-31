@@ -193,6 +193,10 @@ impl FlushState {
     pub fn memory_estimate(&self) -> usize {
         self.events * 256 + self.kept_bytes
     }
+    /// envbig: with a spill only the open window is kept (the rest is on disk).
+    pub fn memory_estimate_spilled(&self, window_bytes: usize, window_events: usize) -> usize {
+        window_events * 256 + window_bytes + self.alive.len() * 256
+    }
     pub fn chunk_of_function(&self, ptr: usize) -> Option<u32> {
         self.closure_chunk.get(&ptr).copied()
     }
@@ -892,9 +896,10 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
     run.flush.fold_orders.clear();
     if run.last_progress.elapsed().as_millis() >= 500 {
         run.last_progress = Instant::now();
+        let total = run.builder.total_events();
         let log = run.builder.snapshot();
-        let total = log.cut.as_ref().map_or(log.events.len() as u64, |c| c.total);
-        super::push(json!({"type":"progress","run":log.run,"events":log.events.len(),"total":total,"threads":log.threads.len(),"state":"running"}));
+        let kept = if run.builder.spill().is_some() { total.min(run.builder.spilled() + log.events.len() as u64) } else { log.events.len() as u64 };
+        super::push(json!({"type":"progress","run":log.run,"events":kept,"total":total,"threads":log.threads.len(),"state":"running"}));
     }
 }
 

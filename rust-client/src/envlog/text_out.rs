@@ -123,14 +123,14 @@ fn line(out: &mut String, e: &Event) {
     out.push('\n');
 }
 
-pub fn render(log: &EnvLog) -> String {
+/// The text view's first lines (name, totals, flags, a blank line); `total` is every event of the run.
+pub fn head_text(log: &EnvLog, total: u64) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "Rove env log: {} ({} B, sha256 {})", log.script.name, log.script.size, &log.script.sha256[..log.script.sha256.len().min(12)]);
     let state = match &log.state {
         RunStateKind::Ended { reason } => format!("ended: {reason}"),
         other => format!("{other:?}").to_lowercase(),
     };
-    let total = log.cut.as_ref().map_or(log.events.len() as u64, |c| c.total);
     let threads = log.threads.len();
     let _ = writeln!(
         out,
@@ -144,13 +144,26 @@ pub fn render(log: &EnvLog) -> String {
         let _ = writeln!(out, "Flags: {}", f.join(", "));
     }
     out.push('\n');
-    for e in &log.events {
+    out
+}
+
+/// One line per event (a spilled window of a big run).
+pub fn event_lines(events: &[Event]) -> String {
+    let mut out = String::new();
+    for e in events {
         line(&mut out, e);
-        if out.len() > MAX_TEXT {
-            out.push_str("-- cut: text export cap (16 MiB)\n");
-            return out;
-        }
     }
+    out
+}
+
+/// What follows the events: the cut, if the run was cut (its size ceiling).
+pub fn foot_text(log: &EnvLog) -> String {
+    let mut out = String::new();
+    cut_part(&mut out, log);
+    out
+}
+
+fn cut_part(out: &mut String, log: &EnvLog) -> bool {
     if let Some(cut) = &log.cut {
         let _ = writeln!(out, "\n-- {} at #{}: {} kept, {} in all. After the cut, by count:", cut.reason, cut.at_seq, cut.kept, cut.total);
         for (what, n) in &cut.top_after {
@@ -159,19 +172,33 @@ pub fn render(log: &EnvLog) -> String {
         if !log.flagged_after_cut.is_empty() {
             let _ = writeln!(out, "\n-- Flagged after the cut:");
             for e in &log.flagged_after_cut {
-                line(&mut out, e);
+                line(out, e);
             }
         }
         if !log.tail.is_empty() {
             let _ = writeln!(out, "\n-- The last {} events:", log.tail.len());
             for e in &log.tail {
-                line(&mut out, e);
+                line(out, e);
                 if out.len() > MAX_TEXT {
                     out.push_str("-- cut: text export cap (16 MiB)\n");
-                    return out;
+                    return false;
                 }
             }
         }
     }
+    true
+}
+
+pub fn render(log: &EnvLog) -> String {
+    let total = log.cut.as_ref().map_or(log.events.len() as u64, |c| c.total);
+    let mut out = head_text(log, total);
+    for e in &log.events {
+        line(&mut out, e);
+        if out.len() > MAX_TEXT {
+            out.push_str("-- cut: text export cap (16 MiB)\n");
+            return out;
+        }
+    }
+    cut_part(&mut out, log);
     out
 }

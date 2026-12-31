@@ -38,6 +38,14 @@ pub struct EnvLogBuilder {
     /// §7.4 identity set: hwid, LocalPlayer UserId (6+ digits), Name and
     /// DisplayName (3+ chars), at most 64 values.
     identity: Vec<String>,
+    /// envbig: the run's log on disk past its first window (None: the old cap and cut).
+    spill: Option<super::spill::Spill>,
+    spill_opts: super::lua_out::LuaOptions,
+    /// Events handed to the spill so far, and the open window's estimated bytes.
+    spilled: u64,
+    window_bytes: usize,
+    /// The open window's .lua section, rendered for a live view (key: events in the run then).
+    live_section: std::cell::RefCell<Option<(u64, Arc<super::lua_out::Section>)>>,
 }
 
 /// Every string in a value (table entries included), with a byte budget.
@@ -117,7 +125,112 @@ impl EnvLogBuilder {
             env_reads: std::collections::HashSet::new(),
             env_written: std::collections::HashSet::new(),
             identity: Vec::new(),
+            spill: None,
+            spill_opts: Default::default(),
+            spilled: 0,
+            window_bytes: 0,
+            live_section: std::cell::RefCell::new(None),
         }
+    }
+
+    /// envbig: no event cap; windows of events go to `spill` (rendered with `opts`).
+    pub fn enable_spill(&mut self, spill: super::spill::Spill, opts: super::lua_out::LuaOptions) {
+        self.spill = Some(spill);
+        self.spill_opts = opts;
+    }
+
+    pub fn spill(&self) -> Option<&super::spill::Spill> {
+        self.spill.as_ref()
+    }
+
+    /// Whether any window went to disk (the outputs are then read from there).
+    pub fn spilled(&self) -> u64 {
+        self.spilled
+    }
+
+    /// The open window's estimated bytes in memory.
+    pub fn window_bytes(&self) -> usize {
+        self.window_bytes
+    }
+
+    /// Every event of the run so far (on disk, in memory, and counted past a cut).
+    pub fn total_events(&self) -> u64 {
+        match &self.log.cut {
+            Some(c) => c.total,
+            None => self.spilled + self.log.events.len() as u64,
+        }
+    }
+
+    /// The open window's .lua section (a live view), rendered once per new event count.
+    pub fn live_section(&self) -> Arc<super::lua_out::Section> {
+        let key = self.total_events();
+        if let Some((k, s)) = self.live_section.borrow().as_ref() {
+            if *k == key {
+                return s.clone();
+            }
+        }
+        let (log, title) = self.window_parts(self.log.events.clone(), self.log.cut.is_some());
+        let s = Arc::new(super::lua_out::render_section(&log, &self.spill_opts, title.as_deref()));
+        *self.live_section.borrow_mut() = Some((key, s.clone()));
+        s
+    }
+
+    fn window_parts(&self, events: Vec<Event>, with_cut: bool) -> (EnvLog, Option<String>) {
+        let title = match (events.first(), events.last()) {
+            _ if self.spilled == 0 && !with_cut => None,
+            (Some(a), Some(b)) => Some(format!(
+                "===== events {}-{} ({} to {}) =====",
+                group_thousands(a.seq),
+                group_thousands(b.seq),
+                secs(a.t_us),
+                secs(b.t_us)
+            )),
+            _ => Some("===== end of the log =====".into()),
+        };
+        let mut log = super::spill::window_log(&self.log, events);
+        if with_cut {
+            log.cut = self.log.cut.clone();
+            log.flagged_after_cut = self.log.flagged_after_cut.clone();
+            log.counters.after_cut = self.log.counters.after_cut.clone();
+        }
+        (log, title)
+    }
+
+    /// The open window goes to the spill.
+    fn seal(&mut self) {
+        if self.log.events.is_empty() {
+            return;
+        }
+        let events = std::mem::take(&mut self.log.events);
+        self.window_bytes = 0;
+        let (log, title) = self.window_parts(events, false);
+        self.spilled += log.events.len() as u64;
+        *self.live_section.borrow_mut() = None;
+        if let Some(sp) = &self.spill {
+            sp.send(super::spill::Job { log, title, opts: self.spill_opts.clone() });
+        }
+    }
+
+    /// The run ends: the last window (with the cut, if the log was truncated) goes to the
+    /// spill, which is handed back to be finished (`Spill::finish`).
+    pub fn seal_final(&mut self) -> Option<super::spill::Spill> {
+        self.spill.as_ref()?;
+        let cut = self.log.cut.is_some();
+        if cut {
+            self.refresh_after_cut();
+        }
+        // A run that never filled its first window keeps it here: it is written whole, the
+        // classic way (`Spill::write_whole`).
+        if self.spilled > 0 && (!self.log.events.is_empty() || cut) {
+            let events = std::mem::take(&mut self.log.events);
+            let (log, title) = self.window_parts(events, cut);
+            self.spilled += log.events.len() as u64;
+            if let Some(sp) = &self.spill {
+                sp.send(super::spill::Job { log, title, opts: self.spill_opts.clone() });
+            }
+        }
+        *self.live_section.borrow_mut() = None;
+        self.spill.take()
     }
 
     fn learn_identity(&mut self, v: &str) {
@@ -208,18 +321,41 @@ impl EnvLogBuilder {
         self.log.flags.sort_by_key(|f| f.flag);
         self.log.duration_us = self.log.duration_us.max(ev.t_us);
         let seq = ev.seq;
-        if self.log.cut.is_none() && self.log.events.len() < self.caps.events {
+        if self.spill.is_some() && self.log.cut.is_none() {
+            // envbig: a full window goes to disk (sealed before this event is pushed, so the
+            // event just pushed is always the last in memory); past the size ceiling the old
+            // cut takes over, with its reason saying so.
+            let (limit, bytes) = if self.spilled == 0 {
+                (self.caps.events.clamp(1, super::spill::FIRST_WINDOW), super::spill::FIRST_WINDOW_BYTES)
+            } else {
+                (super::spill::WINDOW, super::spill::WINDOW_BYTES)
+            };
+            let full = self.log.events.len() >= limit || self.window_bytes >= bytes;
+            let truncated = full && self.spill.as_ref().is_some_and(|s| s.truncated());
+            if full && !truncated {
+                self.seal();
+            }
+            if !truncated {
+                self.window_bytes += super::spill::approx_size(&ev);
+                self.log.events.push(ev);
+                return seq;
+            }
+        } else if self.log.cut.is_none() && self.log.events.len() < self.caps.events {
             self.log.events.push(ev);
             return seq;
         }
         // Past the cap (§8): the head stays as it is, the tail ring keeps
         // the latest events, flagged ones are kept apart for the .lua, and
         // everything is counted by callee.
-        let kept = self.log.events.len() as u64;
+        let kept = self.spilled + self.log.events.len() as u64;
+        let reason = match &self.spill {
+            Some(sp) => format!("log truncated at {}", super::spill::size_text(sp.max_bytes.min(super::spill::MAX_BYTES))),
+            None => format!("event cap {} reached", group_thousands(kept)),
+        };
         let cut = self.log.cut.get_or_insert_with(|| CutInfo {
             at_seq: seq,
             at_t_us: ev.t_us,
-            reason: format!("event cap {} reached", group_thousands(kept)),
+            reason,
             kept,
             total: kept,
             top_after: Vec::new(),
@@ -508,6 +644,11 @@ fn group_thousands(n: u64) -> String {
         out.push(c);
     }
     out
+}
+
+/// `12.3 s`
+fn secs(us: u64) -> String {
+    format!("{:.1} s", us as f64 / 1e6)
 }
 
 /// What the cut's counters call an event: its callee, or its kind.

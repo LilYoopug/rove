@@ -13,6 +13,8 @@ pub mod redact;
 pub mod lua_out;
 pub mod text_out;
 pub mod json_out;
+pub mod doc;
+pub mod spill;
 #[cfg(test)]
 mod corpus;
 
