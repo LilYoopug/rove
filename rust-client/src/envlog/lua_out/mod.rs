@@ -69,6 +69,10 @@ pub struct LuaOutput {
     pub complete: bool,
     pub cut_at_seq: Option<u64>,
     pub fallback_used: bool,
+    /// Lines of the header (+ the blank after it is not counted) and of the footer (its blank
+    /// line counted): what is left between them is the body (`render_section`).
+    pub head_lines: u32,
+    pub foot_lines: u32,
 }
 
 pub const GUARD_LINE: &str = "do return end -- Rove: this file is a log; delete this line to run it";
@@ -124,9 +128,11 @@ fn render_here(log: &EnvLog, opts: &LuaOptions) -> LuaOutput {
         }
     }
     // Nothing helped: a header and a note, still valid Luau.
-    let mut text = header(log, opts, false).join("\n");
+    let head = header(log, opts, false);
+    let head_lines = head.len() as u32;
+    let mut text = head.join("\n");
     text.push_str("\n-- rove: could not render this log as Luau; use the timeline or the JSON export\n");
-    LuaOutput { text, line_map: Vec::new(), complete: false, cut_at_seq: None, fallback_used: true }
+    LuaOutput { text, line_map: Vec::new(), complete: false, cut_at_seq: None, fallback_used: true, head_lines: head_lines.saturating_sub(1), foot_lines: 0 }
 }
 
 fn render_pass(log: &EnvLog, opts: &LuaOptions, an: &analyze::Analysis, force_r: bool, bad: &HashSet<u64>) -> (LuaOutput, usize, Vec<(usize, usize, u64)>) {
@@ -198,7 +204,9 @@ fn render_pass(log: &EnvLog, opts: &LuaOptions, an: &analyze::Analysis, force_r:
         }
     }
     r.blank_line();
-    for line in footer(log) {
+    let foot = footer(log);
+    let foot_lines = foot.len() as u32 + 1;
+    for line in foot {
         r.comment_line(&line);
     }
     let r_used = r.r_used;
@@ -220,7 +228,7 @@ fn render_pass(log: &EnvLog, opts: &LuaOptions, an: &analyze::Analysis, force_r:
     let offset = n_head as u32 + 1;
     let line_map = r.out.line_map.iter().map(|(l, s)| (l + offset, *s)).collect();
     let ranges = std::mem::take(&mut r.out.top_ranges);
-    (LuaOutput { text, line_map, complete: cut_at.is_none(), cut_at_seq: cut_at, fallback_used: false }, n_head, ranges)
+    (LuaOutput { text, line_map, complete: cut_at.is_none(), cut_at_seq: cut_at, fallback_used: false, head_lines: n_head as u32, foot_lines }, n_head, ranges)
 }
 
 /// Runs of the same multi-line block (`collapse::fold_blocks`) in the
@@ -299,6 +307,11 @@ fn utc_date(ms: u64) -> String {
 }
 
 fn header(log: &EnvLog, opts: &LuaOptions, with_guard: bool) -> Vec<String> {
+    let events = log.cut.as_ref().map(|c| c.total).unwrap_or(log.events.len() as u64);
+    header_n(log, opts, with_guard, events)
+}
+
+fn header_n(log: &EnvLog, opts: &LuaOptions, with_guard: bool, events: u64) -> Vec<String> {
     let name = comment_text(&log.script.name, 80);
     let (mode, place) = match &log.mode {
         ModeInfo::Sandbox { allow_network, fake_status } => (
@@ -328,7 +341,6 @@ fn header(log: &EnvLog, opts: &LuaOptions, with_guard: bool) -> Vec<String> {
         RunStateKind::Running => "still running".to_string(),
         RunStateKind::Ended { reason } => format!("ended: {}", comment_text(reason, 60)),
     };
-    let events = log.cut.as_ref().map(|c| c.total).unwrap_or(log.events.len() as u64);
     let mut line = format!(
         "-- Script {name}: {}, sha256 {}. {} events, {} thread{}, {}, {state}.",
         human_bytes(log.script.size),
@@ -442,6 +454,84 @@ fn footer(log: &EnvLog) -> Vec<String> {
         RunStateKind::Ended { reason } => format!("End of log: {} after {}.", reason, human_us(log.duration_us)),
     });
     f
+}
+
+/// One window of a big run's events as a part of the .lua (envbig): the body of its render,
+/// in `do ... end` (each window's locals stay inside it, under Luau's 200), after a title line.
+pub struct Section {
+    pub text: String,
+    /// (line in `text`, 1-based; seq)
+    pub line_map: Vec<(u32, u64)>,
+    /// The body names things `R.x`: the file's header must declare `R`.
+    pub r_used: bool,
+    pub fallback_used: bool,
+}
+
+pub fn render_section(log: &EnvLog, opts: &LuaOptions, title: Option<&str>) -> Section {
+    let out = render(log, opts);
+    let lines: Vec<&str> = out.text.split_terminator('\n').collect();
+    let a = (out.head_lines as usize + 1).min(lines.len());
+    let b = lines.len().saturating_sub(out.foot_lines as usize).max(a);
+    let r_used = lines[..a].iter().any(|l| l.starts_with("local R = {}"));
+    let mut text = String::with_capacity(out.text.len() + 64);
+    let mut top = 0usize;
+    if let Some(t) = title {
+        text.push_str(&format!("-- {}\n", literal::comment_text(t, 600)));
+        top += 1;
+    }
+    text.push_str("do\n");
+    top += 1;
+    for l in &lines[a..b] {
+        text.push_str(l);
+        text.push('\n');
+    }
+    text.push_str("end\n");
+    let line_map = out
+        .line_map
+        .iter()
+        .filter(|(l, _)| (*l as usize) > a && (*l as usize) <= b)
+        .map(|(l, s)| ((*l as usize - a + top) as u32, *s))
+        .collect();
+    Section { text, line_map, r_used, fallback_used: out.fallback_used }
+}
+
+/// The head of a big run's .lua: the header with every event counted (`events`), `R` declared
+/// when a section uses it, and the blank line before the body.
+pub fn spill_head(log: &EnvLog, opts: &LuaOptions, events: u64, r_used: bool) -> String {
+    let mut head = header_n(log, opts, true, events);
+    if r_used {
+        head.push("local R = {} -- what the log cannot name as a local: game functions, overflow".into());
+    }
+    let mut s = head.join("\n");
+    s.push_str("\n\n");
+    s
+}
+
+/// The foot of a big run's .lua: a blank line, the data trace's crypto section (envcrypto) and
+/// the summary comments.
+pub fn spill_foot(log: &EnvLog) -> String {
+    let mut s = String::from("\n");
+    if let Some(c) = log.crypto.as_deref() {
+        for line in trace::section(c) {
+            let t = literal::comment_text(&line, 600);
+            s.push_str(&if t.is_empty() { "--\n".to_owned() } else { format!("-- {t}\n") });
+        }
+        s.push('\n');
+    }
+    for line in footer(log) {
+        let t = literal::comment_text(&line, 600);
+        if t.is_empty() {
+            s.push_str("--\n");
+        } else {
+            s.push_str(&format!("-- {t}\n"));
+        }
+    }
+    s
+}
+
+/// Whether `text` compiles as Luau (tests of big outputs).
+pub fn compiles(text: &str) -> bool {
+    check::compile(text).is_ok()
 }
 
 pub fn render_text(log: &EnvLog) -> String {
