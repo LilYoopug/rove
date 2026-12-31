@@ -114,6 +114,16 @@ fn c1_owner_xor_shows_every_call_with_values() {
     assert_eq!(count(&text, "print("), 5, "{text}");
     // The trace comes before the prints (it ran first).
     assert!(text.find("encrypt(\"hi\"").unwrap() < text.find("print(\"Original:\"").unwrap(), "{text}");
+    // The summary: an optional "crypto" field, the rest as before.
+    let sum = super::summary(&log);
+    assert!(sum["crypto"]["algorithms"].as_array().unwrap().iter().any(|a| a == "repeating-key XOR"), "{sum}");
+    let mut plain = log.clone();
+    plain.crypto = None;
+    let base = super::summary(&plain);
+    assert!(base.get("crypto").is_none());
+    let mut without = sum.clone();
+    without.as_object_mut().unwrap().remove("crypto");
+    assert_eq!(without, base);
     // bit32.bxor is not "quiet" any more.
     assert!(!text.contains("Quiet calls (counted, not shown): table.concat x3, string.format x2"), "{text}");
 }
