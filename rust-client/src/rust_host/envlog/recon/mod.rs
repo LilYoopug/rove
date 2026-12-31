@@ -95,7 +95,11 @@ pub(crate) fn finish(lua: &Lua, names: &HashMap<usize, String>, secret: &dyn Fn(
     let late = over();
     DEADLINE.with(|d| d.set(None));
     let note = if late {
-        Some(format!("reconstruction: its time ran out ({} ms; the run's other logging is complete); what is shown was rebuilt in time", t0.elapsed().as_millis()))
+        Some(format!(
+            "reconstruction: its time ran out ({} ms{}; the run's other logging is complete); what is shown was rebuilt in time",
+            t0.elapsed().as_millis(),
+            if out.cut != 0 { format!(", and the trace stopped after {} ops", out.ops) } else { String::new() }
+        ))
     } else if out.cut != 0 {
         Some(format!(
             "reconstruction trace: its budget ran out after {} ops (rerun with trace \"deep\" for 8x); what ran later was not rebuilt ({} ms)",
@@ -114,13 +118,19 @@ thread_local! {
     static DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
 
-/// The reconstruction's time is up (ROVE_RECON_MS, default 700 ms of wall time for all of it; deep 8x).
+/// The reconstruction's time is up (ROVE_RECON_MS, default 1000 ms of wall time for all of it; deep 8x).
 pub(crate) fn over() -> bool {
     DEADLINE.with(|d| d.get().is_some_and(|t| Instant::now() > t))
 }
 
+/// Time left for the reconstruction (a check gets at least 100 ms, at most 1.5 s).
+fn remaining() -> Duration {
+    DEADLINE.with(|d| d.get().map(|t| t.saturating_duration_since(Instant::now())).unwrap_or(Duration::from_millis(1500)))
+        .clamp(Duration::from_millis(100), Duration::from_millis(1500))
+}
+
 fn set_deadline(mult: u64) {
-    let ms: u64 = std::env::var("ROVE_RECON_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(700 * mult);
+    let ms: u64 = std::env::var("ROVE_RECON_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(1000 * mult);
     DEADLINE.with(|d| d.set(Some(Instant::now() + Duration::from_millis(ms))));
 }
 
@@ -729,7 +739,8 @@ fn rebuild(g: &Graph, ix: &Index, closure: u32, frames: &[u32], secret: &dyn Fn(
     let mut detail_fail: Option<String> = None;
     let mut results: Vec<(bool, String)> = Vec::new();
     let mut inv_ok = false;
-    match verify::run(&program, Duration::from_millis(1500)) {
+    let checked = if over() { Err("not checked: the reconstruction's time ran out".to_string()) } else { verify::run(&program, remaining()) };
+    match checked {
         Ok(res) => {
             let inv_res: Vec<bool> = res.iter().skip(calls.len()).map(|r| r.ok).collect();
             results = res.iter().take(calls.len()).map(|r| (r.ok, r.got.clone())).collect();
@@ -749,6 +760,7 @@ fn rebuild(g: &Graph, ix: &Index, closure: u32, frames: &[u32], secret: &dyn Fn(
                 }
             }
         }
+        Err(e) if e.starts_with("not checked") => detail_fail = Some(e),
         Err(e) => detail_fail = Some(format!("the reconstruction failed to run: {e}")),
     }
     let ncalls = calls.len() as u32;

@@ -305,6 +305,9 @@ pub fn lift(g: &Graph, ix: &Index, root: u32, helpers: &HashMap<u32, u32>, budge
     // Tables read out of data tables (rk[r]): tid -> the read that gave it.
     let mut derived: HashMap<u32, NodeId> = HashMap::new();
     for _pass in 0..4 {
+        if super::over() {
+            return None;
+        }
         derived.clear();
         let mut new_memory: HashSet<u32> = HashSet::new();
         let mut tainted_tables: HashSet<u32> = param_tables.keys().copied().collect();
@@ -520,6 +523,14 @@ pub fn lift(g: &Graph, ix: &Index, root: u32, helpers: &HashMap<u32, u32>, budge
             key_sites.insert(site);
         }
     }
+    // The writes and makings of each table inside (one pass).
+    let mut by_table: HashMap<u32, Vec<NodeId>> = HashMap::new();
+    for n in range.clone() {
+        let nd = &g.nodes[n];
+        if (nd.kind == K::TWrite || nd.kind == K::TNew) && st.get(&nd.frame).copied() == Some(1) {
+            by_table.entry(nd.x).or_default().push(n as NodeId);
+        }
+    }
     let mut seen_tables_done: HashSet<u32> = HashSet::new();
     let mut stored: HashSet<u32> = HashSet::new();
     loop {
@@ -605,22 +616,19 @@ pub fn lift(g: &Graph, ix: &Index, root: u32, helpers: &HashMap<u32, u32>, budge
         }
         // Tables needed: all their writes (and their making) inside.
         let mut more = false;
-        for t in table_needed.clone() {
-            if seen_tables_done.contains(&t) {
-                continue;
-            }
-            seen_tables_done.insert(t);
-            for n in range.clone() {
-                let nd = &g.nodes[n];
-                if st.get(&nd.frame).copied() != Some(1) {
-                    continue;
-                }
-                if (nd.kind == K::TWrite || nd.kind == K::TNew) && nd.x == t {
+        let pending: Vec<u32> = table_needed.iter().copied().filter(|t| !seen_tables_done.contains(t)).collect();
+        if !pending.is_empty() {
+            let whole = tables_used_whole(g, &canon, &needed, first, &st);
+            for t in pending {
+                seen_tables_done.insert(t);
+                let Some(ns) = by_table.get(&t) else { continue };
+                for &n in ns {
+                    let nd = g.node(n);
                     // A write of a forwarded-away table (a VM register) is not data.
-                    if nd.kind == K::TWrite && !memory.contains(&t) && !param_tables.contains_key(&t) && !table_escapes(g, t, &rets) && !local_table_used(g, &canon, &needed, first, t, &st) && !stored.contains(&t) {
+                    if nd.kind == K::TWrite && !memory.contains(&t) && !param_tables.contains_key(&t) && !table_escapes(g, t, &rets) && !whole.contains(&t) && !stored.contains(&t) {
                         continue;
                     }
-                    work.push(n as NodeId);
+                    work.push(n);
                     more = true;
                 }
             }
@@ -630,6 +638,17 @@ pub fn lift(g: &Graph, ix: &Index, root: u32, helpers: &HashMap<u32, u32>, budge
         }
     }
 
+    // The results of each call inside (one pass).
+    let mut res_of: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+    for n in range.clone() {
+        let nd = &g.nodes[n];
+        if nd.kind == K::Res {
+            let c = g.arg(n as NodeId, 0);
+            if c != NONE && c >= first && c <= last {
+                res_of.entry(c).or_default().push(n as NodeId);
+            }
+        }
+    }
     // Statements.
     let mut stmts: Vec<Stmt> = Vec::new();
     let mut stmt_of: HashMap<NodeId, u32> = HashMap::new();
@@ -756,21 +775,20 @@ pub fn lift(g: &Graph, ix: &Index, root: u32, helpers: &HashMap<u32, u32>, budge
                 let args: Vec<Ex> = (1..args_raw.len()).map(|j| arg_ex(j, &stmt_of, &mut tables, &mut table_names, &mut states)).collect();
                 // Results: the Res nodes that follow in this frame.
                 let mut vals = Vec::new();
-                for m in (n + 1)..=last.min(n + 4096) {
+                let rs: &[NodeId] = res_of.get(&n).map(|v| v.as_slice()).unwrap_or(&[]);
+                for &m in rs {
                     let md = g.node(m);
-                    if md.kind == K::Res && g.arg(m, 0) == n {
-                        if vals.len() <= md.x as usize {
-                            vals.resize(md.x as usize + 1, Val::NIL);
-                        }
-                        vals[md.x as usize] = md.val;
-                    } else if md.frame == frame && md.kind != K::Res && md.kind != K::TNew && !vals.is_empty() {
-                        break;
+                    if vals.len() <= md.x as usize {
+                        vals.resize(md.x as usize + 1, Val::NIL);
                     }
+                    vals[md.x as usize] = md.val;
                 }
                 let nres = vals.len().clamp(1, 255) as u8;
                 // Named by the local its first result went to.
-                let vname = (n + 1..=last.min(n + 4096))
-                    .find(|m| g.node(*m).kind == K::Res && g.arg(*m, 0) == n && g.node(*m).x == 0)
+                let vname = rs
+                    .iter()
+                    .copied()
+                    .find(|m| g.node(*m).x == 0)
                     .and_then(|m| {
                         let md = g.node(m);
                         // A fast call's result lands after its CALL: the local starts a few ops on.
@@ -934,6 +952,32 @@ fn table_escapes(g: &Graph, t: u32, rets: &[NodeId]) -> bool {
 
 /// A table made inside whose contents something needed reads as a whole
 /// (table.concat, unpack, #t): its writes are data.
+fn tables_used_whole(g: &Graph, canon: &[NodeId], needed: &[bool], first: NodeId, st: &HashMap<u32, u8>) -> HashSet<u32> {
+    let mut out = HashSet::new();
+    for (i, &c) in canon.iter().enumerate() {
+        if c == NONE || !needed[i] {
+            continue;
+        }
+        let n = first + i as u32;
+        if c != n {
+            continue;
+        }
+        let nd = g.node(n);
+        if st.get(&nd.frame).copied() != Some(1) {
+            continue;
+        }
+        if matches!(nd.kind, K::Call | K::Len | K::TNew) {
+            for a in g.args_of(n) {
+                if *a != NONE && g.node(*a).val.tt == T_TABLE {
+                    out.insert(g.node(*a).val.bits as u32);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[allow(dead_code)]
 fn local_table_used(g: &Graph, canon: &[NodeId], needed: &[bool], first: NodeId, t: u32, st: &HashMap<u32, u8>) -> bool {
     let tv = Val { tt: T_TABLE, bits: t as u64 };
     for (i, &c) in canon.iter().enumerate() {
