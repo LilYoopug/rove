@@ -3351,7 +3351,8 @@
     "^print\\(\"__index:\"",
     "^print\\(\"__newindex:\"",
     "^rawset\\(",
-    "getgenv\\(\\)\\.ENV_LOGGER_TEST"
+    "getgenv\\(\\)\\.ENV_LOGGER_TEST",
+    "^-- algorithm: (?!unknown)"
    ],
    "lua_not_contains": [
     "(cycle)",
@@ -3395,7 +3396,8 @@
    "lua_not_regex": [
     "^error\\(",
     "^\\t*error\\(\"LPH:3:",
-    "^print\\(\"OB_31"
+    "^print\\(\"OB_31",
+    "^-- algorithm: (?!unknown)"
    ],
    "lua_not_contains": [
     "httpget(game",
