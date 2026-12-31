@@ -168,14 +168,36 @@ pub fn allocate(plan: &Plan, namer: &mut Namer, force_r: bool) -> Decisions {
             }
         }
     };
+    // A function with more candidates than locals gives them to the values
+    // used most (a service or folder used 10 times), not the first ones
+    // seen (stubs used once): the rest go through R.
+    let mut wanted = vec![0u32; nfn.max(1)];
     for (id, def) in plan.defs.iter().enumerate() {
+        if !plan.refs[id].is_empty() || def.always {
+            if let Some(w) = wanted.get_mut(def.fn_id as usize) {
+                *w += 1;
+            }
+        }
+    }
+    let over = |f: u32| locals.get(f as usize).copied().unwrap_or(0) + wanted.get(f as usize).copied().unwrap_or(0) > MAX_LOCALS;
+    let over: Vec<bool> = (0..nfn.max(1) as u32).map(over).collect();
+    let mut order: Vec<usize> = (0..plan.defs.len()).collect();
+    if over.iter().any(|o| *o) {
+        order.sort_by_key(|&id| {
+            let f = plan.defs[id].fn_id as usize;
+            (if over.get(f).copied().unwrap_or(false) { std::cmp::Reverse(plan.refs[id].len()) } else { std::cmp::Reverse(usize::MAX) }, id)
+        });
+    }
+    // 0: nothing, 1: local, 2: R (names are given in id order after).
+    let mut kind = vec![0u8; plan.defs.len()];
+    for id in order {
+        let def = &plan.defs[id];
         let refs = &plan.refs[id];
         if refs.is_empty() && !def.always {
-            d.dec.push(Decision::None);
             continue;
         }
         if force_r || locals[def.fn_id as usize] >= MAX_LOCALS {
-            d.dec.push(Decision::R(namer.alloc(&def.hint)));
+            kind[id] = 2;
             continue;
         }
         let mut need_r = false;
@@ -217,7 +239,7 @@ pub fn allocate(plan: &Plan, namer: &mut Namer, force_r: bool) -> Decisions {
             }
         }
         if need_r {
-            d.dec.push(Decision::R(namer.alloc(&def.hint)));
+            kind[id] = 2;
             continue;
         }
         locals[def.fn_id as usize] += 1;
@@ -225,7 +247,14 @@ pub fn allocate(plan: &Plan, namer: &mut Namer, force_r: bool) -> Decisions {
             caps[f as usize].insert(b);
             d.allowed.insert((b, f));
         }
-        d.dec.push(Decision::Local(namer.alloc(&def.hint)));
+        kind[id] = 1;
+    }
+    for (id, def) in plan.defs.iter().enumerate() {
+        d.dec.push(match kind[id] {
+            1 => Decision::Local(namer.alloc(&def.hint)),
+            2 => Decision::R(namer.alloc(&def.hint)),
+            _ => Decision::None,
+        });
     }
     d
 }
@@ -331,6 +360,10 @@ pub struct Renderer<'a> {
     any_scope: FxMap<VKey, u32>,
     /// R fields, visible everywhere after their assignment (print only).
     rmap: FxMap<VKey, String>,
+    /// R fields a previous print left unset where they were used (never
+    /// assigned, or used at the top level before their assignment): their
+    /// uses are written as the value instead (`render_here`).
+    pub banned_r: HashSet<String>,
     pub r_used: bool,
     // statement building
     pre: Vec<Stmt>,
@@ -386,6 +419,7 @@ impl<'a> Renderer<'a> {
             block_keys: Vec::new(),
             any_scope: FxMap::default(),
             rmap: FxMap::default(),
+            banned_r: HashSet::new(),
             r_used: false,
             pre: Vec::new(),
             bodies: Vec::new(),
@@ -594,7 +628,7 @@ impl<'a> Renderer<'a> {
                     }
                 }
                 for k in keys {
-                    if let Some(n) = self.rmap.get(k) {
+                    if let Some(n) = self.rmap.get(k).filter(|n| !self.banned_r.contains(*n)) {
                         self.r_used = true;
                         return Some(format!("R.{n}"));
                     }
@@ -669,7 +703,7 @@ impl<'a> Renderer<'a> {
                 let n = sanitize(name);
                 if let Some(PathSeg { via: SegVia::Service, class: c, .. }) = path.last().filter(|_| path.len() == 1) {
                     // A service: its class (VirtualUser), not its Name.
-                    Some(c.clone())
+                    Some(super::names::same_as_global(c))
                 } else if path.last().is_some_and(|s| s.name == "LocalPlayer" && s.class == "Player") {
                     Some("LocalPlayer".into())
                 } else if !n.is_empty() && n.len() <= 24 {
@@ -948,7 +982,8 @@ impl<'a> Renderer<'a> {
                 if !bound_prefix && path.len() > 1 && matches!(path[0].via, SegVia::Service) {
                     let key = VKey::Path(hs[0]);
                     let svc = &path[0].name;
-                    let d = self.def_or_ref(std::slice::from_ref(&key), true, svc, false);
+                    let hint = if path[0].class == *svc { super::names::same_as_global(svc) } else { svc.clone() };
+                    let d = self.def_or_ref(std::slice::from_ref(&key), true, &hint, false);
                     if let (Mode::Print, Some(dec)) = (self.mode, d) {
                         let root = format!("game:GetService({})", lua_string(svc));
                         if let Some(rest) = e.s.strip_prefix(&root).map(str::to_string) {
@@ -1093,11 +1128,24 @@ impl<'a> Renderer<'a> {
                     _ => Expr::v(s),
                 }
             }
-            Value::Body { size, sha256, url } => {
-                if let Some(n) = self.lookup(&[VKey::Hash(instance::hash_str(b'h', sha256))]) {
-                    if self.mode == Mode::Print {
-                        return Expr::p(n);
+            Value::Body { size, sha256, url, text } => {
+                // A kick reason is always the string itself, never a name.
+                let kick = self.cur_callee.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("kick"));
+                if !(kick && text.is_some()) {
+                    if let Some(n) = self.lookup(&[VKey::Hash(instance::hash_str(b'h', sha256))]) {
+                        if self.mode == Mode::Print {
+                            return Expr::p(n);
+                        }
                     }
+                }
+                // A short body the script handed on: what it said.
+                if let Some(t) = text {
+                    let mut s = lua_string(t);
+                    if let Some(u) = url {
+                        s.push(' ');
+                        s.push_str(&long_comment(&format!("from the body of {u}")));
+                    }
+                    return Expr::v(s);
                 }
                 let mut s = lua_string(&format!("<rove:body {} sha256:{}>", literal::human_bytes(*size), literal::short_sha(sha256)));
                 if let Some(u) = url {
@@ -1156,7 +1204,7 @@ impl<'a> Renderer<'a> {
             Mode::Print => {
                 let id = keys.iter().find_map(|k| self.plan.forward_defs.get(k).copied())?;
                 match self.dec.map(|d| &d.dec[id as usize]) {
-                    Some(Decision::R(n)) => {
+                    Some(Decision::R(n)) if !self.banned_r.contains(n) => {
                         self.r_used = true;
                         Some(format!("R.{n}"))
                     }
@@ -1491,6 +1539,11 @@ impl<'a> Renderer<'a> {
         match self.def_or_ref(&keys, false, hint, true) {
             None => match self.lookup(&keys) {
                 Some(n) if self.mode == Mode::Print => n,
+                // Its R field was never set where this runs: a stub here,
+                // so the call still replays.
+                _ if self.mode == Mode::Print && keys.iter().any(|k| self.rmap.get(k).is_some_and(|n| self.banned_r.contains(n))) => {
+                    format!("(function(...) {} end)", long_comment(what))
+                }
                 _ => format!("(nil {})", long_comment(what)),
             },
             Some(dec) => {
@@ -1673,7 +1726,7 @@ impl<'a> Renderer<'a> {
                     // LocalPlayer, `RunService.Heartbeat` is heartbeat.
                     let by_key = sanitize(key);
                     let hint = match value {
-                        Value::Instance { .. } if !by_key.is_empty() && is_ident(key) => by_key,
+                        Value::Instance { class, .. } if !by_key.is_empty() && is_ident(key) => if *class == by_key { super::names::same_as_global(&by_key) } else { by_key },
                         v if ty_is_signal(v) && !by_key.is_empty() => lower_first(&by_key),
                         _ => Self::value_hint(value).unwrap_or(by_key),
                     };

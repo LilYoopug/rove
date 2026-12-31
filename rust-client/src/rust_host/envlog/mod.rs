@@ -1418,7 +1418,7 @@ pub(crate) fn preview(bytes: &[u8], max: usize) -> crate::envlog::model::Value {
     };
     if let Some(url) = body_url(bytes) {
         let url = secrets(&|m| crate::envlog::redact::redact_str(m, url.as_bytes())).map(|(u, _)| String::from_utf8_lossy(&u).into_owned()).unwrap_or_default();
-        return V::Body { size: bytes.len() as u64, sha256: sha256_hex(bytes), url: Some(url) };
+        return V::Body { size: bytes.len() as u64, sha256: sha256_hex(bytes), url: Some(url), text: None };
     }
     let (clean, redaction) = secrets(&|m| crate::envlog::redact::redact_str(m, bytes)).unwrap_or_else(|| {
         // No run to redact with: show nothing rather than something unchecked.

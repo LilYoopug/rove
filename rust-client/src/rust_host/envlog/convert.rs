@@ -61,7 +61,15 @@ impl<'a> Conv<'a> {
             if redaction.is_some() {
                 self.redacted = self.redacted.or(redaction);
             }
-            return model::Value::Body { size: bytes.len() as u64, sha256: super::sha256_hex(bytes), url: Some(String::from_utf8_lossy(&clean).into_owned()) };
+            // A short one keeps its text (redacted): handed on as a kick
+            // reason or a message, the log shows what it said.
+            let text = (bytes.len() <= model::BODY_TEXT_MAX).then(|| redact::redact_str(&run.secrets, bytes)).and_then(|(t, r)| {
+                if r.is_some() {
+                    self.redacted = self.redacted.or(r);
+                }
+                String::from_utf8(t).ok()
+            });
+            return model::Value::Body { size: bytes.len() as u64, sha256: super::sha256_hex(bytes), url: Some(String::from_utf8_lossy(&clean).into_owned()), text };
         }
         let caps = run.builder.caps().clone();
         let (clean, redaction) = redact::redact_str(&run.secrets, bytes);

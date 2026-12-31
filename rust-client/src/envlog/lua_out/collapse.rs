@@ -71,26 +71,62 @@ impl Tmpl {
     }
 }
 
-/// The step shared by every slot that moves (0: identical), and which move.
-fn common_step(diffs: &[Vec<i64>]) -> Option<(i64, Vec<Vec<bool>>)> {
-    let mut step = 0;
-    for d in diffs.iter().flatten() {
-        if *d != 0 {
-            if step != 0 && step != *d {
-                return None;
-            }
-            step = *d;
+/// Whether every slot that moves moves by the same step (the plain
+/// counted loop; other loops need three turns or more before they fold).
+fn one_step(steps: &[Vec<i64>]) -> bool {
+    let mut it = steps.iter().flatten().filter(|d| **d != 0);
+    match it.next() {
+        None => true,
+        Some(f) => it.all(|d| d == f),
+    }
+}
+
+/// The loop's axis for slots that move by their own steps (`"k" .. i`
+/// by 1, `i * 2` by 2): (first value, step) of the slot whose step divides
+/// every other one, else a plain turn counter from 1. Each slot is then
+/// `k * i + c` of it.
+fn loop_axis(tmpls: &[&Tmpl], steps: &[&[i64]]) -> (i64, i64) {
+    let moving: Vec<(i64, i64)> = tmpls
+        .iter()
+        .zip(steps)
+        .flat_map(|(t, st)| t.slots.iter().zip(st.iter()).filter(|(_, d)| **d != 0).map(|(s, d)| (s.v, *d)))
+        .collect();
+    let Some(&first) = moving.first() else { return (1, 1) };
+    if moving.iter().all(|m| m.1 == first.1) {
+        return first;
+    }
+    let mut best: Option<(i64, i64)> = None;
+    for &(v, d) in &moving {
+        if moving.iter().all(|m| m.1 % d == 0) && best.is_none_or(|b| d.unsigned_abs() < b.1.unsigned_abs()) {
+            best = Some((v, d));
         }
     }
-    Some((step, diffs.iter().map(|d| d.iter().map(|x| *x != 0).collect()).collect()))
+    best.unwrap_or((1, 1))
+}
+
+/// A moving slot written with the loop variable: `k * var + c`.
+fn affine_expr(var: &str, v0: i64, d: i64, b0: i64, s: i64) -> String {
+    let k = (d / s) as i128;
+    let c = v0 as i128 - k * b0 as i128;
+    let head = match k {
+        1 => var.to_string(),
+        -1 if c > 0 => return format!("{c} - {var}"),
+        -1 => format!("-{var}"),
+        k => format!("{var} * {k}"),
+    };
+    match c {
+        0 => head,
+        c if c > 0 => format!("{head} + {c}"),
+        c => format!("{head} - {}", -c),
+    }
 }
 
 #[derive(Debug)]
 struct Loop {
     /// The first turn.
     body: Vec<Tmpl>,
-    moving: Vec<Vec<bool>>,
-    step: i64,
+    /// Per statement of the body, per slot: how far it moves each turn.
+    steps: Vec<Vec<i64>>,
     /// Complete turns.
     n: u64,
     /// The matched statements of the next turn.
@@ -107,7 +143,7 @@ impl Loop {
         let b = &self.body[j];
         let Some(d) = b.diff(t) else { return false };
         let turn = self.n as i64;
-        d.iter().zip(&self.moving[j]).all(|(d, m)| if *m { self.step.checked_mul(turn) == Some(*d) } else { *d == 0 })
+        d.iter().zip(&self.steps[j]).all(|(d, st)| st.checked_mul(turn) == Some(*d))
             && t.slots.iter().all(|s| s.in_str.is_none() || s.v.abs() < 100_000_000_000_000)
     }
 
@@ -169,9 +205,9 @@ impl Fold {
         for k in 1..=MAX_PERIOD.min(len / 2) {
             let (a, b) = (&self.buf[len - 2 * k..len - k], &self.buf[len - k..]);
             let Some(diffs) = a.iter().zip(b).map(|(x, y)| x.diff(y)).collect::<Option<Vec<_>>>() else { continue };
-            let Some((step, moving)) = common_step(&diffs) else { continue };
+            let still = diffs.iter().flatten().all(|d| *d == 0);
             let strings_ok = b.iter().all(|t| t.slots.iter().all(|s| s.in_str.is_none() || s.v.abs() < 100_000_000_000_000));
-            if !strings_ok || (k > 1 && step == 0 && a.iter().zip(a.iter().skip(1)).all(|(x, y)| x.diff(y).is_some_and(|d| d.iter().all(|v| *v == 0)))) {
+            if !strings_ok || (k > 1 && still && a.iter().zip(a.iter().skip(1)).all(|(x, y)| x.diff(y).is_some_and(|d| d.iter().all(|v| *v == 0)))) {
                 continue;
             }
             let mut tail: Vec<Tmpl> = self.buf.drain(len - 2 * k..).collect();
@@ -179,7 +215,7 @@ impl Fold {
                 out.push(flat(t));
             }
             let second: Vec<Tmpl> = tail.split_off(k);
-            let mut lp = Loop { body: tail, moving, step, n: 2, part: Vec::new(), second: Vec::new(), waits: vec![None; k] };
+            let mut lp = Loop { body: tail, steps: diffs, n: 2, part: Vec::new(), second: Vec::new(), waits: vec![None; k] };
             for j in 0..k {
                 let w = lp.body[j].waited;
                 lp.note_wait(j, w);
@@ -204,17 +240,17 @@ impl Fold {
         }
         let (f, l) = (Tmpl::new(first), Tmpl::new(last));
         let Some(d) = f.diff(&l) else { return false };
-        let Some((total, moving)) = common_step(&[d]) else { return false };
-        if total % (n as i64 - 1) != 0 {
+        let turns = n as i64 - 1;
+        if d.iter().any(|t| t % turns != 0) {
             return false;
         }
-        let step = total / (n as i64 - 1);
+        let step: Vec<i64> = d.iter().map(|t| t / turns).collect();
         if !l.slots.iter().all(|s| s.in_str.is_none() || s.v.abs() < 100_000_000_000_000) {
             return false;
         }
         // Continues the loop before it: same statement, same step, next value.
         if let Some(lp) = self.lp.as_mut() {
-            if lp.body.len() == 1 && lp.part.is_empty() && lp.accepts(&f) && lp.step == step && lp.moving[0] == moving[0] {
+            if lp.body.len() == 1 && lp.part.is_empty() && lp.accepts(&f) && lp.steps[0] == step {
                 lp.note_wait(0, f.waited);
                 lp.note_wait(0, l.waited);
                 lp.n += n;
@@ -225,12 +261,12 @@ impl Fold {
         if self.lp.is_none() {
             if let Some(prev) = self.buf.last() {
                 if let Some(pd) = prev.diff(&f) {
-                    if pd.iter().zip(&moving[0]).all(|(d, m)| if *m { *d == step } else { *d == 0 }) {
+                    if pd == step {
                         let prev = self.buf.pop().unwrap();
                         for t in std::mem::take(&mut self.buf) {
                             out.push(flat(t));
                         }
-                        let mut lp = Loop { body: vec![prev], moving: moving.clone(), step, n: 1 + n, part: Vec::new(), second: Vec::new(), waits: vec![None] };
+                        let mut lp = Loop { body: vec![prev], steps: vec![step.clone()], n: 1 + n, part: Vec::new(), second: Vec::new(), waits: vec![None] };
                         let w = lp.body[0].waited;
                         lp.note_wait(0, w);
                         lp.note_wait(0, f.waited);
@@ -242,7 +278,7 @@ impl Fold {
             }
         }
         self.finish(out);
-        let mut lp = Loop { body: vec![f], moving, step, n, part: Vec::new(), second: Vec::new(), waits: vec![None] };
+        let mut lp = Loop { body: vec![f], steps: vec![step], n, part: Vec::new(), second: Vec::new(), waits: vec![None] };
         let w = lp.body[0].waited;
         lp.note_wait(0, w);
         lp.note_wait(0, l.waited);
@@ -272,7 +308,9 @@ fn flat(t: Tmpl) -> Emit {
 /// Writes the loop; returns the statements of its unfinished turn.
 fn emit_loop(lp: Loop, out: &mut Vec<Emit>) -> Vec<Tmpl> {
     let k = lp.body.len();
-    if lp.n < 2 || (k > 1 && lp.n == 2) {
+    // Slots with steps of their own fold from three turns on (two could be
+    // anything).
+    if lp.n < 2 || (k > 1 && lp.n == 2) || (lp.n == 2 && !one_step(&lp.steps)) {
         // Two turns of a longer body read better as they are.
         let mut lp = lp;
         for t in lp.body.drain(..).chain(lp.second.drain(..)) {
@@ -281,21 +319,23 @@ fn emit_loop(lp: Loop, out: &mut Vec<Emit>) -> Vec<Tmpl> {
         return lp.part;
     }
     let codes: Vec<&str> = lp.body.iter().map(|t| t.item.code.as_str()).collect();
-    let (var, header) = if lp.step == 0 {
+    let still = lp.steps.iter().flatten().all(|d| *d == 0);
+    let tm: Vec<&Tmpl> = lp.body.iter().collect();
+    let st: Vec<&[i64]> = lp.steps.iter().map(Vec::as_slice).collect();
+    let (b0, step) = loop_axis(&tm, &st);
+    let (var, header) = if still {
         ("_".to_string(), format!("for _ = 1, {}", lp.n))
     } else {
         let var = ["i", "_i", "_step", "_turn"].into_iter().find(|v| !codes.iter().any(|c| has_name(c, v))).unwrap_or("_turn").to_string();
-        let first = lp.body.iter().zip(&lp.moving).find_map(|(t, m)| t.slots.iter().zip(m).find(|(_, m)| **m).map(|(s, _)| s.v)).unwrap_or(1);
-        let last = first + lp.step * (lp.n as i64 - 1);
-        let range = if lp.step == 1 { format!("{first}, {last}") } else { format!("{first}, {last}, {}", lp.step) };
+        let last = b0 + step * (lp.n as i64 - 1);
+        let range = if step == 1 { format!("{b0}, {last}") } else { format!("{b0}, {last}, {step}") };
         (var.clone(), format!("for {var} = {range}"))
     };
-    let base = lp.body.iter().zip(&lp.moving).find_map(|(t, m)| t.slots.iter().zip(m).find(|(_, m)| **m).map(|(s, _)| s.v)).unwrap_or(1);
     let bodies: Vec<(String, String, u64)> = lp
         .body
         .iter()
         .enumerate()
-        .map(|(j, t)| (counted_code(t, &lp.moving[j], &var, base), loop_comment(t, lp.waits[j]), t.item.seq))
+        .map(|(j, t)| (counted_code(t, &lp.steps[j], &var, b0, step), loop_comment(t, lp.waits[j]), t.item.seq))
         .collect();
     let seq = lp.body[0].item.seq;
     if k == 1 {
@@ -318,25 +358,28 @@ fn emit_loop(lp: Loop, out: &mut Vec<Emit>) -> Vec<Tmpl> {
     lp.part
 }
 
-/// The statement with its moving numbers written as the loop variable.
-fn counted_code(t: &Tmpl, moving: &[bool], var: &str, base: i64) -> String {
+/// The statement with its moving numbers written as the loop variable
+/// (`b0`, `step`: the loop's first value and step, `loop_axis`).
+fn counted_code(t: &Tmpl, steps: &[i64], var: &str, b0: i64, step: i64) -> String {
     let code = &t.item.code;
     let mut out = String::new();
     let mut at = 0;
-    for (s, m) in t.slots.iter().zip(moving) {
-        if !*m {
+    for (s, d) in t.slots.iter().zip(steps) {
+        if *d == 0 {
             continue;
         }
-        let off = s.v - base;
-        let e = match off {
-            0 => var.to_string(),
-            o if o > 0 => format!("{var} + {o}"),
-            o => format!("{var} - {}", -o),
-        };
+        let e = affine_expr(var, s.v, *d, b0, step);
+        let off = if e == var { 0 } else { 1 };
         match s.in_str {
             None => {
                 out.push_str(&code[at..s.range.start]);
-                if off == 0 { out.push_str(&e) } else { out.push_str(&format!("({e})")) }
+                // A whole argument or field needs no parentheses.
+                let before = code[..s.range.start].trim_end();
+                let after = code[s.range.end..].trim_start();
+                // (" =" is an assignment or a field: `==`, `~=`, `<=` end in another character.)
+                let alone = (before.ends_with(['(', ',', '{', '[']) || before.ends_with(" ="))
+                    && (after.is_empty() || after.starts_with([')', ',', '}', ']', ';']));
+                if off == 0 || alone { out.push_str(&e) } else { out.push_str(&format!("({e})")) }
                 at = s.range.end;
             }
             Some((open, close)) => {
@@ -643,19 +686,18 @@ pub fn fold_blocks(lines: Vec<Line>, depth: usize) -> Vec<Line> {
             }
             let _ = a;
         }
-        let step = moving.as_ref().and_then(|(m, d)| d.iter().zip(m).find(|(_, m)| **m).map(|(x, _)| *x)).unwrap_or(0);
-        let one_step = moving.as_ref().is_some_and(|(m, d)| d.iter().zip(m).all(|(x, m)| !*m || *x == step));
-        if n < MIN_BLOCK_TURNS || !one_step {
+        if n < MIN_BLOCK_TURNS || moving.is_none() {
             out.extend(stmts[i].drain(..));
             i += 1;
             continue;
         }
-        let (mask, _) = moving.unwrap();
+        let (_, steps) = moving.unwrap();
+        let still = steps.iter().all(|d| *d == 0);
         let t = tmpls[i].as_ref().unwrap();
         let text = &t.item.code;
-        let var = if step == 0 { "_" } else { ["i", "_i", "_turn", "_n"].into_iter().find(|v| !has_name(text, v)).unwrap_or("_n") };
-        let base = t.slots.iter().zip(&mask).find(|(_, m)| **m).map(|(s, _)| s.v).unwrap_or(1);
-        let header = if step == 0 {
+        let var = if still { "_" } else { ["i", "_i", "_turn", "_n"].into_iter().find(|v| !has_name(text, v)).unwrap_or("_n") };
+        let (base, step) = loop_axis(&[t], &[steps.as_slice()]);
+        let header = if still {
             format!("for _ = 1, {n} do -- x{n}")
         } else {
             let last = base + step * (n as i64 - 1);
@@ -664,7 +706,7 @@ pub fn fold_blocks(lines: Vec<Line>, depth: usize) -> Vec<Line> {
         };
         let ind = "\t".repeat(depth);
         let first = &stmts[i];
-        let code = if step == 0 { text.clone() } else { counted_code(t, &mask, var, base) };
+        let code = if still { text.clone() } else { counted_code(t, &steps, var, base, step) };
         // Ranges and line seqs: the loop is the first turn's statement (a
         // top-level range starts at its header and ends at its `end`).
         let head = Line { text: format!("{ind}{header}"), seqs: first[0].seqs.clone(), starts: first[0].starts.clone(), ends: Vec::new() };

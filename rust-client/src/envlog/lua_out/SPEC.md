@@ -8,7 +8,7 @@ golden, every fuzz case and every edge case, with and without the guard line.
 ## 1. Layout
 
 ```
--- Rove env log: <script>, <sandbox|live game>, <place or sandbox network>, <date UTC>
+-- Rove env log: <script>, <sandbox|live game>, <place, "real internet" or "offline, network off (answered N)">, <date UTC>
 do return end -- Rove: this file is a log; delete this line to run it      (option guard, on by default)
 -- Script <name>: <size>, sha256 <12 hex>. <N> events, <T> threads, <duration>, <state>.[ Account: <display>.]
 -- Flags: !! cookie x2 (Touched your cookie), !! webhook x1 (…), http x3     (severity order; "none" if none)

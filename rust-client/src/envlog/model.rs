@@ -272,11 +272,23 @@ pub enum Value {
     Userdata { vid: Vid, ty: String },
     Ref { vid: Vid },
     Code { size: u64, sha256: String, origin: CodeOrigin },
-    Body { size: u64, sha256: String, url: Option<String> },
+    /// `text`: a short body's own text (at most `BODY_TEXT_MAX` bytes of
+    /// UTF-8, redacted), so a value the script handed on (a kick reason, an
+    /// error it shows) can be written as the string it was.
+    Body {
+        size: u64,
+        sha256: String,
+        url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
     Unpinned { ty: String },
     /// Node budget exhausted here.
     Budget,
 }
+
+/// The longest body whose text a value carries (`Value::Body::text`).
+pub const BODY_TEXT_MAX: usize = 512;
 
 impl Value {
     /// A short plain string value (no taint, no redaction, not cut).
@@ -673,7 +685,7 @@ mod tests {
                 callee: Callee::Executor { name: "request".into(), alias: Some("http_request".into()) },
                 self_: None,
                 args: vec![Value::Table { vid: 3, array: vec![], hash: vec![(Value::str("Url"), Value::str("https://x"))], more: 0, depth_cut: false, mt: None }],
-                ret: Some(vec![Value::Body { size: 12, sha256: "ab".into(), url: Some("https://x".into()) }]),
+                ret: Some(vec![Value::Body { size: 12, sha256: "ab".into(), url: Some("https://x".into()), text: None }]),
                 api: Some(ApiDetail::Http {
                     op: "http".into(), url: "https://x".into(), method: "GET".into(), headers: vec![("A".into(), s.clone())], cookies: vec![],
                     body: None, added_by_rove: vec!["Rove-Fingerprint".into()], sent: false, fake: true, status: Some(200),

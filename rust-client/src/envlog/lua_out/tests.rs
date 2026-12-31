@@ -202,7 +202,7 @@ pub fn example_buy_remote() -> EnvLog {
                 hash: vec![
                     (s("Url"), s(webhook)),
                     (s("Method"), s("POST")),
-                    (s("Body"), Value::Body { size: 412, sha256: "9f86d081884c7d659a2f".into(), url: None }),
+                    (s("Body"), Value::Body { size: 412, sha256: "9f86d081884c7d659a2f".into(), url: None, text: None }),
                 ],
                 more: 0,
                 depth_cut: false,
@@ -239,7 +239,7 @@ pub fn example_buy_remote() -> EnvLog {
     // loadstring(game:HttpGet(url))()
     let url = "https://raw.githubusercontent.com/x/hub/main/loader.lua";
     let game = inst("iref:game", "DataModel", vec![]);
-    b.ev(1, 50, call(method("DataModel", "HttpGet"), Some(game), vec![s(url)], Some(vec![Value::Body { size: 11_470, sha256: "ab12cd34ef560011".into(), url: Some(url.into()) }])))
+    b.ev(1, 50, call(method("DataModel", "HttpGet"), Some(game), vec![s(url)], Some(vec![Value::Body { size: 11_470, sha256: "ab12cd34ef560011".into(), url: Some(url.into()), text: None }])))
         .flags = vec![Flag::Http];
     let code = Value::Code { size: 11_470, sha256: "ab12cd34ef560011".into(), origin: CodeOrigin::Http { url: url.into() } };
     let chunk_fn = Value::Func { vid: 30, kind: FuncKind::LoadedChunk { chunk: 1 }, name: None, line: 0, params: vec![], vararg: true };
@@ -582,8 +582,8 @@ fn r3_names_collide_cleanly() {
     assert!(!t.contains("local game ="), "{t}");
     assert!(!t.contains("local request ="), "{t}");
     assert!(!t.contains("local Players ="), "Players is a global the script writes: {t}");
-    assert!(t.contains("local end_ = Workspace_2[\"end\"]"), "{t}");
-    assert!(t.contains("local Workspace_2 = game:GetService(\"Workspace\")"), "{t}");
+    assert!(t.contains("local end_ = Workspace[\"end\"]"), "{t}");
+    assert!(t.contains("local Workspace = game:GetService(\"Workspace\")"), "{t}");
 }
 
 #[test]
@@ -780,7 +780,7 @@ fn r9_repeat_and_sentinels() {
     b.ev(1, 2, EventKind::Repeat { site: Site { chunk: 0, line: 2, pc: 1 }, of: Box::new(call(method("RemoteEvent", "FireServer"), Some(r.clone()), vec![n(1.0)], None)), n: 37, first_seq: 1, last_seq: 40, first: None });
     b.ev(1, 3, EventKind::Repeat { site: Site { chunk: 0, line: 3, pc: 1 }, of: Box::new(call(method("RemoteEvent", "FireServer"), Some(r.clone()), vec![table(3, vec![], vec![])], None)), n: 12, first_seq: 1, last_seq: 40, first: None });
     b.ev(1, 4, EventKind::Repeat { site: Site { chunk: 0, line: 4, pc: 1 }, of: Box::new(EventKind::GlobalRead { name: "myFlag".into(), value: Value::Nil }), n: 9, first_seq: 1, last_seq: 40, first: None });
-    b.ev(1, 5, call(builtin("print"), None, vec![Value::Budget, Value::Unpinned { ty: "table".into() }, Value::Code { size: 2048, sha256: "aa".into(), origin: CodeOrigin::Built }, Value::Body { size: 5, sha256: "bb".into(), url: None }], None));
+    b.ev(1, 5, call(builtin("print"), None, vec![Value::Budget, Value::Unpinned { ty: "table".into() }, Value::Code { size: 2048, sha256: "aa".into(), origin: CodeOrigin::Built }, Value::Body { size: 5, sha256: "bb".into(), url: None, text: None }], None));
     let out = render_ok(&b.log);
     let t = &out.text;
     assert!(t.contains("for _ = 1, 37 do R_2:FireServer(1) end") || t.contains("for _ = 1, 37 do game:GetService(\"ReplicatedStorage\").R:FireServer(1) end"), "{t}");
@@ -846,7 +846,7 @@ fn rval(r: &mut Rng, depth: u32, tids: u32) -> Value {
             0 => Value::Budget,
             1 => Value::Unpinned { ty: rstr(r) },
             2 => Value::Code { size: r.below(100_000), sha256: "cc".into(), origin: CodeOrigin::Http { url: rstr(r) } },
-            3 => Value::Body { size: r.below(100), sha256: "ab".into(), url: Some(rstr(r)) },
+            3 => Value::Body { size: r.below(100), sha256: "ab".into(), url: Some(rstr(r)), text: None },
             4 => Value::Buffer { len: 3, sha256: "dd".into(), head: None },
             _ => Value::Ref { vid: r.below(20) as u32 },
         }),
@@ -1069,7 +1069,7 @@ pub fn fuzz_structured(seed: u64) -> EnvLog {
                 let sha = format!("{:x}", r.below(4));
                 let code = Value::Code { size: 1234, sha256: sha.clone(), origin: CodeOrigin::Http { url: "https://x".into() } };
                 let f = Value::Func { vid: 7000 + r.below(3) as u32, kind: FuncKind::LoadedChunk { chunk: 1 }, name: None, line: 0, params: vec![], vararg: true };
-                b.ev(tid, line, call(method("DataModel", "HttpGet"), Some(inst("iref:game", "DataModel", vec![])), vec![s("https://x")], Some(vec![Value::Body { size: 1234, sha256: sha.clone(), url: None }])));
+                b.ev(tid, line, call(method("DataModel", "HttpGet"), Some(inst("iref:game", "DataModel", vec![])), vec![s("https://x")], Some(vec![Value::Body { size: 1234, sha256: sha.clone(), url: None, text: None }])));
                 b.ev(tid, line, call(exec("loadstring"), None, vec![code], Some(vec![f.clone()])));
                 b.ev(tid, line, EventKind::Load { chunk: 1, origin: CodeOrigin::Http { url: "https://x".into() }, size: 1234, sha256: sha, ok: true, error: None });
                 if let Value::Func { vid, .. } = f {
@@ -1477,7 +1477,7 @@ fn render_exported_log() {
     let out = render(&log, &opts);
     std::fs::write(format!("{path}.lua"), &out.text).unwrap();
     let an = analyze::analyze(&log, &opts.executor_names);
-    let (raw, _, _) = render_pass(&log, &opts, &an, false, &Default::default());
+    let (raw, _, _) = render_pass(&log, &opts, &an, false, &Default::default(), &Default::default());
     std::fs::write(format!("{path}.raw.lua"), &raw.text).unwrap();
     if let Err((line, msg)) = check::compile(&raw.text) {
         std::fs::write(format!("{path}.err"), format!("{line:?}: {msg}")).unwrap();

@@ -1509,7 +1509,7 @@ fn body_safe(conv: &mut Conv, run: &mut Run, v: &LValue, body_len: Option<u64>, 
     match v {
         LValue::String(s) if s.as_bytes().len() as u64 == len => {
             let bytes = s.as_bytes();
-            Value::Body { size: len, sha256: super::sha256_hex(&bytes), url }
+            Value::Body { size: len, sha256: super::sha256_hex(&bytes), url, text: None }
         }
         LValue::Table(t) => {
             let mut out = conv.value(run, v);
@@ -1517,7 +1517,7 @@ fn body_safe(conv: &mut Conv, run: &mut Run, v: &LValue, body_len: Option<u64>, 
                 for (k, val) in hash.iter_mut() {
                     if matches!(k, Value::Str { s, .. } if s == "Body") {
                         let bytes = body.as_bytes();
-                        *val = Value::Body { size: bytes.len() as u64, sha256: super::sha256_hex(&bytes), url: url.clone() };
+                        *val = Value::Body { size: bytes.len() as u64, sha256: super::sha256_hex(&bytes), url: url.clone(), text: None };
                     }
                 }
             }
