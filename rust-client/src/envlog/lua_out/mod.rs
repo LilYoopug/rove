@@ -15,7 +15,7 @@ pub(crate) mod check;
 mod collapse;
 pub(crate) use collapse::digit_run;
 mod instance;
-mod literal;
+pub(crate) mod literal;
 mod names;
 pub(crate) mod trace;
 #[cfg(test)]

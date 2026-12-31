@@ -276,3 +276,21 @@ fn the_main_chunk_runs_once_however_many_functions_it_calls() {
     let main = r.functions.iter().find(|f| f.id == 1).expect("main");
     assert_eq!(main.runs, 1, "{:?}", r.functions);
 }
+
+#[test]
+fn the_text_footer_keeps_a_script_string_on_one_comment_line() {
+    let mut b = builder("writefile('a\\nprint(1)', game.Players.LocalPlayer.Name) error('x\\ny')");
+    b.push(ev(1, EventKind::Index { target: player(), key: "Name".into(), value: Value::str("FixturePlayer") }));
+    b.push(ev(1, exec("writefile", vec![Value::str("a\nprint(1)"), Value::str("FixturePlayer")], vec![], Some(ApiDetail::File { op: "write".into(), path: "a\nprint(1)".into(), size: None, sha256: None, head: None }))));
+    b.push(ev(1, EventKind::Error { message: "x\nos.exit()".into(), uncaught: true, traceback_line: None }));
+    let acc = b.take_insights();
+    let mut log = b.finish(RunStateKind::Ended { reason: "error".into() });
+    log.insights = Some(Box::new(acc.report(&log, false)));
+    let txt = crate::envlog::text_out::render(&log);
+    // The insights block (the event lines of the .txt are another matter).
+    let block = &txt[txt.find("-- ===== leaks").expect("insights block")..];
+    assert!(block.lines().all(|l| l.is_empty() || l.starts_with("--")), "{block}");
+    assert!(block.contains("a\\nprint(1)") && block.contains("x\\nos.exit()"), "{block}");
+    let lua = crate::envlog::lua_out::render(&log, &crate::envlog::lua_out::LuaOptions::default()).text;
+    assert!(lua.lines().all(|l| !l.starts_with("print(1)") && !l.starts_with("os.exit()")), "{lua}");
+}

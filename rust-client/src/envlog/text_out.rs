@@ -229,7 +229,8 @@ fn insights_text(out: &mut String, log: &EnvLog) {
     if let Some(r) = log.insights.as_deref() {
         out.push('\n');
         for l in super::insights::footer_lines(r) {
-            let _ = writeln!(out, "-- {l}");
+            // One line each: a script's strings (an error message, a file name) may hold newlines.
+            let _ = writeln!(out, "-- {}", super::lua_out::literal::comment_text(&l, 600));
         }
     }
 }
