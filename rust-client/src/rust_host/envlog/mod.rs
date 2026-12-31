@@ -12,6 +12,7 @@
 //! One run per VM. State is thread-local (the VM thread), keyed by the VM.
 #![allow(dead_code)]
 
+mod big;
 pub(crate) mod convert;
 pub(crate) mod crypto;
 pub(crate) mod flush;
@@ -19,6 +20,8 @@ pub(crate) mod raw;
 pub(crate) mod simulate;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod big_tests;
 #[cfg(test)]
 mod identity_tests;
 #[cfg(test)]
@@ -116,6 +119,9 @@ pub struct Options {
     /// Library functions only counted / always traced in full.
     pub quiet: Vec<String>,
     pub loud: Vec<String>,
+    /// envbig: where the log goes past its first window (no event cap, no .lua cut). Without
+    /// it (an older rove-web, the CLI) the old cap and cut stay.
+    pub spill: Option<crate::envlog::spill::SpillOpts>,
 }
 
 impl Default for Options {
@@ -135,6 +141,7 @@ impl Default for Options {
             trace: "normal".into(),
             quiet: Vec::new(),
             loud: Vec::new(),
+            spill: None,
         }
     }
 }
@@ -206,6 +213,9 @@ pub(crate) struct Finished {
     /// The same without the data trace (the page's "Data trace: off" view).
     pub lua_plain: Option<std::rc::Rc<crate::envlog::LuaOutput>>,
     pub json: Option<std::rc::Rc<String>>,
+    /// envbig: the run's log on disk (its outputs are read from there).
+    pub spill: Option<crate::envlog::spill::Spill>,
+    pub total: u64,
 }
 
 /// Run state on the VM thread.
@@ -447,6 +457,12 @@ fn start_inner(lua: &Lua, function: &Function, env: &Table, source: &str, mut op
     // The HWID and cookies are shown as they are (owner, 29 Dec); a cookie still raises the `cookie` flag.
     let secrets = SecretMatcher::new(cookie.as_deref(), &extra_refs);
     let mut builder = EnvLogBuilder::new(opts.run.clone(), script, mode, opts.caps.clone());
+    if let Some(spill) = opts.spill.as_ref().filter(|s| !s.dir.is_empty()) {
+        match crate::envlog::spill::Spill::open(&opts.run, Some(spill)) {
+            Ok(sp) => builder.enable_spill(sp, spill_lua_options()),
+            Err(e) => eprintln!("envlog: no spill for {}: {e}", opts.run),
+        }
+    }
     builder.chunk(ChunkInfo {
         id: 0,
         name: sanitize_name(&opts.script_name),
@@ -961,7 +977,12 @@ fn check_limits(lua: &Lua) {
         if run.sim.from_idle && run.sim.started.is_some_and(|t| now.duration_since(t) >= simulate::MAX_SIM_TIME) {
             return Some(if run.root_error { "error" } else { "idle" });
         }
-        if run.flush.memory_estimate() > 256 << 20 {
+        let memory = if run.builder.spill().is_some() {
+            run.flush.memory_estimate_spilled(run.builder.window_bytes(), run.builder.snapshot().events.len()) + run.vids.len() * 48 + run.names.len() * 64
+        } else {
+            run.flush.memory_estimate()
+        };
+        if memory > 256 << 20 {
             return Some("memory");
         }
         None
@@ -1034,19 +1055,33 @@ pub(crate) fn stop(lua: &Lua, reason: &str) -> Option<String> {
     let id = run.opts.run.clone();
     let duration = run.started.elapsed().as_micros() as u64;
     run.builder.set_duration(duration);
+    let total_now = run.builder.total_events();
+    let spill = run.builder.seal_final();
     let mut log = run.builder.finish(RunStateKind::Ended { reason: reason.into() });
     log.crypto = crypto::take_report(&id);
     let flags: Vec<Json> = log.flags.iter().map(|f| json!({"flag":f.flag,"n":f.n})).collect();
     // `total`: every event the run made (past the cut too), `events`: kept.
-    let total = log.cut.as_ref().map_or(log.events.len() as u64, |c| c.total);
-    push(json!({"type":"ended","run":id,"reason":reason,"events":log.events.len(),"total":total,"flags":flags}));
+    let mut total = log.cut.as_ref().map_or(log.events.len() as u64, |c| c.total);
+    let mut kept = log.events.len() as u64;
+    let spill = spill.map(|mut sp| {
+        sp.drain();
+        let st = sp.state.lock().unwrap();
+        total = log.cut.as_ref().map_or(st.events, |c| c.total).max(total_now);
+        kept = st.events;
+        drop(st);
+        if let Err(e) = finish_spill(&mut sp, &log, total) {
+            eprintln!("envlog: spill of {id} not finished: {e}");
+        }
+        sp
+    });
+    push(json!({"type":"ended","run":id,"reason":reason,"events":kept,"total":total,"flags":flags,"spilled":spill.is_some()}));
     FINISHED.with(|f| {
         let mut f = f.borrow_mut();
         f.retain(|x| x.ended.elapsed() < KEEP_FINISHED && x.log.run != id);
         while f.len() >= MAX_FINISHED {
             f.pop_front();
         }
-        f.push_back(Finished { log, ended: Instant::now(), lua: None, lua_plain: None, json: None });
+        f.push_back(Finished { log, ended: Instant::now(), lua: None, lua_plain: None, json: None, spill, total });
     });
     Some(id)
 }
@@ -1619,6 +1654,8 @@ fn find_log<R>(id: &str, f: impl FnOnce(&EnvLog, Option<&EnvLogBuilder>) -> R) -
     })
 }
 
+use big::{finish_spill, spill_lua_options};
+
 fn lua_options(data_trace: bool) -> crate::envlog::LuaOptions {
     crate::envlog::LuaOptions { executor_names: EXECUTOR_NAMES.with(|e| e.borrow().clone()), data_trace, ..Default::default() }
 }
@@ -1693,12 +1730,12 @@ pub(crate) fn live_request(lua: &Lua, verb: &str, args: &Json) -> Result<Json, S
             RUN.with(|r| {
                 if let Some(run) = r.borrow().as_ref() {
                     let log = run.builder.snapshot();
-                    out.push(json!({"run":log.run,"state":log.state,"events":log.events.len(),"started":log.started_unix_ms,"script_name":log.script.name,"mode":log.mode}));
+                    out.push(json!({"run":log.run,"state":log.state,"events":run.builder.total_events(),"started":log.started_unix_ms,"script_name":log.script.name,"mode":log.mode}));
                 }
             });
             FINISHED.with(|f| {
                 for x in f.borrow().iter().filter(|x| x.ended.elapsed() < KEEP_FINISHED) {
-                    out.push(json!({"run":x.log.run,"state":x.log.state,"events":x.log.events.len(),"started":x.log.started_unix_ms,"script_name":x.log.script.name,"mode":x.log.mode}));
+                    out.push(json!({"run":x.log.run,"state":x.log.state,"events":x.total.max(x.log.events.len() as u64),"started":x.log.started_unix_ms,"script_name":x.log.script.name,"mode":x.log.mode}));
                 }
             });
             Ok(Json::Array(out))
@@ -1707,6 +1744,9 @@ pub(crate) fn live_request(lua: &Lua, verb: &str, args: &Json) -> Result<Json, S
             let after = args.get("after").and_then(Json::as_u64).unwrap_or(0);
             let limit = args.get("limit").and_then(Json::as_u64).unwrap_or(200).min(500) as usize;
             let filter: PageFilter = serde_json::from_value(args.clone()).unwrap_or_default();
+            if let Some(page) = big::page_reply_spilled(run, after, limit.max(1), &filter) {
+                return Ok(page);
+            }
             find_log(run, |log, builder| {
                 let page = match builder {
                     Some(b) => b.page(after, limit, &filter),
@@ -1722,15 +1762,25 @@ pub(crate) fn live_request(lua: &Lua, verb: &str, args: &Json) -> Result<Json, S
         }
         "summary" => {
             let data_trace = view_trace(args);
-            find_log(run, |log, _| if data_trace { summary(log) } else { summary_base(log) }).ok_or_else(missing)
+            match big::summary_spilled(run, data_trace) {
+                Some(s) => Ok(s),
+                None => find_log(run, |log, _| if data_trace { summary(log) } else { summary_base(log) }).ok_or_else(missing),
+            }
         }
         "get" => {
             let seq = args.get("seq").and_then(Json::as_u64).unwrap_or(0);
-            find_log(run, |log, _| {
-                let event = log.events.iter().chain(log.tail.iter()).chain(log.flagged_after_cut.iter()).find(|e| e.seq == seq);
-                json!({"value": event})
+            let found = find_log(run, |log, _| {
+                log.events.iter().chain(log.tail.iter()).chain(log.flagged_after_cut.iter()).find(|e| e.seq == seq).cloned()
             })
-            .ok_or_else(missing)
+            .ok_or_else(missing)?;
+            let event = found.or_else(|| big::get_spilled(run, seq));
+            Ok(json!({"value": event}))
+        }
+        "lua_page" | "text_page" => big::page_reply(run, verb, args),
+        "search" => big::search_reply(run, args),
+        "lua" | "text" | "json" if big::chunk_reply(run, verb, 0, view_trace(args)).is_some() => {
+            let offset = args.get("offset").and_then(Json::as_u64).unwrap_or(0);
+            big::chunk_reply(run, verb, offset, view_trace(args)).unwrap_or_else(|| Err(missing()))
         }
         "lua" => {
             let offset = args.get("offset").and_then(Json::as_u64).unwrap_or(0) as usize;
