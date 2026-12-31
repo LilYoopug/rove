@@ -30,7 +30,7 @@ use rove_client_core::{
     },
     session::{IngestOutcome, SessionCore, SessionRecord},
     timing::{SessionWireClock, TimeSyncProbe},
-    transport::game::{GameConnection, GameReliableSender},
+    transport::game::{incoming_message, outgoing_message, GameConnection, GameReliableSender},
     transport::TransportError,
     wire::Reader,
 };
@@ -249,10 +249,13 @@ async fn send_held(
             .send(application, channel, &payload)
             .await
             .map_err(|_| "held-message-send-failed"),
+        // Held datagrams are all app 4 (physics, input, owned parts).
         HeldOut::Datagram { wire, sequence, payload } => {
+            let payload = outgoing_message(4, &payload, sender.compression());
             connection.send_unreliable(wire, sequence, &payload).map_err(|_| "held-datagram-send-failed")
         }
         HeldOut::Tracked { wire, sequence, payload, step } => {
+            let payload = outgoing_message(4, &payload, sender.compression());
             connection.send_tracked(delivery, wire, sequence, &payload, step)
         }
         HeldOut::Unreliable { payload } => ping_writer.send_unreliable(sender, connection, &payload).await,
@@ -5123,6 +5126,7 @@ fn receive_failure_metadata(application: u8, channel: u32, error: &TransportErro
         TransportError::StreamNotConnected => ("stream_not_connected", None),
         TransportError::StreamProtocolError => ("stream_protocol_error", None),
         TransportError::Routing(_) => ("stream_framing_rejected", None),
+        TransportError::Decompression => ("compressed_message_rejected", None),
         _ => ("stream_read_failed", None),
     };
     json!({"application":application,"channel":channel,"kind":kind,"code":code})
@@ -5373,6 +5377,10 @@ fn run_session(
         let mut ping_responder=PingResponder::new(128).map_err(|_| "ping-queue-init-failed")?;
         let mut ping_writer=PingWriter::default();
         let sender=connection.reliable_sender();
+        // Capability bit 22 in Rove's TLS offer and the server's mask: app-4
+        // messages travel LZ4-compressed behind 0xA9 both ways.
+        let datagram_compression=sender.compression();
+        let compression_counts_at_start=rove_client_core::transport::game::compression_counts();
         let (network_tx,mut network_rx,budget)=network_queue();
         let receive_failure=Arc::new(Mutex::new(None));
         let mut readers=start_receivers(&connection,network_tx.clone(),budget.clone(),receive_failure.clone(),ping_clock);
@@ -5637,7 +5645,8 @@ fn run_session(
                                         send_held(item,&sender,&connection,&delivery,&mut ping_writer,&mut physics_traffic).await?;
                                     }
                                 } else {
-                                    connection.send_unreliable(physics_sender::WIRE_ID,physics_sequence,&payload)
+                                    connection.send_unreliable(physics_sender::WIRE_ID,physics_sequence,
+                                        &outgoing_message(physics_sender::APPLICATION,&payload,sender.compression()))
                                         .map_err(|_| "physics-send-failed")?;
                                     physics_traffic.sent(payload.len());
                                 }
@@ -5745,7 +5754,8 @@ fn run_session(
                                         send_held(item,&sender,&connection,&delivery,&mut ping_writer,&mut physics_traffic).await?;
                                     }
                                 } else {
-                                    connection.send_unreliable(crate::input_sender::WIRE_ID,input_sequence,&payload)
+                                    connection.send_unreliable(crate::input_sender::WIRE_ID,input_sequence,
+                                        &outgoing_message(crate::input_sender::APPLICATION,&payload,sender.compression()))
                                         .map_err(|_| "input-send-failed")?;
                                 }
                                 input_packets_sent+=1;
@@ -5813,7 +5823,8 @@ fn run_session(
                                     }
                                 } else {
                                     connection.send_tracked(&delivery,
-                                        crate::isr_sender::WIRE_ID,sequence,&payload,step)?;
+                                        crate::isr_sender::WIRE_ID,sequence,
+                                        &outgoing_message(crate::isr_sender::APPLICATION,&payload,sender.compression()),step)?;
                                     physics_traffic.sent(payload.len());
                                 }
                                 owned_part_packets_sent=sequence;owned_part_records_sent+=batch.len() as u64;
@@ -5938,6 +5949,10 @@ fn run_session(
                             }
                         };
                         let Some(&(app,channel))=channels.get(&wire_id) else {unknown_datagrams+=1;continue;};
+                        // A compressed (0xA9) app-4 message is decompressed whole,
+                        // after reassembly, like the reliable readers do.
+                        let payload=incoming_message(app,payload,datagram_compression,MAX_FRAME)
+                            .map_err(|_| "compressed-datagram-rejected")?;
                         *unreliable_channels_received.entry(format!("{app}:{channel}")).or_default()+=1;
                         ping_telemetry.observe_packet(app,&payload);
                         physics_traffic.receive(app,&payload);
@@ -6107,6 +6122,13 @@ fn run_session(
         time_sync_report["channel_frames_received"]=json!(time_sync_channel_frames);
         report["time_sync"]=time_sync_report; report["negotiated_capabilities"]=json!(format!("{negotiated:016x}"));
         report["server_capabilities"]=json!(format!("{server_capabilities:016x}"));
+        {
+            // Process-wide counts: exact while this process runs one session.
+            let (received_now,sent_now)=rove_client_core::transport::game::compression_counts();
+            report["connection_compression"]=json!({"enabled":datagram_compression,
+                "decompressed_received":received_now.saturating_sub(compression_counts_at_start.0),
+                "compressed_sent":sent_now.saturating_sub(compression_counts_at_start.1)});
+        }
         report["udp_datagrams_sent"]=json!(stats.datagrams_sent);report["udp_datagrams_received"]=json!(stats.datagrams_received);
         report["unreliable_packets_received"]=json!(unreliable_packets_received);
         report["quic_datagram_frames_received"]=json!(connection.quic_connection().stats().frame_rx.datagram);

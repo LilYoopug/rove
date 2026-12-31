@@ -14,7 +14,7 @@ use crate::{
 use rove_client_core::{
     channels::{control_open, CONTROL_CHANNEL},
     transport::{
-        game::{GameConnection, GameReliableSender},
+        game::{outgoing_message, GameConnection, GameReliableSender},
         TransportError,
     },
 };
@@ -184,7 +184,10 @@ impl PingWriter {
             .unreliable_sequence
             .checked_add(1)
             .ok_or("ping-datagram-sequence-overflow")?;
-        connection.send_unreliable(PING_WIRE_ID, self.unreliable_sequence, payload)
+        // App-4 datagrams go through the connection's compression rule
+        // (capability bit 22) like every other ConnectionInternal send.
+        let payload = outgoing_message(PING_APPLICATION, payload, sender.compression());
+        connection.send_unreliable(PING_WIRE_ID, self.unreliable_sequence, &payload)
             .map_err(|_| "unreliable-application-send-failed")
     }
 

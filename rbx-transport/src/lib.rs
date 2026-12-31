@@ -87,8 +87,13 @@ pub mod quic_mux;
 #[cfg(feature = "rbx-rtcio")]
 pub mod session_crypto;
 
+/// LZ4-compressed connection messages (`A9 | LEB128(len) | LZ4 block`),
+/// switched on by capability bit 22 when the server's mask has it too.
 #[cfg(feature = "rbx-rtcio")]
-pub use tls::{RbxClientConfig, RbxSession};
+pub mod compression;
+
+#[cfg(feature = "rbx-rtcio")]
+pub use tls::{RbxClientConfig, RbxHandshakeData, RbxSession};
 
 #[cfg(feature = "rbx-rtcio")]
 pub use quic_mux::{

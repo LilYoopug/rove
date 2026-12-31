@@ -303,6 +303,10 @@ typedef struct {
      * connections (that would send identical seeds from one process). Filled
      * from ext_ff02_template in rbx_ssl_new_ex and read back by ext_add. */
     unsigned char ext_ff02[58];
+    /* the server's echo of the ff00 capability mask (EncryptedExtensions),
+     * LE u64; peer_caps_seen = 0 until it arrives. */
+    uint64_t peer_caps;
+    int peer_caps_seen;
     int alert;
 } RbxConn;
 
@@ -388,20 +392,31 @@ static int cb_alert(SSL *ssl, unsigned char alert_code, void *arg) {
     return 1;
 }
 
-/* custom ClientHello extensions 0xff00 / 0xff02 (match 0.751 exactly) */
-/* The 8-byte device id. This is NOT cosmetic: the server validates it as a
- * trust signal (a real registered device id spawns ~100%; unregistered random
- * ids get their world packets rejected ~half the time — measured 19 Dec). So it
- * cannot be randomized per-install without registering each id through Roblox's
- * device-attestation flow. Kept as the captured real-client value. */
-static const unsigned char ext_ff00[8]  = {0x9e,0x18,0xb3,0x50,0xc7,0xdb,0x2d,0x10};
+/* custom ClientHello extensions 0xff00 / 0xff02 (exactly the real client's) */
+/* The 8 bytes are the client's capability mask (LE u64), not a device id. The
+ * real client builds it in sub_102784304 (0.751 and 0.753, identical code),
+ * one bit per FFlag, so it follows server flags rather than the release. A
+ * random value switches random protocol features on and off, which is why
+ * random ids got their world packets rejected about half the time (19 Dec).
+ * Real 0.751.0.7511587 and 0.753.0.7530000 Mac clients sent 0x102dd9c750f0188c
+ * on 29 Dec (decrypted Initials), which is also what the decompiled builder
+ * yields for the 6, 27 and 29 Dec ClientAppSettings; Rove sends the same.
+ * Bit 22 (0x400000) is FFlagAddCompressionInConnectionInternalSend: when the
+ * server's echo also has it, both sides LZ4-compress app messages behind a
+ * 0xA9 id (see src/compression.rs; without that codec the globals packet
+ * never lands and every world packet is rejected, live A/B 29 Dec). Bits 25
+ * (partial physics compression) and 35 (FNV hash trailer) stay off, as in the
+ * real mask. The old 0x102ddbc750b3189e also had bits 1/4 (which no 0.751
+ * builder can set) and 16/17/41 set. Recompute from flags with
+ * ~/relcheck/rbx753-diff/tools/net/simcap.py when Roblox flips a network flag. */
+static const unsigned char ext_ff00[8]  = {0x8c,0x18,0xf0,0x50,0xc7,0xd9,0x2d,0x10};
 /* Bytes [26..28] are a per-connection value that differs on every real
  * handshake (observed bf f3 18 / 3d bf 3c / 39 6b 0e across captures); it is
  * randomized per connection in rbx_ssl_new rather than baked. This is a
  * read-only TEMPLATE; the live per-connection copy lives in RbxConn.ext_ff02
  * so concurrent connections do not share (and race on) one seed buffer. */
 static const unsigned char ext_ff02_template[58] = {
- 0x9e,0x18,0xb3,0x50,0xc7,0xdb,0x2d,0x10, 0,0,0,0,0,0,0,0,
+ 0x8c,0x18,0xf0,0x50,0xc7,0xd9,0x2d,0x10, 0,0,0,0,0,0,0,0,
  0x01,0x00,0x01,0x00, 0,0,0,0,0,0, 0xbf,0xf3,0x18,0,0,
  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
 static int ext_add(SSL *s, unsigned int ext, unsigned int ctx, const unsigned char **out,
@@ -427,8 +442,31 @@ static void ext_free(SSL *s, unsigned int e, unsigned int c, const unsigned char
  * unsolicited extension ("bad extension", alert 47). Accept it here. */
 static int ext_parse(SSL *s, unsigned int ext, unsigned int ctx, const unsigned char *in,
                      size_t inlen, X509 *x, size_t idx, int *al, void *arg) {
-    (void)s;(void)ext;(void)ctx;(void)in;(void)inlen;(void)x;(void)idx;(void)al;(void)arg;
+    (void)ctx;(void)x;(void)idx;(void)al;(void)arg;
+    /* Keep the echoed ff00 mask (e.g. 0x1a2dd9c750f0188c): the features both
+     * sides use are the offer AND this echo. */
+    if (ext == 65280 && in && inlen >= 8) {
+        RbxConn *c = conn_of(s);
+        if (c) {
+            uint64_t v = 0;
+            for (int i = 7; i >= 0; i--) v = (v << 8) | in[i];
+            c->peer_caps = v;
+            c->peer_caps_seen = 1;
+        }
+    }
     return 1; /* accept */
+}
+
+/* Our ff00 capability offer; the server's echo in *peer (returns 1) once its
+ * EncryptedExtensions carried one, else 0 and *peer untouched. */
+int rbx_capabilities(void *conn, uint64_t *offered, uint64_t *peer) {
+    uint64_t v = 0;
+    for (int i = 7; i >= 0; i--) v = (v << 8) | ext_ff00[i];
+    if (offered) *offered = v;
+    RbxConn *c = (RbxConn *)conn;
+    if (!c || !c->peer_caps_seen) return 0;
+    if (peer) *peer = c->peer_caps;
+    return 1;
 }
 
 static const OSSL_DISPATCH QTLS_CBS[] = {

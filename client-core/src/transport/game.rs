@@ -12,10 +12,59 @@
 use super::delivery::{self, DatagramDelivery};
 use super::session::{self, ReliableReceiver, ReliableSender, UnreliablePacket};
 use super::TransportError;
+use crate::channels::CONTROL_CHANNEL;
 use std::time::Duration;
 
 #[cfg(feature = "rbx-rtcio")]
 use rbx_transport::{quic_mux::ReliableChannelReader, QuicMultiplexedConnection};
+
+/// The app whose messages capability bit 22 compresses (the game's
+/// ConnectionInternal traffic; app 0 control and app 6 time sync are not).
+pub const COMPRESSED_APPLICATION: u8 = 4;
+
+/// What goes on the wire for one outgoing message of `application`: with
+/// connection compression on, an app-4 message the real client would compress
+/// goes out as `A9 | LEB128(len) | LZ4 block`; everything else is unchanged.
+/// Datagram senders (which only know a wire id) call this with the app their
+/// wire was announced for.
+pub fn outgoing_message(application: u8, payload: &[u8], compression: bool) -> std::borrow::Cow<'_, [u8]> {
+    #[cfg(feature = "rbx-rtcio")]
+    if compression && application == COMPRESSED_APPLICATION {
+        return rbx_transport::compression::outgoing(payload, true);
+    }
+    let _ = (application, compression);
+    std::borrow::Cow::Borrowed(payload)
+}
+
+/// Process-wide (decompressed received, compressed sent) message counts.
+pub fn compression_counts() -> (u64, u64) {
+    #[cfg(feature = "rbx-rtcio")]
+    {
+        rbx_transport::compression::counts()
+    }
+    #[cfg(not(feature = "rbx-rtcio"))]
+    {
+        (0, 0)
+    }
+}
+
+/// The message to route for one received message of `application`: a
+/// compressed app-4 message is decompressed when connection compression is
+/// on (bounded by `max_len`), everything else passes through unchanged.
+pub fn incoming_message(
+    application: u8,
+    payload: Vec<u8>,
+    compression: bool,
+    max_len: usize,
+) -> Result<Vec<u8>, TransportError> {
+    #[cfg(feature = "rbx-rtcio")]
+    if compression && application == COMPRESSED_APPLICATION {
+        return rbx_transport::compression::incoming(payload, true, max_len)
+            .map_err(|_| TransportError::Decompression);
+    }
+    let _ = (application, compression, max_len);
+    Ok(payload)
+}
 
 /// Negotiated capability masks, unified across both bindings' own types so
 /// `live_session` reads them one way (mirrors each binding's accessor set).
@@ -104,6 +153,22 @@ impl GameConnection {
         }
     }
 
+    /// Whether this connection compresses app-4 messages: capability bit 22 is
+    /// in both Rove's ff00 offer and the server's mask (rbx-rtcio TLS only).
+    /// Reliable senders and receivers apply it themselves; datagram callers
+    /// pass it to [`outgoing_message`] / [`incoming_message`].
+    pub fn compression(&self) -> bool {
+        #[cfg(feature = "rbx-rtcio")]
+        {
+            rbx_transport::tls::connection_capabilities(self.quic_connection())
+                .is_some_and(|caps| caps.compression())
+        }
+        #[cfg(not(feature = "rbx-rtcio"))]
+        {
+            false
+        }
+    }
+
     /// Send one bounded, unfragmented application datagram.
     pub fn send_unreliable(
         &self,
@@ -182,41 +247,54 @@ impl GameConnection {
 
     /// A sender for this connection's outgoing reliable channels.
     pub fn reliable_sender(&self) -> GameReliableSender {
-        match self {
-            Self::Wt(c) => GameReliableSender::Wt(ReliableSender::new(c)),
+        let binding = match self {
+            Self::Wt(c) => SenderBinding::Wt(ReliableSender::new(c)),
             #[cfg(feature = "rbx-rtcio")]
-            Self::Raw(c) => GameReliableSender::Raw(c.clone()),
-        }
+            Self::Raw(c) => SenderBinding::Raw(c.clone()),
+        };
+        GameReliableSender { binding, compression: self.compression() }
     }
 
     /// Accept the next peer-initiated reliable channel.
     pub async fn accept_reliable(&self) -> Result<GameReliableReceiver, TransportError> {
-        match self {
-            Self::Wt(c) => Ok(GameReliableReceiver::Wt(ReliableReceiver::accept(c).await?)),
+        let binding = match self {
+            Self::Wt(c) => ReceiverBinding::Wt(ReliableReceiver::accept(c).await?),
             #[cfg(feature = "rbx-rtcio")]
-            Self::Raw(c) => Ok(GameReliableReceiver::Raw(
+            Self::Raw(c) => ReceiverBinding::Raw(
                 c.accept_reliable()
                     .await
                     .map_err(|_| TransportError::StreamFailure)?,
-            )),
-        }
+            ),
+        };
+        Ok(GameReliableReceiver { binding, compression: self.compression() })
     }
 }
 
-/// Outgoing reliable channels, over whichever binding is live.
-pub enum GameReliableSender {
+/// Outgoing reliable channels, over whichever binding is live. App-4 messages
+/// go through the connection's compression (capability bit 22) on the way out.
+pub struct GameReliableSender {
+    binding: SenderBinding,
+    compression: bool,
+}
+
+enum SenderBinding {
     Wt(ReliableSender),
     #[cfg(feature = "rbx-rtcio")]
     Raw(QuicMultiplexedConnection),
 }
 
 impl GameReliableSender {
+    /// Whether app-4 messages are compressed on this connection.
+    pub fn compression(&self) -> bool {
+        self.compression
+    }
+
     /// Announce a channel without sending an application message.
     pub async fn open(&self, application: u8, channel: u32) -> Result<(), TransportError> {
-        match self {
-            Self::Wt(s) => s.open(application, channel).await,
+        match &self.binding {
+            SenderBinding::Wt(s) => s.open(application, channel).await,
             #[cfg(feature = "rbx-rtcio")]
-            Self::Raw(c) => c
+            SenderBinding::Raw(c) => c
                 .open_reliable(application, channel)
                 .await
                 .map_err(|_| TransportError::StreamFailure),
@@ -230,11 +308,12 @@ impl GameReliableSender {
         channel: u32,
         payload: &[u8],
     ) -> Result<(), TransportError> {
-        match self {
-            Self::Wt(s) => s.send(application, channel, payload).await,
+        let payload = outgoing_message(application, payload, self.compression && channel != CONTROL_CHANNEL);
+        match &self.binding {
+            SenderBinding::Wt(s) => s.send(application, channel, &payload).await,
             #[cfg(feature = "rbx-rtcio")]
-            Self::Raw(c) => c
-                .send_reliable(application, channel, payload)
+            SenderBinding::Raw(c) => c
+                .send_reliable(application, channel, &payload)
                 .await
                 .map_err(|_| TransportError::StreamFailure),
         }
@@ -248,12 +327,21 @@ impl GameReliableSender {
         channel: u32,
         make_payload: impl FnOnce() -> Option<P>,
     ) -> Result<bool, TransportError> {
-        match self {
-            Self::Wt(s) => s.send_generated(application, channel, make_payload).await,
+        let compression = self.compression && channel != CONTROL_CHANNEL;
+        match &self.binding {
+            SenderBinding::Wt(s) => {
+                s.send_generated(application, channel, || {
+                    make_payload().map(|payload| {
+                        outgoing_message(application, payload.as_ref(), compression).into_owned()
+                    })
+                })
+                .await
+            }
             #[cfg(feature = "rbx-rtcio")]
-            Self::Raw(c) => match make_payload() {
+            SenderBinding::Raw(c) => match make_payload() {
                 Some(payload) => {
-                    c.send_reliable(application, channel, payload.as_ref())
+                    let payload = outgoing_message(application, payload.as_ref(), compression);
+                    c.send_reliable(application, channel, &payload)
                         .await
                         .map_err(|_| TransportError::StreamFailure)?;
                     Ok(true)
@@ -265,10 +353,10 @@ impl GameReliableSender {
 
     /// Finish a channel stream after its final message.
     pub async fn finish(&self, application: u8, channel: u32) -> Result<(), TransportError> {
-        match self {
-            Self::Wt(s) => s.finish(application, channel).await,
+        match &self.binding {
+            SenderBinding::Wt(s) => s.finish(application, channel).await,
             #[cfg(feature = "rbx-rtcio")]
-            Self::Raw(c) => c
+            SenderBinding::Raw(c) => c
                 .finish_reliable(application, channel)
                 .await
                 .map_err(|_| TransportError::StreamFailure),
@@ -277,7 +365,13 @@ impl GameReliableSender {
 }
 
 /// An accepted incoming reliable channel, over whichever binding is live.
-pub enum GameReliableReceiver {
+/// Compressed app-4 messages come out decompressed (capability bit 22).
+pub struct GameReliableReceiver {
+    binding: ReceiverBinding,
+    compression: bool,
+}
+
+enum ReceiverBinding {
     Wt(ReliableReceiver),
     #[cfg(feature = "rbx-rtcio")]
     Raw(ReliableChannelReader),
@@ -285,32 +379,36 @@ pub enum GameReliableReceiver {
 
 impl GameReliableReceiver {
     pub fn application(&self) -> u8 {
-        match self {
-            Self::Wt(r) => r.application(),
+        match &self.binding {
+            ReceiverBinding::Wt(r) => r.application(),
             #[cfg(feature = "rbx-rtcio")]
-            Self::Raw(r) => r.application(),
+            ReceiverBinding::Raw(r) => r.application(),
         }
     }
 
     pub fn channel(&self) -> u32 {
-        match self {
-            Self::Wt(r) => r.channel(),
+        match &self.binding {
+            ReceiverBinding::Wt(r) => r.channel(),
             #[cfg(feature = "rbx-rtcio")]
-            Self::Raw(r) => r.channel(),
+            ReceiverBinding::Raw(r) => r.channel(),
         }
     }
 
-    /// The next complete message. `None` means the channel ended cleanly.
+    /// The next complete message (decompressed if it arrived compressed).
+    /// `None` means the channel ended cleanly.
     pub async fn next(&mut self) -> Result<Option<Vec<u8>>, TransportError> {
-        match self {
-            Self::Wt(r) => r.next().await,
+        let message = match &mut self.binding {
+            ReceiverBinding::Wt(r) => r.next().await?,
             #[cfg(feature = "rbx-rtcio")]
-            Self::Raw(r) => Ok(r
-                .next()
-                .await
-                .map_err(raw_read_error)?
-                .map(|m| m.payload)),
-        }
+            ReceiverBinding::Raw(r) => r.next().await.map_err(raw_read_error)?.map(|m| m.payload),
+        };
+        // Channel-control frames (opens, closes) are the transport's own,
+        // not app messages; they are never compressed.
+        let application = self.application();
+        let compression = self.compression && self.channel() != CONTROL_CHANNEL;
+        message
+            .map(|payload| incoming_message(application, payload, compression, crate::channels::MAX_FRAME))
+            .transpose()
     }
 }
 
@@ -344,5 +442,33 @@ mod raw_read_error_tests {
             TransportError::Routing(crate::channels::ChannelError("frame too large"))
         );
         assert_eq!(raw_read_error(MultiplexError::Stream("reliable stream read failed")), TransportError::StreamFailure);
+    }
+}
+
+#[cfg(all(test, feature = "rbx-rtcio"))]
+mod compression_tests {
+    use super::*;
+
+    #[test]
+    fn only_app4_messages_are_compressed_and_only_when_negotiated() {
+        let mut message = vec![0xd0];
+        message.extend(std::iter::repeat_n(5u8, 400));
+        let wire = outgoing_message(4, &message, true).into_owned();
+        assert_eq!(wire[0], 0xA9);
+        assert!(wire.len() < message.len());
+        assert_eq!(&*outgoing_message(4, &message, false), &message[..]);
+        assert_eq!(&*outgoing_message(6, &message, true), &message[..]);
+        assert_eq!(&*outgoing_message(0, &message, true), &message[..]);
+
+        assert_eq!(incoming_message(4, wire.clone(), true, crate::channels::MAX_FRAME).unwrap(), message);
+        // Not negotiated, or another app: passed through for the router to count.
+        assert_eq!(incoming_message(4, wire.clone(), false, crate::channels::MAX_FRAME).unwrap(), wire);
+        assert_eq!(incoming_message(6, wire.clone(), true, crate::channels::MAX_FRAME).unwrap(), wire);
+        let mut corrupt = wire.clone();
+        corrupt.truncate(wire.len() - 2);
+        assert_eq!(
+            incoming_message(4, corrupt, true, crate::channels::MAX_FRAME),
+            Err(TransportError::Decompression)
+        );
     }
 }

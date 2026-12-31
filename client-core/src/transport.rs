@@ -48,6 +48,9 @@ pub enum TransportError {
     Routing(ChannelError),
     /// The account's proxy could not open a UDP relay for this connection.
     ProxyRelay,
+    /// A compressed (0xA9, capability bit 22) message did not decompress; the
+    /// real client disconnects on this too.
+    Decompression,
 }
 
 impl std::fmt::Display for TransportError {
@@ -92,6 +95,7 @@ impl std::fmt::Display for TransportError {
             Self::ProxyRelay => {
                 f.write_str("the account's proxy could not relay the game connection (UDP)")
             }
+            Self::Decompression => f.write_str("a compressed connection message did not decompress"),
         }
     }
 }
@@ -980,7 +984,13 @@ async fn build_quinn_endpoint(
         .max_concurrent_bidi_streams(quinn::VarInt::from_u32(1024))
         .max_concurrent_uni_streams(quinn::VarInt::from_u32(1024))
         .max_idle_timeout(Some(quinn::VarInt::from_u32(20_000).into()))
-        .keep_alive_interval(Some(std::time::Duration::from_secs(2)));
+        .keep_alive_interval(Some(std::time::Duration::from_secs(2)))
+        // The real client runs with DFFlagRbxTransportQuicDisablePmtud on and
+        // advertises max_udp_payload_size 1200 (TP 0x03), so every QUIC packet
+        // it sends is at most 1200 bytes (1231-byte datagrams with the RUPP
+        // envelope, live capture 29 Dec). Quinn's default PMTU discovery would
+        // send larger probe packets no real client sends.
+        .mtu_discovery_config(None);
     // Transport backend. With the `rbx-rtcio` feature the byte-identical Roblox
     // QUIC/TLS handshake (OpenSSL 3.5 shim) is the default. ROVE_TRANSPORT:
     //   unset / "rbx-rtcio"  -> OpenSSL handshake, ALPN "h3", wtransport on top
@@ -1009,6 +1019,10 @@ async fn build_quinn_endpoint(
     };
     client_config.transport_config(std::sync::Arc::new(transport));
     let mut endpoint_config = quinn::EndpointConfig::default();
+    // Mirror the advertised TP 0x03 (rbx_transport::tls::build_rbx_transport_params).
+    endpoint_config
+        .max_udp_payload_size(1200)
+        .map_err(|_| TransportError::InvalidEndpoint)?;
     // The real 0.751 rbx-rtcio client uses a 20-byte source connection id
     // (confirmed by a live-capture diff: TP 0x0f = 20 bytes, and the long-header
     // SCID is 20 bytes); quinn defaults to 8. Match it on the raw path so the
